@@ -1,0 +1,273 @@
+{
+  "schematic_rule_groups": [
+    {
+      "group_name": "图纸标注与可读性规范",
+      "rules": [
+        {
+          "id": "sch_modular_zone",
+          "name": "模块化分区标注",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "原理图按功能模块分区（电源/模拟/数字/接口/主控），模块边界清晰，配分区标题框"
+        },
+        {
+          "id": "sch_component_param_full",
+          "name": "器件电气参数完整标注",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "阻容感磁珠参数完整：电阻标阻值+精度+额定功率；电容标容值+耐压+材质；电感标感值+饱和电流；磁珠标阻抗+额定电流"
+        },
+        {
+          "id": "sch_layout_readable",
+          "name": "原理图布局简洁易读",
+          "level": "info",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "信号流向从左到右、从上到下，同功能器件集中，减少不必要的绕线和交叉，避免过长连线弯折"
+        }
+      ]
+    },
+    {
+      "group_name": "可测试性与维修设计规范",
+      "rules": [
+        {
+          "id": "sch_power_isolation",
+          "name": "电源支路预留隔离点",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "各独立电源支路预留0Ω电阻/磁珠作为隔离测试点，支持分路断电和电流测量"
+        },
+        {
+          "id": "sch_test_point",
+          "name": "关键信号加测试点",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "难测引脚、时钟、复位、关键电源域需添加专用测试点或测试焊盘，保证探针可接触"
+        },
+        {
+          "id": "sch_unused_pin_mark",
+          "name": "闲置引脚空置标记",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "芯片闲置引脚必须标注处理方式：上拉/下拉/接地/悬空，禁止无标记闲置"
+        }
+      ]
+    },
+    {
+      "group_name": "物料与生产优化规范",
+      "rules": [
+        {
+          "id": "sch_bom_unify",
+          "name": "阻容规格统一简化BOM",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "同封装阻容尽量统一阻值/容值档位，减少物料规格数量，降低采购与贴片成本"
+        },
+        {
+          "id": "sch_io_reserve",
+          "name": "IO接口与兼容电路预留",
+          "level": "info",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "预留富余IO和兼容电路,支持小范围功能迭代不改板,减少改版次数"
+        }
+      ]
+    },
+    {
+      "group_name": "电源地与网络命名规范",
+      "rules": [
+        {
+          "id": "sch_ground_split",
+          "name": "数字地/模拟地区分",
+          "level": "error",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "严格区分DGND数字地与AGND模拟地,单点共地,禁止不同地网络混接混用"
+        },
+        {
+          "id": "sch_net_naming",
+          "name": "网络命名标准化",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "电源/地网络名大写，外设信号加模块前缀；低有效信号用#后缀，禁止用斜杠标记低有效"
+        }
+      ]
+    },
+    {
+      "group_name": "安全容错与信号完整性规范",
+      "rules": [
+        {
+          "id": "sch_reverse_protect",
+          "name": "接口防反接保护",
+          "level": "error",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "外部电源接口、输入输出接口需增加防反接电路（二极管/MOS/保险丝）"
+        },
+        {
+          "id": "sch_analog_direction",
+          "name": "模拟线路信号流向标注",
+          "level": "info",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "模拟链路标注输入/输出流向，关键路径加信号方向箭头"
+        },
+        {
+          "id": "sch_diff_constraint",
+          "name": "高速差分线约束标注",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "高速差分信号在原理图中标注等长、阻抗、间距约束,同步写入PCB设计规则"
+        }
+      ]
+    },
+    {
+      "group_name": "版本追溯与文档规范",
+      "rules": [
+        {
+          "id": "sch_version_log",
+          "name": "参数修改版本记录",
+          "level": "info",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "保留版本变更记录，标注修改内容、日期、修改人，支持迭代追溯"
+        },
+        {
+          "id": "sch_title_info",
+          "name": "图纸信息规范化",
+          "level": "info",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "标题栏包含项目名、版本、页码、日期、设计人、审核人，信息完整"
+        }
+      ]
+    },
+    {
+      "group_name": "原理图快速验证",
+      "rules": [
+        {
+          "id": "sch_quick_verify",
+          "name": "整体运行可行性核验",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "检查电源域、上下拉、复位、时钟、引脚连接完整性，快速排查原理性错误并给出调整建议"
+        }
+      ]
+    }
+  ],
+
+  "pcb_rule_groups": [
+    {
+      "group_name": "布局规范",
+      "rules": [
+        {
+          "id": "pcb_placement_rational",
+          "name": "器件布局合理有序",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "在保证功能完整的前提下，按信号流向布局，功能模块集中，去耦电容紧靠电源引脚，接口器件靠边摆放"
+        },
+        {
+          "id": "pcb_silk_no_overlap",
+          "name": "丝印无重叠清晰可读",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "位号、极性标识、引脚号不得与焊盘/过孔/器件重叠，全部字符清晰可辨，不被阻焊覆盖"
+        }
+      ]
+    },
+    {
+      "group_name": "布线与信号完整性规范",
+      "rules": [
+        {
+          "id": "pcb_routing_clean",
+          "name": "走线美观少弯折",
+          "level": "info",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "走线横平竖直，减少不必要的弯绕与绕路，同组信号平行对齐，避免无故绕远"
+        },
+        {
+          "id": "pcb_corner_45deg",
+          "name": "走线优先45度拐角",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "走线拐角优先使用45度,禁止锐角,减少信号反射与应力集中"
+        },
+        {
+          "id": "pcb_impedance_control",
+          "name": "阻抗与叠层控制",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "guidance",
+          "desc": "按阻抗要求计算并控制线宽、间距与叠层结构，参数与板厂工艺能力匹配"
+        },
+        {
+          "id": "pcb_diff_route",
+          "name": "差分线等长等距",
+          "level": "error",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "高速差分线满足等长、等距、同层布线要求，长度误差在允许范围内"
+        }
+      ]
+    },
+    {
+      "group_name": "工艺与可靠性规范",
+      "rules": [
+        {
+          "id": "pcb_trace_width",
+          "name": "线宽匹配电流与工艺",
+          "level": "error",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "按载流能力、阻抗要求和工艺能力设置线宽；电源走线加粗，信号线按阻抗控制线宽"
+        },
+        {
+          "id": "pcb_copper_clearance",
+          "name": "铜皮安全距离",
+          "level": "error",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "铜皮与焊盘、过孔、走线、板边保持安全间距，不同网络铜皮间距满足安规要求"
+        },
+        {
+          "id": "pcb_pad_reliability",
+          "name": "焊盘尺寸可靠性",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "焊盘尺寸匹配孔铜厚度与焊接工艺，保证可焊性与机械强度"
+        },
+        {
+          "id": "pcb_via_reliability",
+          "name": "过孔导通散热达标",
+          "level": "warning",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "过孔参数保证导通能力、散热能力与可焊性，电源路径过孔数量满足载流要求"
+        },
+        {
+          "id": "pcb_remove_island",
+          "name": "清除孤立铜岛",
+          "level": "info",
+          "enabled": true,
+          "check_type": "auto",
+          "desc": "删除无网络连接的孤立铜皮，保持电流回路完整，避免天线效应"
+        }
+      ]
+    }
+  ]
+}
