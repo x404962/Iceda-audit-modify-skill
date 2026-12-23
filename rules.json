@@ -9,7 +9,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "原理图按功能模块分区（电源/模拟/数字/接口/主控），模块边界清晰，配分区标题框"
+          "desc": "原理图按功能模块分区标注，各模块边界清晰，包含电源、模拟、数字、接口等分区"
         },
         {
           "id": "sch_component_param_full",
@@ -17,7 +17,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "阻容感磁珠参数完整：电阻标阻值+精度+额定功率；电容标容值+耐压+材质；电感标感值+饱和电流；磁珠标阻抗+额定电流"
+          "desc": "阻容感磁珠需标注完整参数：电阻标阻值+精度+功率；电容标容值+耐压+材质；电感标感值+饱和电流；磁珠标阻抗+额定电流"
         },
         {
           "id": "sch_layout_readable",
@@ -25,7 +25,7 @@
           "level": "info",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "信号流向从左到右、从上到下，同功能器件集中，减少不必要的绕线和交叉，避免过长连线弯折"
+          "desc": "信号流向从左到右、从上到下，同功能器件集中，减少不必要的绕线和交叉"
         }
       ]
     },
@@ -38,7 +38,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "各独立电源支路预留0Ω电阻/磁珠作为隔离测试点，支持分路断电和电流测量"
+          "desc": "各独立电源支路预留0Ω电阻或磁珠作为隔离测试点，支持分路断电和电流测量"
         },
         {
           "id": "sch_test_point",
@@ -46,7 +46,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "难测引脚、时钟、复位、关键电源域需添加专用测试点或测试焊盘，保证探针可接触"
+          "desc": "难测引脚、时钟、复位、关键电源域需添加测试点，保证探针可接触"
         },
         {
           "id": "sch_unused_pin_mark",
@@ -75,7 +75,7 @@
           "level": "info",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "预留富余IO和兼容电路,支持小范围功能迭代不改板,减少改版次数"
+          "desc": "预留富余IO和兼容电路，支持小范围功能迭代不改板，减少改版次数"
         }
       ]
     },
@@ -88,7 +88,7 @@
           "level": "error",
           "enabled": true,
           "check_type": "auto",
-          "desc": "严格区分DGND数字地与AGND模拟地,单点共地,禁止不同地网络混接混用"
+          "desc": "严格区分DGND数字地与AGND模拟地，单点共地，禁止混接混用"
         },
         {
           "id": "sch_net_naming",
@@ -96,7 +96,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "电源/地网络名大写，外设信号加模块前缀；低有效信号用#后缀，禁止用斜杠标记低有效"
+          "desc": "电源与地网络名大写，外设信号加模块前缀；低有效信号用#后缀，禁止用斜杠标记"
         }
       ]
     },
@@ -125,7 +125,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "高速差分信号在原理图中标注等长、阻抗、间距约束,同步写入PCB设计规则"
+          "desc": "高速差分信号标注等长、阻抗、间距约束，同步写入PCB设计规则"
         }
       ]
     },
@@ -146,7 +146,7 @@
           "level": "info",
           "enabled": true,
           "check_type": "auto",
-          "desc": "标题栏包含项目名、版本、页码、日期、设计人、审核人，信息完整"
+          "desc": "图纸标题栏包含项目名、版本、页码、日期、设计人、审核人，信息完整"
         }
       ]
     },
@@ -175,7 +175,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "在保证功能完整的前提下，按信号流向布局，功能模块集中，去耦电容紧靠电源引脚，接口器件靠边摆放"
+          "desc": "按信号流向布局，功能模块集中，去耦电容紧靠电源引脚，接口器件靠边摆放"
         },
         {
           "id": "pcb_silk_no_overlap",
@@ -183,7 +183,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "位号、极性标识、引脚号不得与焊盘/过孔/器件重叠，全部字符清晰可辨，不被阻焊覆盖"
+          "desc": "位号、极性标识、引脚号不得与焊盘/过孔/器件重叠，全部字符清晰可辨"
         }
       ]
     },
@@ -196,7 +196,7 @@
           "level": "info",
           "enabled": true,
           "check_type": "guidance",
-          "desc": "走线横平竖直，减少不必要的弯绕与绕路，同组信号平行对齐，避免无故绕远"
+          "desc": "走线横平竖直，减少不必要的弯绕与绕路，同组信号平行对齐"
         },
         {
           "id": "pcb_corner_45deg",
@@ -204,7 +204,7 @@
           "level": "warning",
           "enabled": true,
           "check_type": "auto",
-          "desc": "走线拐角优先使用45度,禁止锐角,减少信号反射与应力集中"
+          "desc": "走线拐角优先使用45度，禁止锐角，减少信号反射与应力集中"
         },
         {
           "id": "pcb_impedance_control",
