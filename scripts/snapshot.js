@@ -178,6 +178,491 @@ async function __readAll(fn, attempts) {
   throw new Error('接口连续返回空值，无法确认集合为空');
 }
 
+const __collectionRetries = [];
+async function __readCollection(fn, name, attempts) {
+  const started = Date.now();
+  const max = attempts || 8;
+  let lastError = null;
+  let sawInvalid = false;
+  for (let i = 1; i <= max; i += 1) {
+    try {
+      const value = await fn();
+      if (Array.isArray(value)) {
+        if (value.length > 0) {
+          const result = {
+            ok: true,
+            items: value,
+            attempts: i,
+            elapsedMs: Date.now() - started,
+            error: null,
+            confirmedEmpty: false
+          };
+          __collectionRetries.push({
+            name,
+            ok: true,
+            attempts: i,
+            elapsedMs: Date.now() - started,
+            itemCount: value.length,
+            confirmedEmpty: false
+          });
+          return result;
+        }
+        lastError = new Error(name + ' 返回空集合');
+      } else {
+        sawInvalid = true;
+        lastError = new Error(name + ' 返回非数组');
+      }
+    } catch (error) {
+      sawInvalid = true;
+      lastError = error;
+    }
+    if (i < max) await __sleep(600);
+  }
+  const confirmedEmpty = !sawInvalid;
+  const result = {
+    ok: confirmedEmpty,
+    items: [],
+    attempts: max,
+    elapsedMs: Date.now() - started,
+    error: confirmedEmpty ? null : (lastError ? __errorText(lastError) : '集合读取失败'),
+    confirmedEmpty
+  };
+  __collectionRetries.push({
+    name,
+    ok: confirmedEmpty,
+    attempts: max,
+    elapsedMs: Date.now() - started,
+    itemCount: 0,
+    confirmedEmpty,
+    error: result.error
+  });
+  return result;
+}
+
+function __readCollectionStatus(result, itemCount, fallbackElapsedMs) {
+  const ok = !!(result && result.ok === true);
+  return {
+    ok,
+    itemCount: Number.isFinite(itemCount) ? itemCount : 0,
+    attempts: result && Number.isFinite(result.attempts) ? result.attempts : 1,
+    elapsedMs: result && Number.isFinite(result.elapsedMs)
+      ? result.elapsedMs
+      : (Number.isFinite(fallbackElapsedMs) ? fallbackElapsedMs : null),
+    error: result && result.error ? __errorText(result.error) : null,
+    confirmedEmpty: !!(result && result.confirmedEmpty === true)
+  };
+}
+
+function __takeCollectionStatus(result, value, attempts) {
+  const isArray = Array.isArray(value);
+  return {
+    ok: !!(result && result.ok === true && isArray),
+    itemCount: isArray ? value.length : 0,
+    attempts: attempts || 1,
+    elapsedMs: result && Number.isFinite(result.elapsedMs) ? result.elapsedMs : null,
+    error: result && result.ok !== true
+      ? __errorText(result.error)
+      : (isArray ? null : '接口返回非数组'),
+    confirmedEmpty: !!(result && result.ok === true && isArray && value.length === 0)
+  };
+}
+
+async function __attachBBoxes(objects, getBox, label) {
+  const out = [];
+  const list = Array.isArray(objects) ? objects : [];
+  for (const object of list) {
+    const row = __state(object);
+    const id = row && row.PrimitiveId;
+    if (id) {
+      try {
+        const bbox = __clean(await getBox([id]), 0);
+        if (bbox && typeof bbox === 'object') {
+          row.BBox = bbox;
+          row.BBoxSource = 'getPrimitivesBBox';
+        } else {
+          row.BBoxError = 'getPrimitivesBBox 返回空值';
+        }
+      } catch (error) {
+        row.BBoxError = __errorText(error);
+      }
+    }
+    out.push(row);
+    if (out.length % 25 === 0) await __sleep(0);
+  }
+  return out;
+}
+
+function __lineFallbackBox(row) {
+  if (!row) return null;
+  const x1 = Number(row.StartX);
+  const y1 = Number(row.StartY);
+  const x2 = Number(row.EndX);
+  const y2 = Number(row.EndY);
+  const lineWidth = row.LineWidth === null || row.LineWidth === undefined
+    ? NaN
+    : Number(row.LineWidth);
+  if (![x1, y1, x2, y2, lineWidth].every(Number.isFinite) || lineWidth < 0) return null;
+  const half = lineWidth / 2;
+  return {
+    minX: Math.min(x1, x2) - half,
+    minY: Math.min(y1, y2) - half,
+    maxX: Math.max(x1, x2) + half,
+    maxY: Math.max(y1, y2) + half
+  };
+}
+
+function __polylineFallbackBox(row) {
+  const polygon = row && row.Polygon;
+  const source = polygon && Array.isArray(polygon.polygon)
+    ? polygon.polygon
+    : Array.isArray(polygon) ? polygon : [];
+  const numbers = source.filter((value) => typeof value === 'number' && Number.isFinite(value));
+  if (numbers.length < 4) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i + 1 < numbers.length; i += 2) {
+    minX = Math.min(minX, numbers[i]);
+    minY = Math.min(minY, numbers[i + 1]);
+    maxX = Math.max(maxX, numbers[i]);
+    maxY = Math.max(maxY, numbers[i + 1]);
+  }
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY
+  };
+}
+
+function __number(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function __bboxOfPoints(points, strokeWidth) {
+  if (!Array.isArray(points) || !points.length) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of points) {
+    if (!Array.isArray(point)) continue;
+    const x = __number(point[0]);
+    const y = __number(point[1]);
+    if (x === null || y === null) continue;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  const half = Math.max(0, __number(strokeWidth) || 0) / 2;
+  return {
+    minX: minX - half,
+    minY: minY - half,
+    maxX: maxX + half,
+    maxY: maxY + half,
+    width: (maxX - minX) + half * 2,
+    height: (maxY - minY) + half * 2
+  };
+}
+
+function __isPolygonClosed(points) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const first = points[0];
+  const last = points[points.length - 1];
+  return Math.abs(first[0] - last[0]) <= 0.01 && Math.abs(first[1] - last[1]) <= 0.01;
+}
+
+function __parsePolyPath(path, strokeWidth) {
+  const source = Array.isArray(path) ? path.slice() : [];
+  const width = Math.max(0, __number(strokeWidth) || 0);
+  const points = [];
+  const segments = [];
+  const unresolvedOperations = [];
+  const errors = [];
+  let current = null;
+  let index = 0;
+  const firstX = __number(source[0]);
+  const firstY = __number(source[1]);
+  if (firstX !== null && firstY !== null) {
+    current = [firstX, firstY];
+    points.push(current);
+    index = 2;
+  } else if (typeof source[0] !== 'string') {
+    errors.push('路径缺少有效的起始坐标');
+  }
+
+  while (index < source.length) {
+    if (typeof source[index] !== 'string') {
+      const startIndex = index;
+      const raw = [];
+      while (index < source.length && typeof source[index] !== 'string') {
+        raw.push(source[index]);
+        index += 1;
+      }
+      unresolvedOperations.push({ operation: '<missing-operation>', index: startIndex, raw });
+      continue;
+    }
+
+    const operation = String(source[index]).trim().toUpperCase();
+    const operationIndex = index;
+    index += 1;
+    const raw = [];
+    while (index < source.length && typeof source[index] !== 'string') {
+      raw.push(source[index]);
+      index += 1;
+    }
+    const numbers = raw.map(__number);
+    const validNumbers = numbers.length > 0 && numbers.every((value) => value !== null);
+
+    if (operation === 'L') {
+      if (!current || !validNumbers || numbers.length % 2 !== 0) {
+        unresolvedOperations.push({
+          operation,
+          index: operationIndex,
+          raw,
+          reason: !current ? '缺少直线起点' : '直线参数不是有效的成对坐标'
+        });
+        continue;
+      }
+      for (let i = 0; i + 1 < numbers.length; i += 2) {
+        const next = [numbers[i], numbers[i + 1]];
+        segments.push({
+          operation: 'L',
+          index: operationIndex,
+          startX: current[0],
+          startY: current[1],
+          endX: next[0],
+          endY: next[1],
+          start: current.slice(),
+          end: next.slice()
+        });
+        points.push(next);
+        current = next;
+      }
+      continue;
+    }
+
+    unresolvedOperations.push({
+      operation: operation || '<empty-operation>',
+      index: operationIndex,
+      raw
+    });
+  }
+
+  const centerlineBBox = __bboxOfPoints(points, 0);
+  const BBox = __bboxOfPoints(points, width);
+  const complete = errors.length === 0
+    && unresolvedOperations.length === 0
+    && segments.length > 0
+    && BBox !== null;
+  return {
+    path: Array.isArray(path) ? path.slice() : path,
+    points,
+    segments,
+    BBox,
+    centerlineBBox,
+    strokeWidth: width,
+    closed: __isPolygonClosed(points),
+    complete,
+    unresolvedOperations,
+    parseStatus: {
+      complete,
+      segmentCount: segments.length,
+      unresolvedOperations,
+      errors
+    }
+  };
+}
+
+function __transformPolyPath(parsed, component) {
+  const local = {
+    localPoints: Array.isArray(parsed && parsed.points) ? parsed.points.map((point) => point.slice()) : [],
+    localSegments: Array.isArray(parsed && parsed.segments) ? parsed.segments.map((segment) => Object.assign({}, segment)) : [],
+    localBBox: parsed && parsed.BBox || null,
+    localCenterlineBBox: parsed && parsed.centerlineBBox || null
+  };
+  if (!component || __number(component.Layer) !== 1) {
+    return Object.assign({}, parsed, local, {
+      points: [],
+      segments: [],
+      BBox: null,
+      centerlineBBox: null,
+      transformVerified: false,
+      transformStatus: 'non-top-unverified',
+      transformError: '非顶层封装实例未按板级坐标变换，保留局部证据且不参与板级碰撞判断'
+    });
+  }
+  const rotation = __number(component && component.Rotation) || 0;
+  const originX = __number(component && component.X);
+  const originY = __number(component && component.Y);
+  if (originX === null || originY === null) {
+    return Object.assign({}, parsed, local, {
+      BBox: null,
+      centerlineBBox: null,
+      segments: [],
+      points: [],
+      transformVerified: false,
+      transformStatus: 'missing-component-origin',
+      transformError: '顶层器件缺少有效 X/Y 坐标'
+    });
+  }
+  const theta = rotation * Math.PI / 180;
+  const cosine = Math.cos(theta);
+  const sine = Math.sin(theta);
+  const mapPoint = (x, y) => [
+    originX + x * cosine - y * sine,
+    originY + x * sine + y * cosine
+  ];
+  const sourcePoints = Array.isArray(parsed.points) ? parsed.points : [];
+  const sourceSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
+  const points = sourcePoints.map((point) => mapPoint(point[0], point[1]));
+  const segments = sourceSegments.map((segment) => {
+    const start = mapPoint(segment.startX, segment.startY);
+    const end = mapPoint(segment.endX, segment.endY);
+    return {
+      operation: segment.operation,
+      index: segment.index,
+      startX: start[0],
+      startY: start[1],
+      endX: end[0],
+      endY: end[1],
+      start,
+      end
+    };
+  });
+  return Object.assign({}, parsed, local, {
+    points,
+    segments,
+    centerlineBBox: __bboxOfPoints(points, 0),
+    BBox: __bboxOfPoints(points, parsed.strokeWidth),
+    closed: __isPolygonClosed(points),
+    transformVerified: true,
+    transformStatus: 'top-rotation-verified'
+  });
+}
+
+function __parseFootprintSource(source) {
+  const lines = String(source || '').split(/\\r?\\n/);
+  const records = [];
+  const errors = [];
+  let totalPolyCount = 0;
+  let parseIssueCount = 0;
+  let missingBBoxCount = 0;
+  let unsupportedSilkRecordCount = 0;
+  const silkRecordTypeCounts = {};
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
+    const separator = line.indexOf('||');
+    if (separator < 0) continue;
+    let meta;
+    let geometry;
+    try {
+      meta = JSON.parse(line.slice(0, separator));
+      geometry = JSON.parse(line.slice(separator + 2).replace(/\\|+\\s*$/, ''));
+    } catch (error) {
+      errors.push('第 ' + (lineIndex + 1) + ' 行 JSON 解析失败: ' + __errorText(error));
+      continue;
+    }
+    const recordType = String(meta && meta.type || 'UNKNOWN').toUpperCase();
+    const layer = __number(geometry && geometry.layerId);
+    const onSilkLayer = layer === 3 || layer === 4;
+    if (recordType === 'POLY') totalPolyCount += 1;
+    if (!onSilkLayer) continue;
+
+    const attrKey = recordType === 'ATTR' && geometry && geometry.key
+      ? String(geometry.key)
+      : null;
+    const countKey = attrKey
+      ? recordType + '|L' + layer + '|' + attrKey
+      : recordType + '|L' + layer;
+    silkRecordTypeCounts[countKey] = (silkRecordTypeCounts[countKey] || 0) + 1;
+
+    if (recordType === 'ATTR') {
+      if (attrKey === 'Footprint' || attrKey === 'Designator') continue;
+      unsupportedSilkRecordCount += 1;
+      continue;
+    }
+    if (recordType !== 'POLY') {
+      unsupportedSilkRecordCount += 1;
+      continue;
+    }
+
+    const width = __number(geometry && geometry.width) || 0;
+    const parsed = __parsePolyPath(geometry && geometry.path, width);
+    const record = {
+      sourceRecordId: meta.id || null,
+      primitiveId: meta.id || null,
+      layer,
+      width,
+      groupId: geometry && geometry.groupId !== undefined ? geometry.groupId : null,
+      netName: geometry && geometry.netName || null,
+      polyType: geometry && geometry.polyType || null,
+      path: parsed.path,
+      points: parsed.points,
+      segments: parsed.segments,
+      strokeWidth: parsed.strokeWidth,
+      closed: parsed.closed,
+      BBox: parsed.BBox,
+      centerlineBBox: parsed.centerlineBBox,
+      complete: parsed.complete,
+      parseStatus: parsed.parseStatus,
+      unresolvedOperations: parsed.unresolvedOperations
+    };
+    if (!parsed.complete) parseIssueCount += 1;
+    if (!parsed.BBox) missingBBoxCount += 1;
+    records.push(record);
+  }
+
+  return {
+    records,
+    sourceLineCount: lines.filter((line) => line.trim() !== '').length,
+    totalPolyCount,
+    silkPolyCount: records.length,
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    parseIssueCount,
+    missingBBoxCount,
+    errors
+  };
+}
+
+async function __attachPcbBBoxes(objects, getBox, fallbackKind) {
+  const rows = await __attachBBoxes(objects, getBox, fallbackKind || 'PCB 图元');
+  for (const row of rows) {
+    if (row.BBox && typeof row.BBox === 'object') continue;
+    if (fallbackKind === 'line') {
+      const box = __lineFallbackBox(row);
+      if (box) {
+        row.BBox = box;
+        row.BBoxSource = 'line-endpoints-and-width-fallback';
+      }
+    } else if (fallbackKind === 'polyline') {
+      const box = __polylineFallbackBox(row);
+      if (box) {
+        row.BBox = box;
+        row.BBoxSource = 'polyline-confirmed-polygon-fallback';
+      }
+    }
+  }
+  return rows;
+}
+
+function __rectangleBox(item) {
+  if (!item) return null;
+  if (item.BBox && typeof item.BBox === 'object') return item.BBox;
+  const x = Number(item.TopLeftX !== undefined ? item.TopLeftX : item.X);
+  const y = Number(item.TopLeftY !== undefined ? item.TopLeftY : item.Y);
+  const width = Number(item.Width);
+  const height = Number(item.Height);
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  return { minX: x, minY: y, maxX: x + width, maxY: y + height };
+}
+
 function __base64(bytes) {
   let binary = '';
   const chunk = 0x8000;
@@ -260,29 +745,72 @@ const __schematic = {
   wires: [],
   attributes: [],
   texts: [],
+  rectangles: [],
+  polygons: [],
   erc: null,
   bom: null,
   netlist: null
 };
+const __collectionStatus = {
+  schematics: null,
+  pages: {},
+  pcb: {}
+};
 
-const __schsResult = await __take('schematic', 'getAllSchematicsInfo', () => eda.dmt_Schematic.getAllSchematicsInfo());
-const __schs = __schsResult.ok && Array.isArray(__schsResult.value) ? __schsResult.value : [];
+const __schsResult = await __take(
+  'schematic',
+  'getAllSchematicsInfo',
+  () => __readCollection(() => eda.dmt_Schematic.getAllSchematicsInfo(), 'getAllSchematicsInfo')
+);
+const __schsRead = __schsResult.ok
+  && __schsResult.value
+  && Array.isArray(__schsResult.value.items)
+  ? __schsResult.value
+  : {
+    ok: false,
+    items: [],
+    attempts: 1,
+    elapsedMs: __schsResult.elapsedMs,
+    error: __schsResult.error || 'getAllSchematicsInfo 未返回集合结果',
+    confirmedEmpty: false
+  };
+const __schs = __schsRead.ok ? __schsRead.items : [];
+__collectionStatus.schematics = __readCollectionStatus(__schsRead, __schs.length);
 __schematic.schematics = __clean(__schs, 0);
 
-const __pagesResult = await __take('schematic', 'getAllSchematicPagesInfo', () => eda.dmt_Schematic.getAllSchematicPagesInfo());
-const __pages = __pagesResult.ok && Array.isArray(__pagesResult.value) ? __pagesResult.value : [];
+const __pagesResult = await __take(
+  'schematic',
+  'getAllSchematicPagesInfo',
+  () => __readCollection(() => eda.dmt_Schematic.getAllSchematicPagesInfo(), 'getAllSchematicPagesInfo')
+);
+const __pagesRead = __pagesResult.ok
+  && __pagesResult.value
+  && Array.isArray(__pagesResult.value.items)
+  ? __pagesResult.value
+  : {
+    ok: false,
+    items: [],
+    attempts: 1,
+    elapsedMs: __pagesResult.elapsedMs,
+    error: __pagesResult.error || 'getAllSchematicPagesInfo 未返回集合结果',
+    confirmedEmpty: false
+  };
+const __pages = __pagesRead.ok ? __pagesRead.items : [];
+__collectionStatus.schematicPages = __readCollectionStatus(__pagesRead, __pages.length);
 const __schNameByUuid = new Map(__schs.map((sch) => [String(sch.uuid), String(sch.name || '')]));
 
 for (let pageIndex = 0; pageIndex < __pages.length; pageIndex += 1) {
   const page = __pages[pageIndex];
   const opened = await __take('schematic', 'openDocument:' + page.name, () => eda.dmt_EditorControl.openDocument(page.uuid));
   if (opened.ok) await __sleep(550);
+  const __pageCollectionStatus = {};
 
   const allResult = await __take('schematic-page', 'getAllComponents:' + page.name, async () => {
     const all = await __readAll(() => eda.sch_PrimitiveComponent.getAll(), 4);
     return Array.isArray(all) ? all : [];
   });
   const allObjects = allResult.ok ? allResult.value : [];
+  __pageCollectionStatus.components = __takeCollectionStatus(allResult, allObjects, 4);
   const componentRows = allObjects.map((component) => {
     const state = __state(component);
     const componentType = typeof component.getState_ComponentType === 'function'
@@ -293,6 +821,8 @@ for (let pageIndex = 0; pageIndex < __pages.length; pageIndex += 1) {
   const parts = componentRows.filter((component) => component.ComponentType === 'part');
 
   const pins = {};
+  const pinErrors = [];
+  let pinCount = 0;
   for (const component of parts) {
     const primitiveId = component.PrimitiveId;
     if (!primitiveId) continue;
@@ -302,15 +832,71 @@ for (let pageIndex = 0; pageIndex < __pages.length; pageIndex += 1) {
     pins[primitiveId] = pinResult.ok && Array.isArray(pinResult.value)
       ? pinResult.value.map((pin) => __state(pin))
       : [];
-    if (!pinResult.ok) pins[primitiveId] = { __error: pinResult.error };
+    if (pinResult.ok && Array.isArray(pinResult.value)) pinCount += pinResult.value.length;
+    if (!pinResult.ok) {
+      pins[primitiveId] = { __error: pinResult.error };
+      pinErrors.push(primitiveId + ': ' + __errorText(pinResult.error));
+    }
   }
+  __pageCollectionStatus.pins = {
+    ok: pinErrors.length === 0,
+    itemCount: pinCount,
+    attempts: 1,
+    elapsedMs: null,
+    error: pinErrors.length ? pinErrors.join('; ') : null,
+    confirmedEmpty: pinErrors.length === 0 && pinCount === 0
+  };
 
   const wiresResult = await __take('schematic-page', 'getAllWires:' + page.name, () => eda.sch_PrimitiveWire.getAll());
   const attrsResult = await __take('schematic-page', 'getAllAttributes:' + page.name, () => eda.sch_PrimitiveAttribute.getAll());
   const textsResult = await __take('schematic-page', 'getAllTexts:' + page.name, () => eda.sch_PrimitiveText.getAll());
+  const rectanglesResult = await __take('schematic-page', 'getAllRectangles:' + page.name, () =>
+    __readAll(() => eda.sch_PrimitiveRectangle.getAll(), 4));
+  const polygonsResult = await __take('schematic-page', 'getAllPolygons:' + page.name, () => eda.sch_PrimitivePolygon.getAll());
   const wires = wiresResult.ok && Array.isArray(wiresResult.value) ? wiresResult.value.map((item) => __state(item)) : [];
-  const attributes = attrsResult.ok && Array.isArray(attrsResult.value) ? attrsResult.value.map((item) => __state(item)) : [];
-  const texts = textsResult.ok && Array.isArray(textsResult.value) ? textsResult.value.map((item) => __state(item)) : [];
+  const attributes = attrsResult.ok && Array.isArray(attrsResult.value)
+    ? await __attachBBoxes(attrsResult.value, (ids) => eda.sch_Primitive.getPrimitivesBBox(ids), '属性')
+    : [];
+  const texts = textsResult.ok && Array.isArray(textsResult.value)
+    ? await __attachBBoxes(textsResult.value, (ids) => eda.sch_Primitive.getPrimitivesBBox(ids), '文本')
+    : [];
+  const rectangles = rectanglesResult.ok && Array.isArray(rectanglesResult.value)
+    ? (await __attachBBoxes(rectanglesResult.value, (ids) => eda.sch_Primitive.getPrimitivesBBox(ids), '矩形'))
+      .map((item) => {
+        const box = __rectangleBox(item);
+        return Object.assign({}, item, {
+          BBox: box,
+          BBoxSource: item.BBoxSource || (box ? 'rectangle-coordinate-fallback' : null)
+        });
+      })
+    : [];
+  const polygons = polygonsResult.ok && Array.isArray(polygonsResult.value)
+    ? polygonsResult.value.map((item) => {
+      const state = __state(item);
+      const sourceLine = state.Line !== undefined
+        ? state.Line
+        : (state.line !== undefined ? state.line : (state.Points || state.points || []));
+      const parsed = __parsePolyPath(sourceLine, __number(state.LineWidth) || 0);
+      return Object.assign({}, state, {
+        Line: parsed.path,
+        closed: parsed.closed,
+        segments: parsed.segments,
+        BBox: parsed.BBox,
+        centerlineBBox: parsed.centerlineBBox,
+        BBoxSource: parsed.BBox ? 'polygon-state-path' : null,
+        parseStatus: parsed.parseStatus,
+        unresolvedOperations: parsed.unresolvedOperations,
+        source: 'polygon-collection',
+        readStatus: 'ok'
+      });
+    })
+    : [];
+  __pageCollectionStatus.wires = __takeCollectionStatus(wiresResult, wiresResult.ok ? wiresResult.value : null, 1);
+  __pageCollectionStatus.attributes = __takeCollectionStatus(attrsResult, attrsResult.ok ? attrsResult.value : null, 1);
+  __pageCollectionStatus.texts = __takeCollectionStatus(textsResult, textsResult.ok ? textsResult.value : null, 1);
+  __pageCollectionStatus.rectangles = __takeCollectionStatus(rectanglesResult, rectanglesResult.ok ? rectanglesResult.value : null, 4);
+  __pageCollectionStatus.polygons = __takeCollectionStatus(polygonsResult, polygonsResult.ok ? polygonsResult.value : null, 1);
+  __collectionStatus.pages[String(page.uuid || page.name || pageIndex)] = __pageCollectionStatus;
 
   __schematic.pages.push({
     index: pageIndex,
@@ -326,6 +912,9 @@ for (let pageIndex = 0; pageIndex < __pages.length; pageIndex += 1) {
     wires,
     attributes,
     texts,
+    rectangles,
+    polygons,
+    collectionStatus: __pageCollectionStatus,
     openResult: opened.ok ? { ok: true } : { ok: false, error: opened.error }
   });
   __schematic.components.push(...parts.map((component) => Object.assign({
@@ -337,6 +926,16 @@ for (let pageIndex = 0; pageIndex < __pages.length; pageIndex += 1) {
   __schematic.wires.push(...wires.map((wire) => Object.assign({ pageName: page.name || null, pageUuid: page.uuid || null }, wire)));
   __schematic.attributes.push(...attributes.map((attribute) => Object.assign({ pageName: page.name || null, pageUuid: page.uuid || null }, attribute)));
   __schematic.texts.push(...texts.map((item) => Object.assign({ pageName: page.name || null, pageUuid: page.uuid || null, schematicName: __schNameByUuid.get(String(page.parentSchematicUuid || '')) || null }, item)));
+  __schematic.rectangles.push(...rectangles.map((item) => Object.assign({
+    pageName: page.name || null,
+    pageUuid: page.uuid || null,
+    schematicName: __schNameByUuid.get(String(page.parentSchematicUuid || '')) || null
+  }, item)));
+  __schematic.polygons.push(...polygons.map((item) => Object.assign({
+    pageName: page.name || null,
+    pageUuid: page.uuid || null,
+    schematicName: __schNameByUuid.get(String(page.parentSchematicUuid || '')) || null
+  }, item)));
 }
 
 if (__pages.length) {
@@ -367,12 +966,18 @@ const __pcb = {
   pcbs: [],
   components: [],
   componentPins: {},
+  footprintSources: [],
+  footprintSourceStatus: null,
+  builtinSilk: [],
+  builtinSilkSummary: null,
   pads: [],
   lines: [],
   vias: [],
   pours: [],
   poured: [],
   strings: [],
+  attributes: [],
+  designators: [],
   polylines: [],
   arcs: [],
   fills: [],
@@ -383,11 +988,30 @@ const __pcb = {
   dfmAvailability: null,
   dfmCheck: null,
   bom: null,
-  netlist: null
+  netlist: null,
+  collectionStatus: {}
 };
+__collectionStatus.pcb = __pcb.collectionStatus;
 
-const __pcbsResult = await __take('pcb', 'getAllPcbsInfo', () => eda.dmt_Pcb.getAllPcbsInfo());
-const __pcbs = __pcbsResult.ok && Array.isArray(__pcbsResult.value) ? __pcbsResult.value : [];
+const __pcbsResult = await __take(
+  'pcb',
+  'getAllPcbsInfo',
+  () => __readCollection(() => eda.dmt_Pcb.getAllPcbsInfo(), 'getAllPcbsInfo')
+);
+const __pcbsRead = __pcbsResult.ok
+  && __pcbsResult.value
+  && Array.isArray(__pcbsResult.value.items)
+  ? __pcbsResult.value
+  : {
+    ok: false,
+    items: [],
+    attempts: 1,
+    elapsedMs: __pcbsResult.elapsedMs,
+    error: __pcbsResult.error || 'getAllPcbsInfo 未返回集合结果',
+    confirmedEmpty: false
+  };
+const __pcbs = __pcbsRead.ok ? __pcbsRead.items : [];
+__pcb.collectionStatus.pcbs = __readCollectionStatus(__pcbsRead, __pcbs.length);
 __pcb.pcbs = __clean(__pcbs, 0);
 
 if (__pcbs.length) {
@@ -404,16 +1028,231 @@ if (__pcbs.length) {
     ['pours', () => eda.pcb_PrimitivePour.getAll()],
     ['poured', () => eda.pcb_PrimitivePoured.getAll()],
     ['strings', () => eda.pcb_PrimitiveString.getAll()],
+    ['attributes', () => eda.pcb_PrimitiveAttribute.getAll()],
     ['polylines', () => eda.pcb_PrimitivePolyline.getAll()],
     ['arcs', () => eda.pcb_PrimitiveArc.getAll()],
     ['fills', () => eda.pcb_PrimitiveFill.getAll()],
     ['regions', () => eda.pcb_PrimitiveRegion.getAll()]
   ]) {
     const result = await __take('pcb', 'getAll:' + name, () => __readAll(fn, 4));
-    const rows = result.ok && Array.isArray(result.value) ? result.value.map((item) => __state(item)) : [];
+    const rows = result.ok && Array.isArray(result.value)
+      ? result.value.map((item) => {
+        const state = __state(item);
+        if (name === 'components' && typeof item.getState_Footprint === 'function') {
+          try {
+            state.Footprint = __clean(item.getState_Footprint(), 0);
+          } catch (error) {
+            state.Footprint = null;
+            state.FootprintError = __errorText(error);
+          }
+        }
+        return state;
+      })
+      : [];
     __pcb[name] = rows;
     pcbObjects[name] = result.ok && Array.isArray(result.value) ? result.value : [];
+    __pcb.collectionStatus[name] = __takeCollectionStatus(result, result.ok ? result.value : null, 4);
   }
+
+  const footprintSourceByKey = new Map();
+  for (const component of __pcb.components) {
+    const footprint = component && component.Footprint;
+    if (!footprint || !footprint.uuid) continue;
+    const libraryUuid = footprint.libraryUuid || null;
+    const footprintUuid = footprint.uuid;
+    const key = String(libraryUuid || '') + ':' + String(footprintUuid);
+    if (footprintSourceByKey.has(key)) continue;
+
+    const sourceResult = await __take('pcb', 'getDocumentSource:' + key, () =>
+      eda.lib_Footprint.getDocumentSource(footprintUuid, libraryUuid || undefined)
+    );
+    const sourceValue = sourceResult.ok ? sourceResult.value : null;
+    const sourceOk = sourceResult.ok && typeof sourceValue === 'string' && sourceValue.trim() !== '';
+    const parsedSource = sourceOk
+      ? __parseFootprintSource(sourceValue)
+      : {
+        records: [],
+        sourceLineCount: 0,
+        totalPolyCount: 0,
+        silkPolyCount: 0,
+        silkRecordTypeCounts: {},
+        unsupportedSilkRecordCount: 0,
+        parseIssueCount: 0,
+        missingBBoxCount: 0,
+        errors: []
+      };
+    const sourceError = sourceOk
+      ? null
+      : (sourceResult.error || (typeof sourceValue === 'string' ? 'getDocumentSource 返回空源码' : 'getDocumentSource 未返回源码字符串'));
+    const sourceEntry = {
+      key,
+      libraryUuid,
+      footprintUuid,
+      name: footprint.name || null,
+      ok: sourceOk,
+      readStatus: {
+        ok: sourceOk,
+        attempts: 1,
+        elapsedMs: sourceResult.elapsedMs || null,
+        sourceType: sourceValue === null || sourceValue === undefined ? String(sourceValue) : typeof sourceValue,
+        sourceLength: typeof sourceValue === 'string' ? sourceValue.length : null,
+        error: sourceError
+      },
+      sourceLineCount: parsedSource.sourceLineCount,
+      totalPolyCount: parsedSource.totalPolyCount,
+      silkPolyCount: parsedSource.silkPolyCount,
+      silkRecordTypeCounts: parsedSource.silkRecordTypeCounts,
+      unsupportedSilkRecordCount: parsedSource.unsupportedSilkRecordCount,
+      parseIssueCount: parsedSource.parseIssueCount,
+      missingBBoxCount: parsedSource.missingBBoxCount,
+      errors: parsedSource.errors,
+      records: parsedSource.records
+    };
+    __pcb.footprintSources.push(sourceEntry);
+    footprintSourceByKey.set(key, sourceEntry);
+  }
+
+  for (const component of __pcb.components) {
+    const footprint = component && component.Footprint;
+    if (!footprint || !footprint.uuid) continue;
+    const key = String(footprint.libraryUuid || '') + ':' + String(footprint.uuid);
+    const source = footprintSourceByKey.get(key);
+    if (!source || !source.ok) continue;
+    for (const record of source.records) {
+      const expanded = __transformPolyPath(record, component);
+      __pcb.builtinSilk.push(Object.assign({
+        componentId: component.PrimitiveId || null,
+        sourceType: 'footprint-builtin',
+        designator: component.Designator || null,
+        componentLayer: __number(component.Layer),
+        componentX: __number(component.X),
+        componentY: __number(component.Y),
+        componentRotation: __number(component.Rotation),
+        libraryUuid: source.libraryUuid,
+        footprintUuid: source.footprintUuid,
+        footprintName: source.name,
+        sourceRecordId: record.sourceRecordId,
+        primitiveId: record.primitiveId
+      }, expanded));
+    }
+  }
+
+  const silkCollectionNames = ['pcbs', 'components', 'attributes', 'strings', 'lines', 'polylines', 'arcs', 'fills', 'regions'];
+  const silkCollectionStatus = {};
+  const failedSilkCollections = [];
+  for (const name of silkCollectionNames) {
+    const status = __pcb.collectionStatus[name] || null;
+    silkCollectionStatus[name] = status;
+    if (!status || status.ok !== true) failedSilkCollections.push(name);
+  }
+  const sourceReadFailureCount = __pcb.footprintSources.filter((item) => !item.ok).length;
+  const missingFootprintComponentCount = __pcb.components.filter((component) =>
+    !component || !component.Footprint || !component.Footprint.uuid
+  ).length;
+  const unverifiedTransformCount = __pcb.builtinSilk.filter((item) => item.transformVerified !== true).length;
+  const nonTopComponentCount = __pcb.components.filter((component) => __number(component && component.Layer) !== 1).length;
+  const unresolvedOperationCount = __pcb.builtinSilk.reduce(
+    (sum, item) => sum + (Array.isArray(item.unresolvedOperations) ? item.unresolvedOperations.length : 0),
+    0
+  );
+  const incompleteRecordCount = __pcb.builtinSilk.filter((item) => item.complete !== true).length;
+  const missingBBoxCount = __pcb.builtinSilk.filter((item) => !item.BBox).length;
+  const sourceParseIssueCount = __pcb.footprintSources.reduce((sum, item) => sum + (item.parseIssueCount || 0), 0);
+  const sourceMissingBBoxCount = __pcb.footprintSources.reduce((sum, item) => sum + (item.missingBBoxCount || 0), 0);
+  const unsupportedSilkRecordCount = __pcb.footprintSources.reduce(
+    (sum, item) => sum + (item.unsupportedSilkRecordCount || 0),
+    0
+  );
+  const silkRecordTypeCounts = {};
+  for (const item of __pcb.footprintSources) {
+    for (const [key, count] of Object.entries(item.silkRecordTypeCounts || {})) {
+      silkRecordTypeCounts[key] = (silkRecordTypeCounts[key] || 0) + (Number(count) || 0);
+    }
+  }
+  const topVerifiedCount = __pcb.builtinSilk.filter((item) => item.transformVerified === true).length;
+  const qualifiedBuiltinSilkCount = __pcb.builtinSilk.filter((item) => item
+    && item.transformVerified === true
+    && item.componentLayer === 1
+    && (item.layer === 3 || item.layer === 4)).length;
+  const layerCounts = {};
+  for (const item of __pcb.builtinSilk) {
+    const key = String(item.layer);
+    layerCounts[key] = (layerCounts[key] || 0) + 1;
+  }
+  __pcb.footprintSourceStatus = {
+    ok: __pcb.footprintSources.length === 0
+      ? missingFootprintComponentCount === 0 && failedSilkCollections.length === 0
+      : sourceReadFailureCount === 0,
+    sourceCount: __pcb.footprintSources.length,
+    readSuccessCount: __pcb.footprintSources.length - sourceReadFailureCount,
+    readFailureCount: sourceReadFailureCount,
+    missingFootprintComponentCount,
+    totalPolyCount: __pcb.footprintSources.reduce((sum, item) => sum + (item.totalPolyCount || 0), 0),
+    silkPolyCount: __pcb.footprintSources.reduce((sum, item) => sum + (item.silkPolyCount || 0), 0),
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    parseIssueCount: sourceParseIssueCount,
+    missingBBoxCount: sourceMissingBBoxCount,
+    failedCollections: failedSilkCollections
+  };
+  __pcb.builtinSilkSummary = {
+    componentCount: __pcb.components.length,
+    topComponentCount: __pcb.components.length - nonTopComponentCount,
+    nonTopComponentCount,
+    missingFootprintComponentCount,
+    expandedRecordCount: __pcb.builtinSilk.length,
+    builtinSilkCount: __pcb.builtinSilk.length,
+    qualifiedBuiltinSilkCount,
+    unqualifiedBuiltinSilkCount: __pcb.builtinSilk.length - qualifiedBuiltinSilkCount,
+    topVerifiedCount,
+    unverifiedTransformCount,
+    unresolvedOperationCount,
+    incompleteRecordCount,
+    missingBBoxCount,
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    layerCounts,
+    collectionStatus: silkCollectionStatus,
+    failedCollections: failedSilkCollections,
+    complete: failedSilkCollections.length === 0
+      && missingFootprintComponentCount === 0
+      && sourceReadFailureCount === 0
+      && sourceParseIssueCount === 0
+      && sourceMissingBBoxCount === 0
+      && unsupportedSilkRecordCount === 0
+      && unverifiedTransformCount === 0
+      && unresolvedOperationCount === 0
+      && incompleteRecordCount === 0
+      && missingBBoxCount === 0
+  };
+
+  const attributeRows = pcbObjects.attributes.length
+    ? await __attachPcbBBoxes(pcbObjects.attributes, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids))
+    : [];
+  __pcb.attributes = attributeRows;
+  __pcb.designators = attributeRows.filter((item) => item.Key === 'Designator');
+
+  if (pcbObjects.strings.length) {
+    __pcb.strings = await __attachPcbBBoxes(
+      pcbObjects.strings,
+      (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids)
+    );
+  }
+  __pcb.lines = pcbObjects.lines.length
+    ? await __attachPcbBBoxes(pcbObjects.lines, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids), 'line')
+    : [];
+  __pcb.polylines = pcbObjects.polylines.length
+    ? await __attachPcbBBoxes(pcbObjects.polylines, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids), 'polyline')
+    : [];
+  __pcb.arcs = pcbObjects.arcs.length
+    ? await __attachPcbBBoxes(pcbObjects.arcs, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids))
+    : [];
+  __pcb.fills = pcbObjects.fills.length
+    ? await __attachPcbBBoxes(pcbObjects.fills, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids))
+    : [];
+  __pcb.regions = pcbObjects.regions.length
+    ? await __attachPcbBBoxes(pcbObjects.regions, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids))
+    : [];
 
   for (const component of pcbObjects.components) {
     const primitiveId = typeof component.getState_PrimitiveId === 'function'
@@ -473,6 +1312,8 @@ if (__pcbs.length) {
 return {
   ready: __ready,
   sections: __sections,
+  collectionRetries: __collectionRetries,
+  collectionStatus: __collectionStatus,
   elapsedMs: Date.now() - __started,
   projectInfo: __projectInfoResult.ok ? __clean(__projectInfoResult.value, 0) : null,
   schematic: __schematic,
@@ -504,12 +1345,64 @@ function pageGeometry(page) {
   return null;
 }
 
+function rectangleFallbackBox(item) {
+  if (!item || typeof item !== 'object') return null;
+  const x = Number(item.TopLeftX !== undefined ? item.TopLeftX : item.X);
+  const y = Number(item.TopLeftY !== undefined ? item.TopLeftY : item.Y);
+  const width = Number(item.Width);
+  const height = Number(item.Height);
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  return common.normalizeBox({
+    minX: x,
+    minY: y,
+    maxX: x + width,
+    maxY: y + height
+  });
+}
+
+function normalizePathRecord(item) {
+  if (!item || typeof item !== 'object') return item;
+  return Object.assign({}, item, {
+    BBox: common.normalizeBox(item.BBox),
+    centerlineBBox: common.normalizeBox(item.centerlineBBox),
+    localBBox: common.normalizeBox(item.localBBox),
+    localCenterlineBBox: common.normalizeBox(item.localCenterlineBBox)
+  });
+}
+
+function collectionReadHealthy(status) {
+  return !!(status && status.ok === true);
+}
+
 function normalizeSchematic(raw) {
   const source = raw || {};
   const pages = Array.isArray(source.pages) ? source.pages : [];
-  const normalizedPages = pages.map((page) => Object.assign({}, page, {
-    geometry: pageGeometry(page)
-  }));
+  const normalizedPages = pages.map((page) => {
+    const rectangles = (Array.isArray(page.rectangles) ? page.rectangles : []).map((item) => {
+      const box = common.normalizeBox(item && item.BBox);
+      const fallback = box || rectangleFallbackBox(item);
+      return Object.assign({}, item, { BBox: fallback });
+    });
+    const polygons = (Array.isArray(page.polygons) ? page.polygons : []).map(normalizePathRecord);
+    return Object.assign({}, page, {
+      geometry: pageGeometry(page),
+      rectangles,
+      polygons
+    });
+  });
+  const pageRectangles = normalizedPages.flatMap((page) => page.rectangles || []);
+  const topRectangleSource = Array.isArray(source.rectangles) && source.rectangles.length
+    ? source.rectangles
+    : pageRectangles;
+  const topRectangles = topRectangleSource.map((item) => {
+    const box = common.normalizeBox(item && item.BBox);
+    return Object.assign({}, item, { BBox: box || rectangleFallbackBox(item) });
+  });
+  const pagePolygons = normalizedPages.flatMap((page) => page.polygons || []);
+  const topPolygonSource = Array.isArray(source.polygons) && source.polygons.length
+    ? source.polygons
+    : pagePolygons;
+  const topPolygons = topPolygonSource.map(normalizePathRecord);
   return {
     schematics: Array.isArray(source.schematics) ? source.schematics : [],
     pages: normalizedPages,
@@ -518,6 +1411,9 @@ function normalizeSchematic(raw) {
     wires: Array.isArray(source.wires) ? source.wires : [],
     attributes: Array.isArray(source.attributes) ? source.attributes : [],
     texts: Array.isArray(source.texts) ? source.texts : [],
+    rectangles: topRectangles,
+    polygons: topPolygons,
+    collectionStatus: source.collectionStatus || {},
     erc: common.normalizeErc(source.erc),
     bom: source.bom && source.bom.ok
       ? common.parseBomPayload(source.bom.value)
@@ -544,24 +1440,190 @@ function normalizeSchematic(raw) {
 
 function normalizePcb(raw) {
   const source = raw || {};
+  const attributes = Array.isArray(source.attributes) ? source.attributes : [];
+  const designators = Array.isArray(source.designators) && source.designators.length
+    ? source.designators
+    : attributes.filter((item) => item && item.Key === 'Designator');
+  const silkLayers = new Set([3, 4]);
+  const countOnSilk = (name) => (Array.isArray(source[name]) ? source[name] : [])
+    .filter((item) => silkLayers.has(common.finite(item && item.Layer))).length;
+  const footprintSources = (Array.isArray(source.footprintSources) ? source.footprintSources : []).map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    return Object.assign({}, item, {
+      records: (Array.isArray(item.records) ? item.records : []).map(normalizePathRecord)
+    });
+  });
+  const builtinSilk = (Array.isArray(source.builtinSilk) ? source.builtinSilk : []).map(normalizePathRecord);
+  const collectionStatus = source.collectionStatus || {};
   const base = {
     pcbs: Array.isArray(source.pcbs) ? source.pcbs : [],
     components: Array.isArray(source.components) ? source.components : [],
     componentPins: source.componentPins || {},
+    footprintSources,
+    builtinSilk,
     pads: Array.isArray(source.pads) ? source.pads : [],
     lines: Array.isArray(source.lines) ? source.lines : [],
     vias: Array.isArray(source.vias) ? source.vias : [],
     pours: Array.isArray(source.pours) ? source.pours : [],
     poured: Array.isArray(source.poured) ? source.poured : [],
     strings: Array.isArray(source.strings) ? source.strings : [],
+    attributes,
+    designators,
     polylines: Array.isArray(source.polylines) ? source.polylines : [],
     arcs: Array.isArray(source.arcs) ? source.arcs : [],
     fills: Array.isArray(source.fills) ? source.fills : [],
     regions: Array.isArray(source.regions) ? source.regions : [],
     nets: Array.isArray(source.nets) ? source.nets : []
   };
+  const designatorLayerCounts = {};
+  for (const item of designators) {
+    const key = String(common.finite(item && item.Layer) ?? 'unknown');
+    designatorLayerCounts[key] = (designatorLayerCounts[key] || 0) + 1;
+  }
+  const silkCollectionNames = ['pcbs', 'components', 'attributes', 'strings', 'lines', 'polylines', 'arcs', 'fills', 'regions'];
+  const failedSilkCollections = silkCollectionNames.filter((name) => !collectionReadHealthy(collectionStatus[name]));
+  const sourceReadFailureCount = footprintSources.filter((item) => !item || item.ok !== true).length;
+  const missingFootprintComponentCount = base.components.filter((component) =>
+    !component || !component.Footprint || !component.Footprint.uuid
+  ).length;
+  const nonTopComponentCount = base.components.filter((component) => common.finite(component && component.Layer) !== 1).length;
+  const unverifiedTransformCount = builtinSilk.filter((item) => item && item.transformVerified !== true).length;
+  const unresolvedOperationCount = builtinSilk.reduce(
+    (sum, item) => sum + (Array.isArray(item && item.unresolvedOperations) ? item.unresolvedOperations.length : 0),
+    0
+  );
+  const incompleteRecordCount = builtinSilk.filter((item) => !item || item.complete !== true).length;
+  const missingBBoxCount = builtinSilk.filter((item) => !item || !item.BBox).length;
+  const sourceParseIssueCount = footprintSources.reduce(
+    (sum, item) => sum + (item && Number.isFinite(Number(item.parseIssueCount)) ? Number(item.parseIssueCount) : 0),
+    0
+  );
+  const sourceMissingBBoxCount = footprintSources.reduce(
+    (sum, item) => sum + (item && Number.isFinite(Number(item.missingBBoxCount)) ? Number(item.missingBBoxCount) : 0),
+    0
+  );
+  const unsupportedSilkRecordCount = footprintSources.reduce(
+    (sum, item) => sum + (item && Number.isFinite(Number(item.unsupportedSilkRecordCount))
+      ? Number(item.unsupportedSilkRecordCount)
+      : 0),
+    0
+  );
+  const silkRecordTypeCounts = {};
+  for (const item of footprintSources) {
+    for (const [key, count] of Object.entries(item && item.silkRecordTypeCounts || {})) {
+      silkRecordTypeCounts[key] = (silkRecordTypeCounts[key] || 0) + (Number(count) || 0);
+    }
+  }
+  const rawBuiltinSummary = source.builtinSilkSummary || {};
+  const qualifiedBuiltinSilkCount = builtinSilk.filter((item) => item
+    && item.transformVerified === true
+    && item.componentLayer === 1
+    && (item.layer === 3 || item.layer === 4)).length;
+  const builtinSilkSummary = Object.assign({
+    componentCount: base.components.length,
+    topComponentCount: base.components.length - nonTopComponentCount,
+    nonTopComponentCount,
+    missingFootprintComponentCount,
+    expandedRecordCount: builtinSilk.length,
+    builtinSilkCount: builtinSilk.length,
+    qualifiedBuiltinSilkCount,
+    unqualifiedBuiltinSilkCount: builtinSilk.length - qualifiedBuiltinSilkCount,
+    topVerifiedCount: builtinSilk.filter((item) => item && item.transformVerified === true).length,
+    unverifiedTransformCount,
+    unresolvedOperationCount,
+    incompleteRecordCount,
+    missingBBoxCount,
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    layerCounts: {},
+    collectionStatus: Object.fromEntries(silkCollectionNames.map((name) => [name, collectionStatus[name] || null])),
+    failedCollections: failedSilkCollections
+  }, rawBuiltinSummary, {
+    builtinSilkCount: builtinSilk.length,
+    qualifiedBuiltinSilkCount,
+    unqualifiedBuiltinSilkCount: builtinSilk.length - qualifiedBuiltinSilkCount,
+    unverifiedTransformCount,
+    unresolvedOperationCount,
+    incompleteRecordCount,
+    missingBBoxCount,
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    failedCollections: failedSilkCollections
+  });
+  const footprintSourceStatus = Object.assign({
+    ok: sourceReadFailureCount === 0 && missingFootprintComponentCount === 0,
+    sourceCount: footprintSources.length,
+    readSuccessCount: footprintSources.length - sourceReadFailureCount,
+    readFailureCount: sourceReadFailureCount,
+    missingFootprintComponentCount,
+    totalPolyCount: footprintSources.reduce((sum, item) => sum + (Number(item && item.totalPolyCount) || 0), 0),
+    silkPolyCount: footprintSources.reduce((sum, item) => sum + (Number(item && item.silkPolyCount) || 0), 0),
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    parseIssueCount: sourceParseIssueCount,
+    missingBBoxCount: sourceMissingBBoxCount,
+    failedCollections: failedSilkCollections
+  }, source.footprintSourceStatus || {}, {
+    readFailureCount: sourceReadFailureCount,
+    missingFootprintComponentCount,
+    silkRecordTypeCounts,
+    unsupportedSilkRecordCount,
+    parseIssueCount: sourceParseIssueCount,
+    missingBBoxCount: sourceMissingBBoxCount,
+    failedCollections: failedSilkCollections
+  });
+  const coverageComplete = failedSilkCollections.length === 0
+    && missingFootprintComponentCount === 0
+    && sourceReadFailureCount === 0
+    && sourceParseIssueCount === 0
+    && sourceMissingBBoxCount === 0
+    && unsupportedSilkRecordCount === 0
+    && unverifiedTransformCount === 0
+    && unresolvedOperationCount === 0
+    && incompleteRecordCount === 0
+    && missingBBoxCount === 0;
+  builtinSilkSummary.complete = coverageComplete;
+  footprintSourceStatus.complete = coverageComplete;
+  const coverageProblems = [];
+  if (failedSilkCollections.length) coverageProblems.push(`丝印相关集合读取异常: ${failedSilkCollections.join(', ')}`);
+  if (missingFootprintComponentCount) coverageProblems.push(`${missingFootprintComponentCount} 个器件缺少可读取的封装信息`);
+  if (sourceReadFailureCount) coverageProblems.push(`${sourceReadFailureCount} 个唯一封装源码读取失败`);
+  if (sourceParseIssueCount) coverageProblems.push(`${sourceParseIssueCount} 条封装丝印路径解析不完整`);
+  if (sourceMissingBBoxCount) coverageProblems.push(`${sourceMissingBBoxCount} 条封装源码路径缺少局部包围盒`);
+  if (unsupportedSilkRecordCount) coverageProblems.push(`${unsupportedSilkRecordCount} 条封装 3/4 层丝印记录类型尚不支持`);
+  if (unverifiedTransformCount) coverageProblems.push(`${unverifiedTransformCount} 条封装内建丝印实例的板级变换未验证`);
+  if (unresolvedOperationCount) coverageProblems.push(`${unresolvedOperationCount} 个封装丝印路径操作尚未解析`);
+  if (incompleteRecordCount) coverageProblems.push(`${incompleteRecordCount} 条封装内建丝印记录不完整`);
+  if (missingBBoxCount) coverageProblems.push(`${missingBBoxCount} 条封装内建丝印记录缺少板级包围盒`);
+  const coverageReason = coverageProblems.length
+    ? coverageProblems.join('；') + '。'
+    : '已按唯一封装读取源码，并完整展开、变换和校验 3/4 层 POLY 内建丝印；Footprint/Designator 属性由 PCB 属性集合另行覆盖。';
   return Object.assign(base, {
     boardBounds: common.extractBoardBounds(base),
+    footprintSourceStatus,
+    builtinSilkSummary,
+    collectionStatus,
+    silkCoverage: {
+      complete: coverageComplete,
+      scope: '板级 3/4 层字符串、属性图元、可枚举板级图元与封装源码展开的 3/4 层 POLY 内建丝印',
+      reason: coverageReason,
+      designatorCount: designators.length,
+      visibleDesignatorCount: designators.filter((item) => item && item.ValueVisible === true).length,
+      designatorLayerCounts,
+      boardStringCount: base.strings.length,
+      builtinSilkRecordCount: builtinSilk.length,
+      silkRecordTypeCounts,
+      unsupportedSilkRecordCount,
+      footprintSourceStatus,
+      builtinSilkSummary,
+      enumerableSilkGeometry: {
+        lines: countOnSilk('lines'),
+        polylines: countOnSilk('polylines'),
+        arcs: countOnSilk('arcs'),
+        fills: countOnSilk('fills'),
+        regions: countOnSilk('regions')
+      }
+    },
     ratlines: common.normalizeRatlines(source.ratlines),
     drc: common.normalizeDrc(source.drc),
     dfm: common.normalizeDfm(source.dfmAvailability, source.dfmCheck),
@@ -662,10 +1724,12 @@ function captureSnapshot(options) {
       },
       session,
       ready: raw.ready,
-      sections: raw.sections || []
+      sections: raw.sections || [],
+      collectionRetries: raw.collectionRetries || []
     },
     schematic: normalizeSchematic(raw.schematic),
-    pcb: normalizePcb(raw.pcb)
+    pcb: normalizePcb(raw.pcb),
+    collectionStatus: raw.collectionStatus || {}
   };
 }
 

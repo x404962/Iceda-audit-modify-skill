@@ -547,15 +547,648 @@ function normalizeRatlines(result) {
   };
 }
 
-function polygonPoints(polygon) {
-  const source = polygon && Array.isArray(polygon.polygon) ? polygon.polygon : polygon;
-  if (!Array.isArray(source) || source.length < 4) return [];
-  const nums = source.filter((value) => typeof value === 'number' && Number.isFinite(value));
-  const points = [];
-  for (let i = 0; i + 1 < nums.length; i += 2) {
-    points.push([nums[i], nums[i + 1]]);
+function polygonSource(value, depth) {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== 'object' || (depth || 0) > 3) return null;
+  const keys = ['polygon', 'Polygon', 'Line', 'line', 'Points', 'points', 'path', 'Path'];
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const source = polygonSource(value[key], (depth || 0) + 1);
+    if (source) return source;
   }
-  return points;
+  return null;
+}
+
+function pointFromValue(value) {
+  if (Array.isArray(value)) {
+    const x = finite(value[0]);
+    const y = finite(value[1]);
+    return x === null || y === null ? null : [x, y];
+  }
+  if (!value || typeof value !== 'object') return null;
+  const x = finite(value.x !== undefined ? value.x : value.X);
+  const y = finite(value.y !== undefined ? value.y : value.Y);
+  return x === null || y === null ? null : [x, y];
+}
+
+function polygonPoints(polygon) {
+  const source = polygonSource(polygon);
+  if (!Array.isArray(source) || source.length < 2) return [];
+
+  if (source.some((item) => typeof item === 'string')) {
+    return parsePolyPath(source).points;
+  }
+
+  return coordinateOnlyPathPoints(source);
+}
+
+function clonePlainValue(value) {
+  if (Array.isArray(value)) return value.map(clonePlainValue);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [key, item] of Object.entries(value)) out[key] = clonePlainValue(item);
+  return out;
+}
+
+function coordinateOnlyPathPoints(source) {
+  if (!Array.isArray(source) || source.length < 2) return [];
+  if (source.every((item) => finite(item) !== null)) {
+    if (source.length % 2 !== 0) return [];
+    const points = [];
+    for (let index = 0; index + 1 < source.length; index += 2) {
+      points.push([Number(source[index]), Number(source[index + 1])]);
+    }
+    return points;
+  }
+  if (source.every((item) => pointFromValue(item))) {
+    return source.map(pointFromValue);
+  }
+  return [];
+}
+
+function segmentsFromPoints(points, closed) {
+  if (!Array.isArray(points) || points.length < 2) return [];
+  const ring = closed
+    && points.length >= 4
+    && isPolygonClosed(points)
+    ? points.slice(0, -1)
+    : points.slice();
+  if (ring.length < 2) return [];
+  const segments = [];
+  for (let index = 0; index < ring.length - 1; index += 1) {
+    const start = ring[index];
+    const end = ring[index + 1];
+    if (Math.abs(start[0] - end[0]) <= 0.01 && Math.abs(start[1] - end[1]) <= 0.01) continue;
+    segments.push({
+      startX: start[0],
+      startY: start[1],
+      endX: end[0],
+      endY: end[1],
+      start: start.slice(),
+      end: end.slice()
+    });
+  }
+  if (closed && ring.length >= 3) {
+    const start = ring[ring.length - 1];
+    const end = ring[0];
+    if (Math.abs(start[0] - end[0]) > 0.01 || Math.abs(start[1] - end[1]) > 0.01) {
+      segments.push({
+        startX: start[0],
+        startY: start[1],
+        endX: end[0],
+        endY: end[1],
+        start: start.slice(),
+        end: end.slice()
+      });
+    }
+  }
+  return segments;
+}
+
+function isPolygonClosed(points, tolerance) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const first = pointFromValue(points[0]);
+  const last = pointFromValue(points[points.length - 1]);
+  if (!first || !last) return false;
+  const eps = tolerance === undefined ? 0.01 : Math.abs(Number(tolerance) || 0);
+  return Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps;
+}
+
+function pointInPolygon(x, y, polygon, tolerance) {
+  const px = finite(x);
+  const py = finite(y);
+  if (px === null || py === null) return false;
+  const points = Array.isArray(polygon) && polygon.every((item) => Array.isArray(item))
+    ? polygon
+    : polygonPoints(polygon);
+  if (points.length < 3) return false;
+  const eps = tolerance === undefined ? 0.01 : Math.abs(Number(tolerance) || 0);
+  const count = points.length;
+  for (let i = 0; i < count; i += 1) {
+    const a = pointFromValue(points[i]);
+    const b = pointFromValue(points[(i + 1) % count]);
+    if (!a || !b) continue;
+    if (pointToSegmentDistance(px, py, a[0], a[1], b[0], b[1]) <= eps) return true;
+  }
+
+  let inside = false;
+  for (let i = 0, j = count - 1; i < count; j = i, i += 1) {
+    const a = pointFromValue(points[i]);
+    const b = pointFromValue(points[j]);
+    if (!a || !b) continue;
+    const intersects = ((a[1] > py) !== (b[1] > py))
+      && (px < (b[0] - a[0]) * (py - a[1]) / ((b[1] - a[1]) || 1e-12) + a[0]);
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function isCommandPath(value, depth) {
+  if (typeof value === 'string') return true;
+  if (Array.isArray(value)) return value.some((item) => typeof item === 'string');
+  if (!value || typeof value !== 'object' || (depth || 0) > 2) return false;
+  for (const key of ['path', 'Path', 'Line', 'line', 'polygon', 'Polygon']) {
+    if (Object.prototype.hasOwnProperty.call(value, key)
+      && isCommandPath(value[key], (depth || 0) + 1)) return true;
+  }
+  return false;
+}
+
+function polygonVertexCount(points, closed) {
+  if (!Array.isArray(points)) return 0;
+  if (closed && points.length > 1 && isPolygonClosed(points)) return points.length - 1;
+  return points.length;
+}
+
+function hasClosingSegment(segments, points) {
+  if (!Array.isArray(segments) || !Array.isArray(points) || points.length < 2) return false;
+  const first = points[0];
+  const lastCandidate = isPolygonClosed(points) ? points[points.length - 2] : points[points.length - 1];
+  if (!first || !lastCandidate) return false;
+  return segments.some((segment) => {
+    const startX = finite(segment.startX !== undefined ? segment.startX : segment.x1);
+    const startY = finite(segment.startY !== undefined ? segment.startY : segment.y1);
+    const endX = finite(segment.endX !== undefined ? segment.endX : segment.x2);
+    const endY = finite(segment.endY !== undefined ? segment.endY : segment.y2);
+    if ([startX, startY, endX, endY].includes(null)) return false;
+    const forward = Math.abs(startX - lastCandidate[0]) <= 0.01
+      && Math.abs(startY - lastCandidate[1]) <= 0.01
+      && Math.abs(endX - first[0]) <= 0.01
+      && Math.abs(endY - first[1]) <= 0.01;
+    const reverse = Math.abs(startX - first[0]) <= 0.01
+      && Math.abs(startY - first[1]) <= 0.01
+      && Math.abs(endX - lastCandidate[0]) <= 0.01
+      && Math.abs(endY - lastCandidate[1]) <= 0.01;
+    return forward || reverse;
+  });
+}
+
+function polygonRecord(item) {
+  if (!item) return null;
+  const source = item;
+  const directArray = Array.isArray(source);
+  const rawPath = directArray
+    ? source
+    : (source.Line !== undefined ? source.Line
+      : source.line !== undefined ? source.line
+        : source.path !== undefined ? source.path
+          : source.Path !== undefined ? source.Path
+            : source.Polygon !== undefined ? source.Polygon
+              : source.polygon !== undefined ? source.polygon
+                : source.Points !== undefined ? source.Points
+                  : source.points !== undefined ? source.points : null);
+  const stroke = Math.max(
+    0,
+    finite(source && source.LineWidth !== undefined
+      ? source.LineWidth
+      : source && source.strokeWidth) || 0
+  );
+  const commandPath = rawPath !== null && isCommandPath(rawPath);
+  const parsed = rawPath !== null
+    ? parsePolyPath(rawPath, { strokeWidth: stroke })
+    : null;
+  const coordinatePoints = rawPath !== null && !commandPath
+    ? coordinateOnlyPathPoints(rawPath)
+    : [];
+  const points = commandPath
+    ? (parsed && parsed.points || [])
+    : coordinatePoints.length
+      ? coordinatePoints
+      : polygonPoints(source);
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const centerlineBBox = boundsOfPoints(points);
+  const explicitBox = normalizeBox(source.BBox || source.bbox);
+  const BBox = (commandPath ? parsed && parsed.BBox : null)
+    || explicitBox
+    || expandBounds(centerlineBBox, stroke / 2);
+  const normalizedHint = !commandPath && (
+    typeof source.closed === 'boolean'
+    || typeof source.complete === 'boolean'
+    || source.parseStatus && typeof source.parseStatus === 'object'
+  );
+  let parseStatus = commandPath
+    ? parsed && clonePlainValue(parsed.parseStatus)
+    : normalizedHint && source.parseStatus && typeof source.parseStatus === 'object'
+      ? clonePlainValue(source.parseStatus)
+      : parsed && clonePlainValue(parsed.parseStatus);
+  const statusProblems = Boolean(parseStatus) && (
+    (Array.isArray(parseStatus.errors) && parseStatus.errors.length)
+    || (Array.isArray(parseStatus.unresolvedOperations)
+      && parseStatus.unresolvedOperations.length)
+  );
+  const closed = commandPath
+    ? Boolean(parsed && parsed.closed)
+    : typeof source.closed === 'boolean'
+      ? source.closed
+      : points.length >= 3;
+  const complete = parseStatus
+    ? parseStatus.complete === true && !statusProblems
+    : commandPath
+      ? Boolean(parsed && parsed.complete === true)
+      : typeof source.complete === 'boolean'
+        ? source.complete
+        : points.length >= 3;
+  let segments = Array.isArray(source.segments) && source.segments.length
+    ? clonePlainValue(source.segments)
+    : parsed && Array.isArray(parsed.segments) && parsed.segments.length
+      ? clonePlainValue(parsed.segments)
+      : segmentsFromPoints(points, closed);
+  if (closed && polygonVertexCount(points, true) >= 3 && !hasClosingSegment(segments, points)) {
+    const first = points[0];
+    const last = isPolygonClosed(points) ? points[points.length - 2] : points[points.length - 1];
+    if (last && (Math.abs(first[0] - last[0]) > 0.01 || Math.abs(first[1] - last[1]) > 0.01)) {
+      segments.push({
+        startX: last[0],
+        startY: last[1],
+        endX: first[0],
+        endY: first[1],
+        start: last.slice(),
+        end: first.slice()
+      });
+    }
+  }
+  return {
+    points,
+    segments,
+    BBox,
+    centerlineBBox,
+    strokeWidth: stroke,
+    closed,
+    complete,
+    parseStatus,
+    transformVerified: typeof source.transformVerified === 'boolean'
+      ? source.transformVerified
+      : null
+  };
+}
+
+function validClosedPolygon(item) {
+  const record = polygonRecord(item);
+  return Boolean(
+    record
+    && record.transformVerified !== false
+    && record.complete === true
+    && record.closed === true
+    && record.BBox
+    && record.BBox.width > 0
+    && record.BBox.height > 0
+    && record.points.length >= 3
+    && polygonVertexCount(record.points, record.closed) >= 3
+  );
+}
+
+function expandBounds(bounds, amount) {
+  if (!bounds || !Number.isFinite(amount) || amount === 0) return bounds;
+  return normalizeBox({
+    minX: bounds.minX - amount,
+    minY: bounds.minY - amount,
+    maxX: bounds.maxX + amount,
+    maxY: bounds.maxY + amount
+  });
+}
+
+function tokenizePolyPath(value) {
+  const source = [];
+  const errors = [];
+  const pattern = /([MLZmlz])|([-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)|([^\s,]+)/g;
+  let match;
+  while ((match = pattern.exec(String(value || ''))) !== null) {
+    if (match[1]) source.push(match[1]);
+    else if (match[2]) source.push(Number(match[2]));
+    else errors.push(`不支持的路径片段: ${match[3]}`);
+  }
+  if (!source.length && !errors.length) errors.push('路径为空');
+  return { source, errors };
+}
+
+function commandValues(source, start) {
+  const values = [];
+  let index = start;
+  let invalid = false;
+  while (index < source.length) {
+    const item = source[index];
+    if (typeof item === 'string') break;
+    const point = pointFromValue(item);
+    if (point) {
+      values.push(point[0], point[1]);
+    } else {
+      const number = finite(item);
+      if (number === null) invalid = true;
+      else values.push(number);
+    }
+    index += 1;
+  }
+  return { values, index, invalid };
+}
+
+function parsePolyPath(path, options) {
+  let raw = path;
+  if (path && typeof path === 'object' && !Array.isArray(path)) {
+    for (const key of ['path', 'Path', 'Line', 'line', 'polygon', 'Polygon']) {
+      if (path[key] !== undefined) {
+        raw = path[key];
+        break;
+      }
+    }
+  }
+  const tokenized = typeof raw === 'string'
+    ? tokenizePolyPath(raw)
+    : { source: Array.isArray(raw) ? raw.slice() : [], errors: [] };
+  if (typeof raw !== 'string' && !Array.isArray(raw)) {
+    tokenized.errors.push('路径必须是字符串或数组');
+  }
+  const source = tokenized.source.map((item) => (
+    typeof item === 'string' && /^(?:[MLZmlz])$/.test(item) ? item : item
+  ));
+  const strokeWidth = finite(options && options.strokeWidth);
+  const width = strokeWidth === null || strokeWidth === undefined ? 0 : Math.max(0, strokeWidth);
+  const coordinatePoints = coordinateOnlyPathPoints(source);
+  if (coordinatePoints.length >= 2 || (source.length > 0 && !source.some((item) => typeof item === 'string'))) {
+    const closed = coordinatePoints.length >= 3;
+    const centerlineBBox = boundsOfPoints(coordinatePoints);
+    const BBox = expandBounds(centerlineBBox, width / 2);
+    const complete = coordinatePoints.length >= 3 && BBox !== null;
+    return {
+      path: Array.isArray(raw) ? raw.slice() : raw,
+      points: coordinatePoints,
+      segments: segmentsFromPoints(coordinatePoints, closed),
+      BBox,
+      centerlineBBox,
+      strokeWidth: width,
+      closed,
+      complete,
+      operations: [],
+      unresolvedOperations: [],
+      parseStatus: {
+        complete,
+        operationCount: 0,
+        segmentCount: closed ? coordinatePoints.length : Math.max(0, coordinatePoints.length - 1),
+        unresolvedOperations: [],
+        errors: complete ? [] : ['纯点数组至少需要三个有效顶点']
+      }
+    };
+  }
+
+  const points = [];
+  const segments = [];
+  const operations = [];
+  const unresolvedOperations = [];
+  const errors = tokenized.errors.slice();
+
+  let current = null;
+  let subpathStart = null;
+  let closed = false;
+  let index = 0;
+
+  if (source.length && typeof source[0] !== 'string') {
+    const leading = commandValues(source, 0);
+    index = leading.index;
+    if (leading.invalid || leading.values.length < 2 || leading.values.length % 2 !== 0) {
+      errors.push('路径缺少有效的起始坐标');
+    } else {
+      for (let valueIndex = 0; valueIndex + 1 < leading.values.length; valueIndex += 2) {
+        const next = [leading.values[valueIndex], leading.values[valueIndex + 1]];
+        if (!current) {
+          current = next;
+          subpathStart = next.slice();
+          points.push(next.slice());
+        } else {
+          segments.push({
+            operation: 'M',
+            index: 0,
+            startX: current[0],
+            startY: current[1],
+            endX: next[0],
+            endY: next[1],
+            start: current.slice(),
+            end: next.slice()
+          });
+          points.push(next.slice());
+          current = next;
+        }
+      }
+      operations.push({ operation: 'M', index: 0, segmentCount: Math.max(0, leading.values.length / 2 - 1) });
+    }
+  }
+
+  while (index < source.length) {
+    if (typeof source[index] !== 'string') {
+      const startIndex = index;
+      const rawValues = [];
+      while (index < source.length && typeof source[index] !== 'string') {
+        rawValues.push(source[index]);
+        index += 1;
+      }
+      unresolvedOperations.push({
+        operation: '<missing-operation>',
+        index: startIndex,
+        raw: rawValues
+      });
+      continue;
+    }
+
+    const rawOperation = text(source[index]);
+    const operation = rawOperation.toUpperCase();
+    const relative = rawOperation === rawOperation.toLowerCase() && rawOperation !== operation;
+    const operationIndex = index;
+    index += 1;
+    const collected = commandValues(source, index);
+    const values = collected.values;
+    index = collected.index;
+    const numericValues = values.map(finite);
+    const validNumbers = values.length > 0
+      && !collected.invalid
+      && numericValues.every((value) => value !== null);
+
+    if (operation === 'M') {
+      if (!validNumbers || numericValues.length % 2 !== 0) {
+        unresolvedOperations.push({
+          operation: rawOperation || '<empty-operation>',
+          index: operationIndex,
+          raw: values,
+          reason: '移动命令参数不是有效的成对坐标'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      const base = relative && current ? current : [0, 0];
+      const added = [];
+      for (let valueIndex = 0; valueIndex + 1 < numericValues.length; valueIndex += 2) {
+        const next = [
+          base[0] + numericValues[valueIndex],
+          base[1] + numericValues[valueIndex + 1]
+        ];
+        if (valueIndex === 0) {
+          current = next;
+          subpathStart = next.slice();
+          points.push(next.slice());
+        } else {
+          segments.push({
+            operation: 'L',
+            index: operationIndex,
+            startX: current[0],
+            startY: current[1],
+            endX: next[0],
+            endY: next[1],
+            start: current.slice(),
+            end: next.slice()
+          });
+          points.push(next.slice());
+          current = next;
+        }
+        added.push(next.slice());
+        if (relative) base[0] = next[0], base[1] = next[1];
+      }
+      operations.push({ operation, index: operationIndex, moveCount: added.length });
+      continue;
+    }
+
+    if (operation === 'L') {
+      if (!current || !validNumbers || numericValues.length % 2 !== 0) {
+        unresolvedOperations.push({
+          operation: rawOperation || '<empty-operation>',
+          index: operationIndex,
+          raw: values,
+          reason: !current ? '缺少直线起点' : '直线参数不是有效的成对坐标'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      const added = [];
+      for (let i = 0; i + 1 < numericValues.length; i += 2) {
+        const next = relative
+          ? [current[0] + numericValues[i], current[1] + numericValues[i + 1]]
+          : [numericValues[i], numericValues[i + 1]];
+        segments.push({
+          operation: rawOperation,
+          index: operationIndex,
+          startX: current[0],
+          startY: current[1],
+          endX: next[0],
+          endY: next[1],
+          start: current.slice(),
+          end: next.slice()
+        });
+        points.push(next);
+        added.push(next.slice());
+        current = next;
+      }
+      operations.push({ operation, index: operationIndex, segmentCount: added.length });
+      continue;
+    }
+
+    if (operation === 'Z') {
+      if (values.length) {
+        unresolvedOperations.push({
+          operation: rawOperation,
+          index: operationIndex,
+          raw: values,
+          reason: '闭合命令不接受参数'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      if (!current || !subpathStart) {
+        unresolvedOperations.push({
+          operation: rawOperation || '<empty-operation>',
+          index: operationIndex,
+          raw: [],
+          reason: '闭合命令缺少可闭合子路径'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      if (Math.abs(current[0] - subpathStart[0]) > 0.01
+        || Math.abs(current[1] - subpathStart[1]) > 0.01) {
+        segments.push({
+          operation: 'Z',
+          index: operationIndex,
+          startX: current[0],
+          startY: current[1],
+          endX: subpathStart[0],
+          endY: subpathStart[1],
+          start: current.slice(),
+          end: subpathStart.slice()
+        });
+      }
+      current = subpathStart.slice();
+      closed = true;
+      operations.push({ operation: 'Z', index: operationIndex, closed: true });
+      continue;
+    }
+
+    unresolvedOperations.push({
+      operation: rawOperation || '<empty-operation>',
+      index: operationIndex,
+      raw: values
+    });
+    operations.push({ operation, index: operationIndex, resolved: false });
+  }
+
+  const centerlineBBox = boundsOfPoints(points);
+  const BBox = expandBounds(centerlineBBox, width / 2);
+  const complete = errors.length === 0
+    && unresolvedOperations.length === 0
+    && segments.length > 0
+    && BBox !== null;
+  const geometricallyClosed = closed || isPolygonClosed(points);
+
+  return {
+    path: Array.isArray(raw) ? raw.slice() : raw,
+    points,
+    segments,
+    BBox,
+    centerlineBBox,
+    strokeWidth: width,
+    closed: geometricallyClosed,
+    complete,
+    operations,
+    unresolvedOperations,
+    parseStatus: {
+      complete,
+      operationCount: operations.length,
+      segmentCount: segments.length,
+      unresolvedOperations,
+      errors
+    }
+  };
+}
+
+function transformPolyPath(parsed, transform) {
+  const source = parsed && parsed.parseStatus ? parsed : parsePolyPath(parsed);
+  if (typeof transform !== 'function') return source;
+  const points = source.points.map((point) => {
+    const mapped = transform(point[0], point[1]);
+    return [finite(mapped && mapped[0]), finite(mapped && mapped[1])];
+  }).filter((point) => point[0] !== null && point[1] !== null);
+  const segments = source.segments.map((segment) => {
+    const start = transform(segment.startX, segment.startY);
+    const end = transform(segment.endX, segment.endY);
+    return {
+      operation: segment.operation,
+      index: segment.index,
+      startX: finite(start && start[0]),
+      startY: finite(start && start[1]),
+      endX: finite(end && end[0]),
+      endY: finite(end && end[1]),
+      start: [finite(start && start[0]), finite(start && start[1])],
+      end: [finite(end && end[0]), finite(end && end[1])]
+    };
+  }).filter((segment) => (
+    segment.startX !== null
+    && segment.startY !== null
+    && segment.endX !== null
+    && segment.endY !== null
+  ));
+  const centerlineBBox = boundsOfPoints(points);
+  return Object.assign({}, source, {
+    points,
+    segments,
+    centerlineBBox,
+    BBox: expandBounds(centerlineBBox, source.strokeWidth / 2),
+    closed: isPolygonClosed(points)
+  });
 }
 
 function boundsOfPoints(points) {
@@ -574,6 +1207,23 @@ function boundsOfPoints(points) {
     maxY = Math.max(maxY, y);
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  return {
+    minX: round(minX),
+    minY: round(minY),
+    maxX: round(maxX),
+    maxY: round(maxY),
+    width: round(maxX - minX),
+    height: round(maxY - minY)
+  };
+}
+
+function normalizeBox(value) {
+  if (!value || typeof value !== 'object') return null;
+  const minX = finite(value.minX);
+  const minY = finite(value.minY);
+  const maxX = finite(value.maxX);
+  const maxY = finite(value.maxY);
+  if ([minX, minY, maxX, maxY].includes(null) || maxX < minX || maxY < minY) return null;
   return {
     minX: round(minX),
     minY: round(minY),
@@ -659,6 +1309,262 @@ function pointInside(x, y, bounds) {
     && y <= bounds.maxY;
 }
 
+function segmentIntersectsRect(x1, y1, x2, y2, rect) {
+  if (![x1, y1, x2, y2].every(Number.isFinite) || !rect) return false;
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const checks = [
+    [-dx, x1 - rect.minX],
+    [dx, rect.maxX - x1],
+    [-dy, y1 - rect.minY],
+    [dy, rect.maxY - y1]
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) return false;
+      continue;
+    }
+    const ratio = q / p;
+    if (p < 0) {
+      if (ratio > t1) return false;
+      if (ratio > t0) t0 = ratio;
+    } else {
+      if (ratio < t0) return false;
+      if (ratio < t1) t1 = ratio;
+    }
+  }
+  return t0 <= t1;
+}
+
+function rectBorderIntersectsBox(border, box) {
+  if (!border || !box) return false;
+  return segmentIntersectsRect(border.minX, border.minY, border.maxX, border.minY, box)
+    || segmentIntersectsRect(border.maxX, border.minY, border.maxX, border.maxY, box)
+    || segmentIntersectsRect(border.maxX, border.maxY, border.minX, border.maxY, box)
+    || segmentIntersectsRect(border.minX, border.maxY, border.minX, border.minY, box);
+}
+
+function orientation(ax, ay, bx, by, cx, cy) {
+  const value = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  if (Math.abs(value) <= 1e-9) return 0;
+  return value > 0 ? 1 : -1;
+}
+
+function pointOnSegment(px, py, ax, ay, bx, by, epsilon) {
+  const eps = epsilon === undefined ? 1e-6 : epsilon;
+  return pointToSegmentDistance(px, py, ax, ay, bx, by) <= eps;
+}
+
+function segmentsIntersect(a, b, epsilon) {
+  if (!a || !b) return false;
+  const eps = epsilon === undefined ? 1e-6 : Math.abs(epsilon);
+  const ax = finite(a.x1 !== undefined ? a.x1 : a.startX);
+  const ay = finite(a.y1 !== undefined ? a.y1 : a.startY);
+  const bx = finite(a.x2 !== undefined ? a.x2 : a.endX);
+  const by = finite(a.y2 !== undefined ? a.y2 : a.endY);
+  const cx = finite(b.x1 !== undefined ? b.x1 : b.startX);
+  const cy = finite(b.y1 !== undefined ? b.y1 : b.startY);
+  const dx = finite(b.x2 !== undefined ? b.x2 : b.endX);
+  const dy = finite(b.y2 !== undefined ? b.y2 : b.endY);
+  if ([ax, ay, bx, by, cx, cy, dx, dy].includes(null)) return false;
+  const o1 = orientation(ax, ay, bx, by, cx, cy);
+  const o2 = orientation(ax, ay, bx, by, dx, dy);
+  const o3 = orientation(cx, cy, dx, dy, ax, ay);
+  const o4 = orientation(cx, cy, dx, dy, bx, by);
+  if (o1 !== o2 && o3 !== o4) return true;
+  return (o1 === 0 && pointOnSegment(cx, cy, ax, ay, bx, by, eps))
+    || (o2 === 0 && pointOnSegment(dx, dy, ax, ay, bx, by, eps))
+    || (o3 === 0 && pointOnSegment(ax, ay, cx, cy, dx, dy, eps))
+    || (o4 === 0 && pointOnSegment(bx, by, cx, cy, dx, dy, eps));
+}
+
+function polygonDetails(polygon) {
+  return polygonRecord(polygon);
+}
+
+function rectPolygonIntersects(box, polygon, clearance) {
+  const rect = normalizeBox(box);
+  const record = polygonDetails(polygon);
+  if (!rect || !record || !record.BBox || record.points.length < 3) return false;
+  const gap = Math.max(0, finite(clearance) || 0);
+  const half = (record.strokeWidth || 0) / 2;
+  const paddedRect = expandBounds(rect, gap);
+  const paddedPolygonBox = expandBounds(record.BBox, gap);
+  if (!rectIntersects(paddedRect, paddedPolygonBox)) return false;
+
+  const segmentRect = expandBounds(rect, gap + half);
+  const segments = record.segments.length
+    ? record.segments
+    : segmentsFromPoints(record.points, record.closed === true);
+  if (segments.some((segment) => segmentIntersectsRect(
+    finite(segment.startX !== undefined ? segment.startX : segment.x1),
+    finite(segment.startY !== undefined ? segment.startY : segment.y1),
+    finite(segment.endX !== undefined ? segment.endX : segment.x2),
+    finite(segment.endY !== undefined ? segment.endY : segment.y2),
+    segmentRect
+  ))) return true;
+  if (record.points.some((point) => pointInside(point[0], point[1], paddedRect))) return true;
+
+  const corners = [
+    [paddedRect.minX, paddedRect.minY],
+    [paddedRect.maxX, paddedRect.minY],
+    [paddedRect.maxX, paddedRect.maxY],
+    [paddedRect.minX, paddedRect.maxY]
+  ];
+  return corners.some((point) => pointInPolygon(point[0], point[1], record.points, gap + half + 0.01));
+}
+
+function rectBorderPolygonIntersects(box, polygon, clearance) {
+  const rect = normalizeBox(box);
+  const record = polygonDetails(polygon);
+  if (!rect || !record || !record.BBox || record.points.length < 3) return false;
+  const gap = Math.max(0, finite(clearance) || 0);
+  const threshold = gap + Math.max(0, record.strokeWidth || 0) / 2;
+  const polygonSegments = record.segments.length
+    ? record.segments
+    : segmentsFromPoints(record.points, record.closed === true);
+  const borderSegments = [
+    { x1: rect.minX, y1: rect.minY, x2: rect.maxX, y2: rect.minY },
+    { x1: rect.maxX, y1: rect.minY, x2: rect.maxX, y2: rect.maxY },
+    { x1: rect.maxX, y1: rect.maxY, x2: rect.minX, y2: rect.maxY },
+    { x1: rect.minX, y1: rect.maxY, x2: rect.minX, y2: rect.minY }
+  ];
+  for (const border of borderSegments) {
+    for (const rawSegment of polygonSegments) {
+      const segment = {
+        x1: finite(rawSegment.startX !== undefined ? rawSegment.startX : rawSegment.x1),
+        y1: finite(rawSegment.startY !== undefined ? rawSegment.startY : rawSegment.y1),
+        x2: finite(rawSegment.endX !== undefined ? rawSegment.endX : rawSegment.x2),
+        y2: finite(rawSegment.endY !== undefined ? rawSegment.endY : rawSegment.y2)
+      };
+      if ([segment.x1, segment.y1, segment.x2, segment.y2].includes(null)) continue;
+      if (segmentsIntersect(border, segment, 0.01)) return true;
+      if (pointToSegmentDistance(border.x1, border.y1, segment.x1, segment.y1, segment.x2, segment.y2) <= threshold + 0.01
+        || pointToSegmentDistance(border.x2, border.y2, segment.x1, segment.y1, segment.x2, segment.y2) <= threshold + 0.01
+        || pointToSegmentDistance(segment.x1, segment.y1, border.x1, border.y1, border.x2, border.y2) <= threshold + 0.01
+        || pointToSegmentDistance(segment.x2, segment.y2, border.x1, border.y1, border.x2, border.y2) <= threshold + 0.01) {
+        return true;
+      }
+    }
+  }
+  const corners = [
+    [rect.minX, rect.minY],
+    [rect.maxX, rect.minY],
+    [rect.maxX, rect.maxY],
+    [rect.minX, rect.maxY]
+  ];
+  return corners.some((point) => pointInPolygon(point[0], point[1], record.points, 0.01));
+}
+
+function polygonPolygonIntersects(left, right, clearance) {
+  const a = polygonDetails(left);
+  const b = polygonDetails(right);
+  if (!a || !b || !a.BBox || !b.BBox || a.points.length < 3 || b.points.length < 3) return false;
+  const gap = Math.max(0, finite(clearance) || 0);
+  const leftHalf = (a.strokeWidth || 0) / 2;
+  const rightHalf = (b.strokeWidth || 0) / 2;
+  if (!rectIntersects(
+    expandBounds(a.BBox, gap + rightHalf),
+    expandBounds(b.BBox, gap + leftHalf)
+  )) return false;
+
+  const aSegments = a.segments.length
+    ? a.segments
+    : segmentsFromPoints(a.points, a.closed === true);
+  const bSegments = b.segments.length
+    ? b.segments
+    : segmentsFromPoints(b.points, b.closed === true);
+  const threshold = gap + leftHalf + rightHalf;
+  for (const sa of aSegments) {
+    const ax1 = finite(sa.startX !== undefined ? sa.startX : sa.x1);
+    const ay1 = finite(sa.startY !== undefined ? sa.startY : sa.y1);
+    const ax2 = finite(sa.endX !== undefined ? sa.endX : sa.x2);
+    const ay2 = finite(sa.endY !== undefined ? sa.endY : sa.y2);
+    for (const sb of bSegments) {
+      const bx1 = finite(sb.startX !== undefined ? sb.startX : sb.x1);
+      const by1 = finite(sb.startY !== undefined ? sb.startY : sb.y1);
+      const bx2 = finite(sb.endX !== undefined ? sb.endX : sb.x2);
+      const by2 = finite(sb.endY !== undefined ? sb.endY : sb.y2);
+      if ([ax1, ay1, ax2, ay2, bx1, by1, bx2, by2].includes(null)) continue;
+      if (segmentsIntersect(
+        { x1: ax1, y1: ay1, x2: ax2, y2: ay2 },
+        { x1: bx1, y1: by1, x2: bx2, y2: by2 },
+        threshold + 0.01
+      )) return true;
+      if (pointToSegmentDistance(bx1, by1, ax1, ay1, ax2, ay2) <= threshold + 0.01
+        || pointToSegmentDistance(ax1, ay1, bx1, by1, bx2, by2) <= threshold + 0.01) {
+        return true;
+      }
+    }
+  }
+  if (a.points.some((point) => pointInPolygon(point[0], point[1], b.points, gap + rightHalf + 0.01))) {
+    return true;
+  }
+  return b.points.some((point) => pointInPolygon(point[0], point[1], a.points, gap + leftHalf + 0.01));
+}
+
+function rectInsidePolygon(box, polygon) {
+  const rect = normalizeBox(box);
+  const record = polygonDetails(polygon);
+  if (!rect || !record || !record.BBox || record.points.length < 3) return false;
+  if (!rectInside(rect, record.BBox)) return false;
+  const samples = [
+    [rect.minX, rect.minY],
+    [rect.maxX, rect.minY],
+    [rect.maxX, rect.maxY],
+    [rect.minX, rect.maxY],
+    [(rect.minX + rect.maxX) / 2, (rect.minY + rect.maxY) / 2]
+  ];
+  if (!samples.every((point) => pointInPolygon(point[0], point[1], record.points, 0.01))) {
+    return false;
+  }
+  return !(record.segments || []).some((segment) => segmentIntersectsRect(
+    finite(segment.startX !== undefined ? segment.startX : segment.x1),
+    finite(segment.startY !== undefined ? segment.startY : segment.y1),
+    finite(segment.endX !== undefined ? segment.endX : segment.x2),
+    finite(segment.endY !== undefined ? segment.endY : segment.y2),
+    rect
+  ));
+}
+
+function componentPadIds(pcb, component) {
+  const ids = new Set();
+  if (!component || typeof component !== 'object') return ids;
+  const componentId = text(component.PrimitiveId !== undefined
+    ? component.PrimitiveId
+    : component.primitiveId);
+  if (!componentId || !pcb || typeof pcb !== 'object') return ids;
+  const pinGroups = pcb.componentPins && typeof pcb.componentPins === 'object'
+    ? pcb.componentPins
+    : {};
+  const pins = Array.isArray(pinGroups[componentId]) ? pinGroups[componentId] : [];
+  const knownPadIds = new Set(
+    (Array.isArray(pcb.pads) ? pcb.pads : [])
+      .map((pad) => text(pad && (
+        pad.PrimitiveId !== undefined ? pad.PrimitiveId : pad.primitiveId)
+      ))
+  );
+  for (const pin of pins) {
+    if (!pin || typeof pin !== 'object') continue;
+    const parentId = text(pin.ParentComponentPrimitiveId);
+    const primitiveId = text(pin.PrimitiveId);
+    if (parentId !== componentId || !primitiveId || !knownPadIds.has(primitiveId)) continue;
+    ids.add(primitiveId);
+  }
+  return ids;
+}
+
+function padsOfComponent(pcb, component) {
+  const ids = componentPadIds(pcb, component);
+  if (!ids.size) return [];
+  return (Array.isArray(pcb && pcb.pads) ? pcb.pads : []).filter((pad) => {
+    const id = text(pad && (pad.PrimitiveId !== undefined ? pad.PrimitiveId : pad.primitiveId));
+    return id !== '' && ids.has(id);
+  });
+}
+
 function statusCounts(rules) {
   const out = {};
   for (const rule of rules || []) {
@@ -685,6 +1591,7 @@ function summarizeSnapshot(snapshot) {
       components: Array.isArray(sch.components) ? sch.components.length : null,
       wires: Array.isArray(sch.wires) ? sch.wires.length : null,
       texts: Array.isArray(sch.texts) ? sch.texts.length : null,
+      rectangles: (sch.pages || []).reduce((sum, page) => sum + ((page && page.rectangles) || []).length, 0),
       ercStatus: sch.erc && sch.erc.status || 'unknown',
       ercErrors: sch.erc && sch.erc.counts && sch.erc.counts.error,
       ercWarnings: sch.erc && sch.erc.counts && sch.erc.counts.warn,
@@ -701,6 +1608,11 @@ function summarizeSnapshot(snapshot) {
       strings: Array.isArray(pcb.strings) ? pcb.strings.length : null,
       pads: Array.isArray(pcb.pads) ? pcb.pads.length : null,
       nets: Array.isArray(pcb.nets) ? pcb.nets.length : null,
+      attributes: Array.isArray(pcb.attributes) ? pcb.attributes.length : null,
+      designators: Array.isArray(pcb.designators) ? pcb.designators.length : null,
+      visibleDesignators: Array.isArray(pcb.designators)
+        ? pcb.designators.filter((item) => item && item.ValueVisible === true).length
+        : null,
       drcStatus: pcb.drc && pcb.drc.status || 'unknown',
       drcTotal: pcb.drc && pcb.drc.totalCount,
       dfmStatus: pcb.dfm && pcb.dfm.status || 'unknown',
@@ -733,8 +1645,19 @@ module.exports = {
   normalizeDrc,
   normalizeDfm,
   normalizeRatlines,
+  clonePlainValue,
   polygonPoints,
+  polygonDetails,
+  isPolygonClosed,
+  pointInPolygon,
+  polygonRecord,
+  validClosedPolygon,
+  componentPadIds,
+  padsOfComponent,
+  parsePolyPath,
+  transformPolyPath,
   boundsOfPoints,
+  normalizeBox,
   extractBoardBounds,
   segmentAngle,
   bendAngleDegrees,
@@ -742,6 +1665,13 @@ module.exports = {
   rectIntersects,
   rectInside,
   pointInside,
+  segmentIntersectsRect,
+  rectBorderIntersectsBox,
+  segmentsIntersect,
+  rectPolygonIntersects,
+  rectBorderPolygonIntersects,
+  polygonPolygonIntersects,
+  rectInsidePolygon,
   statusCounts,
   summarizeSnapshot,
   ensureDirectory

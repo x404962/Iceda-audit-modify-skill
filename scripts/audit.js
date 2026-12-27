@@ -136,6 +136,8 @@ function estimateTextWidth(content, fontSize) {
 }
 
 function textBox(item, contentKey, fallbackFontSize) {
+  const real = common.normalizeBox(item && item.BBox);
+  if (real) return real;
   const x = common.finite(item && (item.X !== undefined ? item.X : item.x));
   const y = common.finite(item && (item.Y !== undefined ? item.Y : item.y));
   if (x === null || y === null) return null;
@@ -154,12 +156,198 @@ function textBox(item, contentKey, fallbackFontSize) {
   };
 }
 
-function segmentIntersectsRect(x1, y1, x2, y2, rect) {
-  const minX = Math.min(x1, x2);
-  const maxX = Math.max(x1, x2);
-  const minY = Math.min(y1, y2);
-  const maxY = Math.max(y1, y2);
-  return !(maxX < rect.minX || minX > rect.maxX || maxY < rect.minY || minY > rect.maxY);
+function expandBox(box, amount) {
+  if (!box) return null;
+  const delta = Math.max(0, common.finite(amount) || 0);
+  return common.normalizeBox({
+    minX: box.minX - delta,
+    minY: box.minY - delta,
+    maxX: box.maxX + delta,
+    maxY: box.maxY + delta
+  });
+}
+
+function silkLayer(value) {
+  const layer = common.finite(value);
+  return layer === 3 || layer === 4;
+}
+
+function padBox(pad) {
+  const real = common.normalizeBox(pad && pad.BBox);
+  if (real) return real;
+  const center = padCenter(pad);
+  const size = padShapeSize(pad);
+  if (!center || size.width === null || size.height === null) return null;
+  const rotation = (common.finite(pad && pad.Rotation) || 0) * Math.PI / 180;
+  const cos = Math.abs(Math.cos(rotation));
+  const sin = Math.abs(Math.sin(rotation));
+  const halfWidth = (cos * size.width + sin * size.height) / 2;
+  const halfHeight = (sin * size.width + cos * size.height) / 2;
+  return common.normalizeBox({
+    minX: center.x - halfWidth,
+    minY: center.y - halfHeight,
+    maxX: center.x + halfWidth,
+    maxY: center.y + halfHeight
+  });
+}
+
+function pcbLineSegment(line) {
+  if (!line || typeof line !== 'object') return null;
+  const x1 = common.finite(line.StartX);
+  const y1 = common.finite(line.StartY);
+  const x2 = common.finite(line.EndX);
+  const y2 = common.finite(line.EndY);
+  if ([x1, y1, x2, y2].includes(null)) return null;
+  return {
+    x1,
+    y1,
+    x2,
+    y2,
+    width: Math.max(0, common.finite(line.LineWidth) || 0)
+  };
+}
+
+function polylineSegments(item) {
+  const polygon = item && item.Polygon;
+  const points = common.polygonPoints(polygon);
+  if (points.length < 2) return [];
+  const width = Math.max(0, common.finite(item && item.LineWidth) || 0);
+  const segments = [];
+  for (let i = 0; i + 1 < points.length; i += 1) {
+    segments.push({
+      x1: points[i][0],
+      y1: points[i][1],
+      x2: points[i + 1][0],
+      y2: points[i + 1][1],
+      width
+    });
+  }
+  return segments;
+}
+
+function pointBelongsToSegment(segment, x, y) {
+  return common.pointToSegmentDistance(x, y, segment.x1, segment.y1, segment.x2, segment.y2)
+    <= (segment.width || 0) / 2 + 1e-6;
+}
+
+function segmentsWithinDistance(a, b) {
+  if (common.segmentIntersectsRect(a.x1, a.y1, a.x2, a.y2, {
+    minX: Math.min(b.x1, b.x2),
+    minY: Math.min(b.y1, b.y2),
+    maxX: Math.max(b.x1, b.x2),
+    maxY: Math.max(b.y1, b.y2)
+  })) {
+    const o1 = orientation(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1);
+    const o2 = orientation(a.x1, a.y1, a.x2, a.y2, b.x2, b.y2);
+    const o3 = orientation(b.x1, b.y1, b.x2, b.y2, a.x1, a.y1);
+    const o4 = orientation(b.x1, b.y1, b.x2, b.y2, a.x2, a.y2);
+    if (o1 !== o2 && o3 !== o4) return true;
+  }
+  const threshold = (a.width || 0) / 2 + (b.width || 0) / 2;
+  return Math.min(
+    common.pointToSegmentDistance(a.x1, a.y1, b.x1, b.y1, b.x2, b.y2),
+    common.pointToSegmentDistance(a.x2, a.y2, b.x1, b.y1, b.x2, b.y2),
+    common.pointToSegmentDistance(b.x1, b.y1, a.x1, a.y1, a.x2, a.y2),
+    common.pointToSegmentDistance(b.x2, b.y2, a.x1, a.y1, a.x2, a.y2)
+  ) <= threshold + 1e-6;
+}
+
+function geometryBox(item, kind) {
+  const real = common.normalizeBox(item && item.BBox);
+  if (real) return real;
+  const halfWidth = Math.max(0, common.finite(item && item.LineWidth) || 0) / 2;
+  if (kind === 'line') {
+    const segment = pcbLineSegment(item);
+    if (!segment) return null;
+    return common.normalizeBox({
+      minX: Math.min(segment.x1, segment.x2) - halfWidth,
+      minY: Math.min(segment.y1, segment.y2) - halfWidth,
+      maxX: Math.max(segment.x1, segment.x2) + halfWidth,
+      maxY: Math.max(segment.y1, segment.y2) + halfWidth
+    });
+  }
+  if (kind === 'polyline') {
+    const bounds = common.boundsOfPoints(common.polygonPoints(item && item.Polygon));
+    return bounds ? expandBox(bounds, halfWidth) : null;
+  }
+  return null;
+}
+
+function geometrySegments(item, kind) {
+  if (kind === 'line') {
+    const segment = pcbLineSegment(item);
+    return segment ? [segment] : [];
+  }
+  if (kind === 'polyline') return polylineSegments(item);
+  return [];
+}
+
+function geometryIntersectsBox(geometry, box) {
+  if (!geometry || !geometry.box || !box || !common.rectIntersects(geometry.box, box)) return false;
+  if (!geometry.segments.length) return true;
+  const width = geometry.segments.reduce((max, segment) => Math.max(max, segment.width || 0), 0);
+  const expanded = expandBox(box, width / 2);
+  return geometry.segments.some((segment) =>
+    common.segmentIntersectsRect(segment.x1, segment.y1, segment.x2, segment.y2, expanded)
+  );
+}
+
+function geometryIntersectsGeometry(left, right) {
+  if (!left || !right || !left.box || !right.box || !common.rectIntersects(left.box, right.box)) {
+    return false;
+  }
+  if (!left.segments.length || !right.segments.length) return true;
+  for (const a of left.segments) {
+    for (const b of right.segments) {
+      if (segmentsWithinDistance(a, b)) return true;
+    }
+  }
+  return false;
+}
+
+function geometryIntersectsTrace(geometry, trace) {
+  if (!geometry || !geometry.box || !trace || !common.rectIntersects(geometry.box, trace.box || geometry.box)) {
+    return false;
+  }
+  if (!geometry.segments.length) {
+    return common.segmentIntersectsRect(
+      trace.x1,
+      trace.y1,
+      trace.x2,
+      trace.y2,
+      expandBox(geometry.box, trace.width / 2)
+    );
+  }
+  return geometry.segments.some((segment) => segmentsWithinDistance(segment, trace));
+}
+
+function collisionSample(category, source, target, box, extra) {
+  const sourceItem = source || {};
+  const sourceSample = {
+    type: sourceItem.type !== undefined ? sourceItem.type : null,
+    id: common.text(sourceItem.id) || null,
+    content: sourceItem.content === undefined ? null : common.text(sourceItem.content),
+    layer: common.finite(sourceItem.layer),
+    bbox: box || null
+  };
+  if (sourceItem.sourceType) sourceSample.sourceType = sourceItem.sourceType;
+  if (sourceItem.componentId) sourceSample.componentId = common.text(sourceItem.componentId) || null;
+  const targetItem = target || null;
+  let targetSample = null;
+  if (targetItem) {
+    targetSample = {
+      type: targetItem.type !== undefined ? targetItem.type : null,
+      id: common.text(targetItem.id) || null,
+      layer: common.finite(targetItem.layer)
+    };
+    if (targetItem.sourceType) targetSample.sourceType = targetItem.sourceType;
+    if (targetItem.componentId) targetSample.componentId = common.text(targetItem.componentId) || null;
+  }
+  return Object.assign({
+    category,
+    source: sourceSample,
+    target: targetItem ? targetSample : null
+  }, extra || {});
 }
 
 function wireSegment(wire) {
@@ -405,10 +593,112 @@ function padCenter(pad) {
   return x === null || y === null ? null : { x, y };
 }
 
+function componentIdOf(component) {
+  if (!component || typeof component !== 'object') return null;
+  const id = common.text(component.PrimitiveId !== undefined ? component.PrimitiveId : component.primitiveId);
+  return id || null;
+}
+
 function padsOfComponent(pcb, component) {
-  const id = common.text(component && component.PrimitiveId);
-  if (!id) return [];
-  return (pcb.pads || []).filter((pad) => common.text(pad && pad.PrimitiveId).startsWith(id));
+  // 通过组件 Pads 显式引用建立焊盘归属，禁止用 PrimitiveId.startsWith 猜测。
+  return common.padsOfComponent(pcb, component);
+}
+
+function padComponentMap(pcb) {
+  const map = new Map();
+  for (const component of (pcb && pcb.components) || []) {
+    const componentId = componentIdOf(component);
+    for (const pad of common.padsOfComponent(pcb, component)) {
+      const padId = common.text(pad && (pad.PrimitiveId !== undefined ? pad.PrimitiveId : pad.primitiveId));
+      if (padId && !map.has(padId)) map.set(padId, componentId);
+    }
+  }
+  return map;
+}
+
+function builtinSilkSegments(record, strokeWidth) {
+  const rawSegments = record && Array.isArray(record.segments) ? record.segments : [];
+  const segments = [];
+  for (const segment of rawSegments) {
+    const x1 = common.finite(segment && (segment.startX !== undefined ? segment.startX : segment.x1));
+    const y1 = common.finite(segment && (segment.startY !== undefined ? segment.startY : segment.y1));
+    const x2 = common.finite(segment && (segment.endX !== undefined ? segment.endX : segment.x2));
+    const y2 = common.finite(segment && (segment.endY !== undefined ? segment.endY : segment.y2));
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    segments.push({ x1, y1, x2, y2, width: strokeWidth });
+  }
+  return segments;
+}
+
+function segmentsBox(segments, strokeWidth) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const segment of segments || []) {
+    if (!segment || [segment.x1, segment.y1, segment.x2, segment.y2].some((value) => !Number.isFinite(value))) {
+      continue;
+    }
+    minX = Math.min(minX, segment.x1, segment.x2);
+    minY = Math.min(minY, segment.y1, segment.y2);
+    maxX = Math.max(maxX, segment.x1, segment.x2);
+    maxY = Math.max(maxY, segment.y1, segment.y2);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  const half = Math.max(0, strokeWidth || 0) / 2;
+  return common.normalizeBox({
+    minX: minX - half,
+    minY: minY - half,
+    maxX: maxX + half,
+    maxY: maxY + half
+  });
+}
+
+function builtinSilkGeometry(record, componentId, fallbackIndex, idCounts) {
+  const layer = common.finite(record.layer !== undefined ? record.layer : record.Layer);
+  const strokeWidth = Math.max(0, common.finite(record.strokeWidth !== undefined
+    ? record.strokeWidth
+    : (record.LineWidth !== undefined ? record.LineWidth : record.width)) || 0);
+  let segments = builtinSilkSegments(record, strokeWidth);
+  let box = common.normalizeBox(record.BBox);
+  const hasBBox = Boolean(box);
+  if (!segments.length && common.validClosedPolygon(record)) {
+    const polygon = common.polygonRecord(record);
+    if (polygon) {
+      if (!box) box = common.normalizeBox(polygon.BBox);
+      const polygonWidth = common.finite(polygon.strokeWidth);
+      segments = builtinSilkSegments(
+        { segments: polygon.segments },
+        polygonWidth === null ? strokeWidth : polygonWidth
+      );
+    }
+  }
+  if (!box) box = segmentsBox(segments, strokeWidth);
+  if (!box && !segments.length) return null;
+  const primitiveId = common.text(
+    record.primitiveId !== undefined ? record.primitiveId : record.PrimitiveId
+  ) || null;
+  const sourceRecordId = common.text(record.sourceRecordId) || null;
+  const baseId = (componentId ? componentId + ':' : '')
+    + (primitiveId || sourceRecordId || String(fallbackIndex));
+  const seen = idCounts.get(baseId) || 0;
+  idCounts.set(baseId, seen + 1);
+  const id = seen === 0 ? baseId : baseId + '#' + String(seen + 1);
+  return {
+    type: 'silk-builtin',
+    sourceType: 'footprint-builtin',
+    id,
+    recordId: id,
+    primitiveId,
+    sourceRecordId,
+    componentId: componentId || null,
+    designator: common.text(record.designator) || null,
+    layer,
+    box,
+    segments,
+    hasBBox,
+    complete: record.complete === true
+  };
 }
 
 function nearestDistance(a, b) {
@@ -498,23 +788,212 @@ function auditSnapshot(snapshot) {
   const titleBlock = pages[0] && pages[0].titleBlockData || {};
   const rules = [];
 
-  const moduleLabels = texts.filter((item) => /◆|模块|区域|说明[:：]/u.test(common.text(item.Content)));
+  const formalModuleTitles = [];
+  const descriptiveModuleTexts = [];
+  let pageRectangleCount = 0;
+  let pagePolygonCount = 0;
+  let closedPolygonCount = 0;
+  let incompletePolygonCount = 0;
+  const polygonReadIssues = [];
+  const polygonReadPages = [];
+  for (const page of pages) {
+    const pageName = page && page.name || null;
+    const pageUuid = page && page.uuid || null;
+    const rectangles = (page && page.rectangles || [])
+      .map((item) => ({
+        item,
+        box: common.normalizeBox(item && item.BBox)
+      }))
+      .filter((entry) => entry.box);
+    pageRectangleCount += rectangles.length;
+    const pagePageStatus = snapshot.collectionStatus && snapshot.collectionStatus.pages
+      ? snapshot.collectionStatus.pages[String(pageUuid || pageName || '')]
+      : null;
+    const pagePolygonRead = (page && page.collectionStatus && page.collectionStatus.polygons)
+      || (pagePageStatus && pagePageStatus.polygons)
+      || (page && (page.polygonReadStatus || page.polygonsStatus || page.polygonRead))
+      || null;
+    let pageReadOk = true;
+    let pageReadStatus = 'ok';
+    let pageReadError = null;
+    if (pagePolygonRead && typeof pagePolygonRead === 'object') {
+      const rawStatus = common.text(pagePolygonRead.status || pagePolygonRead.readStatus).toLowerCase();
+      const failedByStatus = /fail|error|blocked/.test(rawStatus);
+      pageReadOk = pagePolygonRead.ok === false || failedByStatus
+        ? false
+        : (pagePolygonRead.ok === true || rawStatus === 'ok' || rawStatus === '');
+      if (pagePolygonRead.ok === undefined && rawStatus === '' && !Array.isArray(page && page.polygons)) {
+        pageReadOk = false;
+      }
+      pageReadStatus = pageReadOk ? (rawStatus && !failedByStatus ? rawStatus : 'ok') : (rawStatus || 'failed');
+      pageReadError = common.text(pagePolygonRead.error || pagePolygonRead.reason) || null;
+    } else if (typeof pagePolygonRead === 'string') {
+      const rawStatus = pagePolygonRead.trim().toLowerCase();
+      pageReadOk = !/fail|error|blocked/.test(rawStatus);
+      pageReadStatus = rawStatus || (pageReadOk ? 'ok' : 'failed');
+    } else if (!(page && Array.isArray(page.polygons))) {
+      pageReadOk = false;
+      pageReadStatus = 'unavailable';
+      pageReadError = '页面缺少 polygons 数组与多边形读取状态';
+    }
+    const rawPolygons = page && Array.isArray(page.polygons) ? page.polygons : [];
+    polygonReadPages.push({
+      pageName,
+      pageUuid,
+      readStatus: pageReadStatus,
+      readOk: pageReadOk,
+      error: pageReadError,
+      polygonCount: rawPolygons.length,
+      collectionStatus: pagePolygonRead && typeof pagePolygonRead === 'object' ? pagePolygonRead : null
+    });
+    if (!pageReadOk) {
+      polygonReadIssues.push({
+        pageName,
+        pageUuid,
+        readStatus: pageReadStatus,
+        error: pageReadError
+      });
+    }
+    const pagePolygons = [];
+    for (const raw of rawPolygons) {
+      if (!raw || typeof raw !== 'object') {
+        incompletePolygonCount += 1;
+        pagePolygons.push({ item: raw, record: null, valid: false, parseIncomplete: true, box: null });
+        continue;
+      }
+      const parseIncomplete = Boolean(
+        (raw.parseStatus && raw.parseStatus.complete === false)
+        || raw.complete === false
+      );
+      const valid = !parseIncomplete && common.validClosedPolygon(raw);
+      const record = common.polygonRecord(raw);
+      const box = common.normalizeBox(raw.BBox) || (record && record.BBox) || null;
+      if (parseIncomplete) incompletePolygonCount += 1;
+      if (valid) closedPolygonCount += 1;
+      pagePolygons.push({ item: raw, record, valid, parseIncomplete, box });
+    }
+    pagePolygonCount += pagePolygons.length;
+    const validPagePolygons = pagePolygons.filter((entry) => entry.valid);
+    for (const item of page && page.texts || []) {
+      const content = common.text(item && item.Content);
+      const box = textBox(item, 'Content', 14);
+      const entry = {
+        pageName,
+        pageUuid,
+        schematicName: page && page.schematicName || null,
+        primitiveId: common.text(item && item.PrimitiveId) || null,
+        content,
+        box,
+        bboxSource: item && item.BBoxSource
+          || (item && common.normalizeBox(item.BBox) ? 'api-bbox' : box ? 'text-frame-estimate' : null)
+      };
+      if (content.startsWith('◆')) {
+        const coveringRectangles = rectangles.filter((rectangle) =>
+          entry.box && common.rectInside(entry.box, rectangle.box));
+        const coveringPolygons = entry.box
+          ? validPagePolygons.filter((polygon) => common.rectInsidePolygon(entry.box, polygon.item))
+          : [];
+        entry.covered = coveringRectangles.length > 0 || coveringPolygons.length > 0;
+        entry.coveredBy = [
+          ...coveringRectangles.map((rectangle) => ({
+            primitiveId: common.text(rectangle.item && rectangle.item.PrimitiveId) || null,
+            kind: 'rectangle',
+            bbox: rectangle.box
+          })),
+          ...coveringPolygons.map((polygon) => ({
+            primitiveId: common.text(polygon.item && (
+              polygon.item.PrimitiveId !== undefined ? polygon.item.PrimitiveId : polygon.item.primitiveId
+            )) || null,
+            kind: 'polygon',
+            bbox: polygon.box
+          }))
+        ];
+        formalModuleTitles.push(entry);
+      } else if (/模块|区域|说明[:：]/u.test(content)) {
+        descriptiveModuleTexts.push(entry);
+      }
+    }
+  }
+  const polygonReadFailed = polygonReadIssues.length > 0;
+  const polygonReadStatus = polygonReadFailed ? 'failed' : 'ok';
+  const coveredModuleTitles = formalModuleTitles.filter((item) => item.covered);
+  const uncoveredModuleTitles = formalModuleTitles.filter((item) => !item.covered);
+  let modularZoneStatus;
+  if (polygonReadFailed) {
+    modularZoneStatus = 'blocked';
+  } else if (incompletePolygonCount > 0) {
+    modularZoneStatus = 'unknown';
+  } else if (!formalModuleTitles.length) {
+    modularZoneStatus = descriptiveModuleTexts.length ? 'manual' : 'not_applicable';
+  } else {
+    modularZoneStatus = uncoveredModuleTitles.length ? 'warning' : 'pass';
+  }
+  const modularZoneSuggestion = modularZoneStatus === 'pass'
+    ? '全部正式模块标题均被同页真实矩形或有效闭合多边形完整包围；仍应人工确认边框留白、走线避让与阅读顺序。'
+    : modularZoneStatus === 'warning'
+      ? '使用 sch.add_rectangle 为未覆盖的正式模块标题创建页面内矩形；自动规划会避开器件、引脚、导线、文本、既有矩形和有效闭合多边形。'
+      : modularZoneStatus === 'unknown'
+        ? '存在解析不完整或未闭合的页面多边形，无法确认模块标题是否被闭合多边形完整包围；请修复多边形路径或重新读取页面，必要时使用 sch.add_rectangle 补充分区矩形。'
+        : modularZoneStatus === 'blocked'
+          ? '页面多边形读取失败，无法确认模块标题是否被闭合多边形完整包围；请检查多边形读取状态后重试，必要时使用 sch.add_rectangle 创建分区矩形。'
+          : modularZoneStatus === 'manual'
+            ? '存在模块/说明文本但未识别到以“◆”开头的正式标题；请人工确认模块标题与分区边界。'
+            : '未识别到模块标题或分区框，本项按当前证据不适用。';
   rules.push(makeRule({
     id: 'sch_modular_zone',
     category: '图纸标注与可读性',
     group: '11类基础规范',
     name: '模块化分区标注',
-    actionType: '需工程判断',
+    actionType: '自动修改',
     severity: 'warning',
-    status: 'manual',
+    status: modularZoneStatus,
     evidence: [
-      evidence('schematic.texts', `实时读取到 ${texts.length} 条图面文本，其中疑似模块/说明标题 ${moduleLabels.length} 条。`, {
+      evidence('schematic.pages.texts+rectangles+polygons.geometry', `实时读取到 ${texts.length} 条图面文本，其中“◆”正式模块标题 ${formalModuleTitles.length} 条，已被同页真实矩形或有效闭合多边形完整覆盖 ${coveredModuleTitles.length} 条，未覆盖 ${uncoveredModuleTitles.length} 条；页面现有矩形 ${pageRectangleCount} 个、多边形 ${pagePolygonCount} 个（闭合有效 ${closedPolygonCount} 个、解析不完整 ${incompletePolygonCount} 个），多边形读取状态 ${polygonReadStatus}${polygonReadFailed ? `（异常页面：${polygonReadIssues.map((item) => item.pageName || '未命名页面').join('、')}）` : ''}。`, {
         textCount: texts.length,
-        moduleLabels: moduleLabels.map((item) => common.text(item.Content)).slice(0, 12)
+        formalTitleCount: formalModuleTitles.length,
+        coveredTitleCount: coveredModuleTitles.length,
+        uncoveredTitleCount: uncoveredModuleTitles.length,
+        rectangleCount: pageRectangleCount,
+        polygonCount: pagePolygonCount,
+        closedPolygonCount,
+        incompletePolygonCount,
+        readStatus: polygonReadStatus,
+        polygonReads: polygonReadPages,
+        polygonReadIssues,
+        descriptiveTextCount: descriptiveModuleTexts.length,
+        titles: formalModuleTitles.map((item) => ({
+          pageName: item.pageName,
+          pageUuid: item.pageUuid,
+          schematicName: item.schematicName,
+          primitiveId: item.primitiveId,
+          content: item.content,
+          bbox: item.box,
+          bboxSource: item.bboxSource,
+          covered: item.covered,
+          coveredBy: item.coveredBy
+        })).slice(0, 30),
+        uncoveredSamples: uncoveredModuleTitles.map((item) => ({
+          pageName: item.pageName,
+          primitiveId: item.primitiveId,
+          content: item.content,
+          bbox: item.box
+        })).slice(0, 12),
+        descriptiveTexts: descriptiveModuleTexts.map((item) => item.content).slice(0, 12)
       })
     ],
-    suggestion: '人工确认电源、充电、保护、振荡和指示灯各功能区边界清楚；Skill 不凭文本数量推断语义完整性。',
-    metrics: { textCount: texts.length, moduleLabelCount: moduleLabels.length }
+    suggestion: modularZoneSuggestion,
+    metrics: {
+      textCount: texts.length,
+      formalTitleCount: formalModuleTitles.length,
+      coveredTitleCount: coveredModuleTitles.length,
+      uncoveredTitleCount: uncoveredModuleTitles.length,
+      rectangleCount: pageRectangleCount,
+      polygonCount: pagePolygonCount,
+      closedPolygonCount,
+      incompletePolygonCount,
+      readStatus: polygonReadStatus,
+      descriptiveTextCount: descriptiveModuleTexts.length
+    }
   }));
 
   const paramProblems = [];
@@ -1023,65 +1502,450 @@ function auditSnapshot(snapshot) {
     metrics: { decouplingCount: decouplingDistances.length, farthest: farthestDecoupling }
   }));
 
-  const stringBoxes = (pcb.strings || []).map((item) => ({
-    item,
-    box: textBox(item, 'Text', 45)
-  })).filter((item) => item.box);
-  let boardStringOverlaps = 0;
-  for (let i = 0; i < stringBoxes.length; i += 1) {
-    for (let j = i + 1; j < stringBoxes.length; j += 1) {
-      if (common.rectIntersects(stringBoxes[i].box, stringBoxes[j].box)) boardStringOverlaps += 1;
-    }
-    for (const pad of pcb.pads || []) {
-      const center = padCenter(pad);
-      if (!center) continue;
-      const size = padShapeSize(pad);
-      if (size.width === null || size.height === null) continue;
-      const padBox = {
-        minX: center.x - size.width / 2,
-        minY: center.y - size.height / 2,
-        maxX: center.x + size.width / 2,
-        maxY: center.y + size.height / 2
-      };
-      if (common.rectIntersects(stringBoxes[i].box, padBox)) boardStringOverlaps += 1;
-    }
-    for (const via of pcb.vias || []) {
-      const x = common.finite(via.X);
-      const y = common.finite(via.Y);
-      const diameter = common.finite(via.Diameter);
-      if (x === null || y === null || diameter === null) continue;
-      const viaBox = {
+  const allDesignators = Array.isArray(pcb.designators) && pcb.designators.length
+    ? pcb.designators
+    : (pcb.attributes || []).filter((item) => item && item.Key === 'Designator');
+  const visibleDesignators = allDesignators.filter((item) => item && item.ValueVisible === true);
+  const silkTexts = [];
+  for (const item of visibleDesignators) {
+    const box = textBox(item, 'Value', 45);
+    if (!box) continue;
+    silkTexts.push({
+      type: 'designator',
+      sourceType: 'designator-attribute',
+      id: item.PrimitiveId,
+      componentId: common.text(item.ParentPrimitiveId) || null,
+      content: common.text(item.Value),
+      layer: common.finite(item.Layer),
+      box,
+      bboxSource: common.normalizeBox(item.BBox) ? item.BBoxSource || 'api-bbox' : 'text-frame-estimate'
+    });
+  }
+  const boardStrings = (pcb.strings || []).filter((item) => silkLayer(item && item.Layer));
+  for (const item of boardStrings) {
+    const box = textBox(item, 'Text', 45);
+    if (!box) continue;
+    silkTexts.push({
+      type: 'board-string',
+      sourceType: 'board-string',
+      id: item.PrimitiveId,
+      componentId: common.text(item.ParentPrimitiveId) || null,
+      content: common.text(item.Text),
+      layer: common.finite(item.Layer),
+      box,
+      bboxSource: common.normalizeBox(item.BBox) ? item.BBoxSource || 'api-bbox' : 'text-frame-estimate'
+    });
+  }
+
+  const padComponentById = padComponentMap(pcb);
+  const padEntries = (pcb.pads || []).map((item) => {
+    const padId = common.text(item && (item.PrimitiveId !== undefined ? item.PrimitiveId : item.primitiveId));
+    return {
+      item,
+      componentId: padComponentById.get(padId) || null,
+      box: padBox(item)
+    };
+  }).filter((entry) => entry.box);
+  const viaEntries = (pcb.vias || []).map((item) => {
+    const x = common.finite(item && item.X);
+    const y = common.finite(item && item.Y);
+    const diameter = common.finite(item && item.Diameter);
+    if (x === null || y === null || diameter === null) return { item, box: null };
+    return {
+      item,
+      box: common.normalizeBox({
         minX: x - diameter / 2,
         minY: y - diameter / 2,
         maxX: x + diameter / 2,
         maxY: y + diameter / 2
-      };
-      if (common.rectIntersects(stringBoxes[i].box, viaBox)) boardStringOverlaps += 1;
+      })
+    };
+  }).filter((entry) => entry.box);
+  const traceEntries = (pcb.lines || []).map((item) => {
+    const segment = pcbLineSegment(item);
+    if (!segment) return null;
+    const halfWidth = segment.width / 2;
+    return Object.assign({}, segment, {
+      item,
+      box: common.normalizeBox({
+        minX: Math.min(segment.x1, segment.x2) - halfWidth,
+        minY: Math.min(segment.y1, segment.y2) - halfWidth,
+        maxX: Math.max(segment.x1, segment.x2) + halfWidth,
+        maxY: Math.max(segment.y1, segment.y2) + halfWidth
+      })
+    });
+  }).filter(Boolean);
+  const silkGeometries = [];
+  for (const [kind, rows] of [
+    ['line', pcb.lines || []],
+    ['polyline', pcb.polylines || []],
+    ['arc', pcb.arcs || []],
+    ['fill', pcb.fills || []],
+    ['region', pcb.regions || []]
+  ]) {
+    for (const item of rows) {
+      if (!silkLayer(item && item.Layer)) continue;
+      const box = geometryBox(item, kind);
+      silkGeometries.push({
+        type: 'silk-' + kind,
+        id: item.PrimitiveId,
+        layer: common.finite(item.Layer),
+        box,
+        segments: geometrySegments(item, kind)
+      });
     }
   }
+
+  const componentById = new Map();
+  for (const component of pcb.components || []) {
+    const componentId = componentIdOf(component);
+    if (componentId) componentById.set(componentId, component);
+  }
+  const rawBuiltinSilk = Array.isArray(pcb.builtinSilk) ? pcb.builtinSilk : [];
+  const builtinSilkGeometries = [];
+  const builtinSilkIdCounts = new Map();
+  let builtinSilkEligibleCount = 0;
+  let builtinSilkUnverifiedCount = 0;
+  let builtinSilkNonTopCount = 0;
+  let builtinSilkLayerSkippedCount = 0;
+  for (let index = 0; index < rawBuiltinSilk.length; index += 1) {
+    const record = rawBuiltinSilk[index];
+    if (!record || typeof record !== 'object') continue;
+    const recordLayer = common.finite(record.layer !== undefined ? record.layer : record.Layer);
+    if (!silkLayer(recordLayer)) {
+      builtinSilkLayerSkippedCount += 1;
+      continue;
+    }
+    if (record.transformVerified !== true) {
+      builtinSilkUnverifiedCount += 1;
+      continue;
+    }
+    const componentId = common.text(record.componentId) || null;
+    const component = componentId ? componentById.get(componentId) : null;
+    if (!componentId) {
+      builtinSilkNonTopCount += 1;
+      continue;
+    }
+    const componentLayer = common.finite(
+      record.componentLayer !== undefined ? record.componentLayer : (component && component.Layer)
+    );
+    const componentMapLayer = component ? common.finite(component.Layer) : null;
+    if (componentLayer !== 1 && componentMapLayer !== 1) {
+      builtinSilkNonTopCount += 1;
+      continue;
+    }
+    builtinSilkEligibleCount += 1;
+    const geometry = builtinSilkGeometry(record, componentId, index, builtinSilkIdCounts);
+    if (geometry) builtinSilkGeometries.push(geometry);
+  }
+  const builtinSilkSkippedCount = rawBuiltinSilk.length - builtinSilkEligibleCount;
+  const builtinSilkNoGeometryCount = builtinSilkEligibleCount - builtinSilkGeometries.length;
+
+  const silkBoardBounds = common.normalizeBox(pcb.boardBounds);
+  const designatorCollided = new Set();
+  const boardStringCollided = new Set();
+  const collisionSamples = [];
+  let textPadOverlapCount = 0;
+  let textViaOverlapCount = 0;
+  let textTraceOverlapCount = 0;
+  let textTextOverlapCount = 0;
+  let textOutsideBoardCount = 0;
+  let silkGeometryOverlapCount = 0;
+  let silkGeometryOutsideBoardCount = 0;
+  let builtinSilkCollisionCount = 0;
+  let builtinSilkOutsideBoardCount = 0;
+  let builtinSilkPadExemptCount = 0;
+  let builtinSilkPairExemptCount = 0;
+
+  const markTextCollision = (text) => {
+    if (text.type === 'designator') designatorCollided.add(text.id || text.content);
+    else boardStringCollided.add(text.id || text.content);
+  };
+  const addCollision = (category, source, target, box, extra) => {
+    markTextCollision(source);
+    collisionSamples.push(collisionSample(category, source, target, box, extra));
+  };
+
+  for (let i = 0; i < silkTexts.length; i += 1) {
+    const text = silkTexts[i];
+    if (silkBoardBounds && !common.rectInside(text.box, silkBoardBounds)) {
+      textOutsideBoardCount += 1;
+      addCollision('text-outside-board', text, {
+        type: 'board-outline',
+        id: silkBoardBounds.primitiveId,
+        layer: 11
+      }, text.box, { boardBounds: silkBoardBounds });
+    }
+    for (const entry of padEntries) {
+      if (!common.rectIntersects(text.box, entry.box)) continue;
+      textPadOverlapCount += 1;
+      addCollision('text-pad', text, {
+        type: 'pad',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer,
+        padNumber: entry.item.PadNumber || null
+      }, text.box, { targetBBox: entry.box });
+    }
+    for (const entry of viaEntries) {
+      if (!common.rectIntersects(text.box, entry.box)) continue;
+      textViaOverlapCount += 1;
+      addCollision('text-via', text, {
+        type: 'via',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer
+      }, text.box, { targetBBox: entry.box });
+    }
+    for (const trace of traceEntries) {
+      const expanded = expandBox(text.box, trace.width / 2);
+      if (!common.segmentIntersectsRect(trace.x1, trace.y1, trace.x2, trace.y2, expanded)) continue;
+      textTraceOverlapCount += 1;
+      addCollision('text-trace', text, {
+        type: 'line',
+        id: trace.item.PrimitiveId,
+        layer: trace.item.Layer,
+        net: common.text(trace.item.Net) || null
+      }, text.box, { targetBBox: trace.box, lineWidth: trace.width });
+    }
+    for (const geometry of silkGeometries) {
+      if (!geometryIntersectsBox(geometry, text.box)) continue;
+      silkGeometryOverlapCount += 1;
+      addCollision('text-silk-geometry', text, geometry, text.box, {
+        targetBBox: geometry.box
+      });
+    }
+    for (const geometry of builtinSilkGeometries) {
+      if (!geometryIntersectsBox(geometry, text.box)) continue;
+      builtinSilkCollisionCount += 1;
+      markTextCollision(text);
+      collisionSamples.push(collisionSample('text-builtin-silk', text, geometry, text.box, {
+        targetBBox: geometry.box
+      }));
+    }
+  }
+
+  for (let i = 0; i < silkTexts.length; i += 1) {
+    for (let j = i + 1; j < silkTexts.length; j += 1) {
+      if (!common.rectIntersects(silkTexts[i].box, silkTexts[j].box)) continue;
+      textTextOverlapCount += 1;
+      collisionSamples.push(collisionSample('text-text', silkTexts[i], silkTexts[j], silkTexts[i].box, {
+        targetBBox: silkTexts[j].box
+      }));
+      markTextCollision(silkTexts[i]);
+      markTextCollision(silkTexts[j]);
+    }
+  }
+
+  for (const geometry of silkGeometries) {
+    if (!geometry.box) continue;
+    if (silkBoardBounds && !common.rectInside(geometry.box, silkBoardBounds)) {
+      silkGeometryOutsideBoardCount += 1;
+      silkGeometryOverlapCount += 1;
+      collisionSamples.push(collisionSample('silk-geometry-outside-board', geometry, {
+        type: 'board-outline',
+        id: silkBoardBounds.primitiveId,
+        layer: 11
+      }, geometry.box, { boardBounds: silkBoardBounds }));
+    }
+    for (const entry of padEntries) {
+      if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      silkGeometryOverlapCount += 1;
+      collisionSamples.push(collisionSample('silk-geometry-pad', geometry, {
+        type: 'pad',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer,
+        padNumber: entry.item.PadNumber || null
+      }, geometry.box, { targetBBox: entry.box }));
+    }
+    for (const entry of viaEntries) {
+      if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      silkGeometryOverlapCount += 1;
+      collisionSamples.push(collisionSample('silk-geometry-via', geometry, {
+        type: 'via',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer
+      }, geometry.box, { targetBBox: entry.box }));
+    }
+    for (const trace of traceEntries) {
+      if (!geometryIntersectsTrace(geometry, trace)) continue;
+      silkGeometryOverlapCount += 1;
+      collisionSamples.push(collisionSample('silk-geometry-trace', geometry, {
+        type: 'line',
+        id: trace.item.PrimitiveId,
+        layer: trace.item.Layer,
+        net: common.text(trace.item.Net) || null
+      }, geometry.box, { targetBBox: trace.box }));
+    }
+  }
+
+  for (let i = 0; i < silkGeometries.length; i += 1) {
+    for (let j = i + 1; j < silkGeometries.length; j += 1) {
+      if (silkGeometries[i].id && silkGeometries[i].id === silkGeometries[j].id) continue;
+      if (!geometryIntersectsGeometry(silkGeometries[i], silkGeometries[j])) continue;
+      silkGeometryOverlapCount += 1;
+      collisionSamples.push(collisionSample(
+        'silk-geometry-geometry',
+        silkGeometries[i],
+        silkGeometries[j],
+        silkGeometries[i].box,
+        { targetBBox: silkGeometries[j].box }
+      ));
+    }
+  }
+
+  for (const geometry of builtinSilkGeometries) {
+    if (!geometry.box) continue;
+    if (silkBoardBounds && !common.rectInside(geometry.box, silkBoardBounds)) {
+      builtinSilkOutsideBoardCount += 1;
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-outside-board', geometry, {
+        type: 'board-outline',
+        id: silkBoardBounds.primitiveId,
+        layer: 11
+      }, geometry.box, { boardBounds: silkBoardBounds }));
+    }
+    for (const entry of padEntries) {
+      if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      // 仅豁免同组件内建丝印与同组件焊盘（焊盘归属来自组件 Pads 显式引用）。
+      if (geometry.componentId && entry.componentId && geometry.componentId === entry.componentId) {
+        builtinSilkPadExemptCount += 1;
+        continue;
+      }
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-pad', geometry, {
+        type: 'pad',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer,
+        componentId: entry.componentId || null,
+        padNumber: entry.item.PadNumber || null
+      }, geometry.box, { targetBBox: entry.box }));
+    }
+    for (const entry of viaEntries) {
+      if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-via', geometry, {
+        type: 'via',
+        id: entry.item.PrimitiveId,
+        layer: entry.item.Layer
+      }, geometry.box, { targetBBox: entry.box }));
+    }
+    for (const trace of traceEntries) {
+      if (!geometryIntersectsTrace(geometry, trace)) continue;
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-trace', geometry, {
+        type: 'line',
+        id: trace.item.PrimitiveId,
+        layer: trace.item.Layer,
+        net: common.text(trace.item.Net) || null
+      }, geometry.box, { targetBBox: trace.box }));
+    }
+    for (const boardGeometry of silkGeometries) {
+      if (!geometryIntersectsGeometry(geometry, boardGeometry)) continue;
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-geometry', geometry, boardGeometry, geometry.box, {
+        targetBBox: boardGeometry.box
+      }));
+    }
+  }
+
+  for (let i = 0; i < builtinSilkGeometries.length; i += 1) {
+    for (let j = i + 1; j < builtinSilkGeometries.length; j += 1) {
+      const left = builtinSilkGeometries[i];
+      const right = builtinSilkGeometries[j];
+      if (left.id && right.id && left.id === right.id) continue;
+      if (left.recordId && right.recordId && left.recordId === right.recordId) continue;
+      if (!geometryIntersectsGeometry(left, right)) continue;
+      // 仅豁免同组件内建丝印之间的碰撞。
+      if (left.componentId && right.componentId && left.componentId === right.componentId) {
+        builtinSilkPairExemptCount += 1;
+        continue;
+      }
+      builtinSilkCollisionCount += 1;
+      collisionSamples.push(collisionSample('silk-builtin-geometry', left, right, left.box, {
+        targetBBox: right.box
+      }));
+    }
+  }
+
+  const silkCoverage = pcb.silkCoverage || {
+    complete: false,
+    reason: '当前快照未提供 silkCoverage，不能证明封装内建丝印已完整枚举。'
+  };
+  const silkCoverageComplete = silkCoverage.complete === true;
+  const silkCoverageExplain = silkCoverage.reason
+    || (silkCoverageComplete
+      ? '封装内建丝印已完整枚举。'
+      : '封装内建丝印图元无法完整枚举，规则不能据此判 pass。');
+  const silkCollisionMetrics = {
+    designatorCount: allDesignators.length,
+    visibleDesignatorCount: visibleDesignators.length,
+    designatorOverlapCount: designatorCollided.size,
+    boardStringCount: boardStrings.length,
+    boardStringOverlapCount: boardStringCollided.size,
+    textPadOverlapCount,
+    textViaOverlapCount,
+    textTraceOverlapCount,
+    textTextOverlapCount,
+    textOutsideBoardCount,
+    silkGeometryCount: silkGeometries.length,
+    silkGeometryWithBBoxCount: silkGeometries.filter((item) => item.box).length,
+    silkGeometryOverlapCount,
+    silkGeometryOutsideBoardCount,
+    builtinSilkRecordCount: rawBuiltinSilk.length,
+    builtinSilkEligibleCount,
+    builtinSilkGeometryCount: builtinSilkGeometries.length,
+    builtinSilkNoGeometryCount,
+    builtinSilkSkippedCount,
+    builtinSilkUnverifiedCount,
+    builtinSilkNonTopCount,
+    builtinSilkLayerSkippedCount,
+    builtinSilkCollisionCount,
+    builtinSilkOutsideBoardCount,
+    builtinSilkPadExemptCount,
+    builtinSilkPairExemptCount,
+    totalCollisionCount: textPadOverlapCount
+      + textViaOverlapCount
+      + textTraceOverlapCount
+      + textTextOverlapCount
+      + textOutsideBoardCount
+      + silkGeometryOverlapCount
+      + builtinSilkCollisionCount,
+    silkCoverageComplete
+  };
+  const silkStatus = silkCoverageComplete
+    && silkCollisionMetrics.totalCollisionCount === 0
+    ? 'pass'
+    : 'warning';
   rules.push(makeRule({
     id: 'pcb_silk_no_overlap',
     category: 'PCB 布局与丝印',
     group: '11类基础规范',
     name: '丝印无重叠且清晰可读',
-    actionType: '自动检测',
+    actionType: '自动修改',
     severity: 'warning',
-    status: stringBoxes.length === 0
-      ? 'unknown'
-      : boardStringOverlaps > 0 ? 'warning' : 'pass',
+    status: silkStatus,
     evidence: [
-      evidence('pcb.strings+pads+vias', `实时读取板级丝印文本 ${stringBoxes.length} 条，几何检测到 ${boardStringOverlaps} 处与焊盘/过孔/其他文本重叠；封装内丝印未由当前快照导出。`, {
-        stringCount: stringBoxes.length,
-        overlapCount: boardStringOverlaps,
-        scope: '仅板级 PrimitiveString，不含封装内建丝印'
-      })
+      evidence('pcb.designators+strings+silkGeometry+builtinSilk+pads+vias+lines+boardBounds', `实时读取位号 ${allDesignators.length} 个（可见 ${visibleDesignators.length} 个）、3/4 层板级字符串 ${boardStrings.length} 条、可枚举 3/4 层板级丝印几何 ${silkGeometries.length} 个；封装内建丝印记录 ${rawBuiltinSilk.length} 条，其中满足 3/4 层、所属组件为顶层且 transformVerified===true 的可用记录 ${builtinSilkEligibleCount} 条、实际参与几何碰撞检查 ${builtinSilkGeometries.length} 条、跳过 ${builtinSilkSkippedCount} 条（变换未验证 ${builtinSilkUnverifiedCount}、非顶层/缺失组件 ${builtinSilkNonTopCount}、非 3/4 层 ${builtinSilkLayerSkippedCount}）。焊盘归属通过组件 Pads 显式引用建立；仅豁免同组件内建丝印之间（${builtinSilkPairExemptCount} 次）及同组件内建丝印与同组件焊盘（${builtinSilkPadExemptCount} 次），位号与板级丝印不豁免。检测到 ${silkCollisionMetrics.totalCollisionCount} 处碰撞/越界（其中封装内建丝印相关 ${builtinSilkCollisionCount} 处，含越界 ${builtinSilkOutsideBoardCount} 处），涉及 ${designatorCollided.size} 个可见位号和 ${boardStringCollided.size} 个板级字符串。`, Object.assign({}, silkCollisionMetrics, {
+        samples: collisionSamples.slice(0, 60),
+        sampleLimit: 60,
+        totalSampleCount: collisionSamples.length
+      })),
+      evidence('pcb.silkCoverage', `silkCoverage.complete=${silkCoverageComplete}；封装内建丝印记录 ${rawBuiltinSilk.length} 条，可用 ${builtinSilkEligibleCount} 条，参与几何检查 ${builtinSilkGeometries.length} 条，缺可测几何 ${builtinSilkNoGeometryCount} 条，跳过 ${builtinSilkSkippedCount} 条。${silkCoverageExplain}`, Object.assign({}, silkCoverage, {
+        scope: silkCoverage.scope || '可见位号、板级 3/4 层字符串、可枚举板级 3/4 层图元与顶层组件 3/4 层封装内建丝印',
+        complete: silkCoverageComplete,
+        builtinSilkEligibleCount,
+        builtinSilkGeometryCount: builtinSilkGeometries.length,
+        builtinSilkSkippedCount,
+        builtinSilkCollisionCount
+      }))
     ],
-    suggestion: stringBoxes.length === 0
-      ? '当前没有板级丝印字符串，无法据此证明完整丝印清晰；请在视觉复核或制造预览中检查封装内建丝印。'
-      : boardStringOverlaps > 0
-        ? '调整重叠文本；自动规划器只会在空闲区新增无重叠版本丝印。'
-        : '板级丝印几何未发现重叠；量产前仍应查看顶层/底层制造预览。',
-    metrics: { boardStringCount: stringBoxes.length, boardStringOverlapCount: boardStringOverlaps }
+    suggestion: !silkCoverageComplete
+      ? (silkCollisionMetrics.totalCollisionCount > 0
+        ? '优先使用 pcb.modify_attribute 将碰撞可见位号移至留有余量的安全位置（单次自动计划最多 32 个），并复核封装内建丝印碰撞样本；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），仍需人工复核顶层/底层制造预览，本规则保持 warning。'
+        : '当前可枚举位号、板级文本、板级 3/4 层丝印几何与已解析的顶层封装内建丝印未发现几何碰撞；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），量产前必须人工复核顶层/底层制造预览，本规则保持 warning。')
+      : (silkCollisionMetrics.totalCollisionCount > 0
+        ? '优先使用 pcb.modify_attribute 将碰撞可见位号移至留有余量的安全位置（单次自动计划最多 32 个），并复核剩余碰撞样本（含封装内建丝印与走线/过孔/其他组件焊盘/其他组件内建丝印的碰撞）后重新审计。'
+        : '可枚举位号、板级文本、板级 3/4 层丝印几何与封装内建丝印覆盖完整且未发现碰撞或越界。'),
+    metrics: silkCollisionMetrics
   }));
 
   const traceLengthByLayer = new Map();

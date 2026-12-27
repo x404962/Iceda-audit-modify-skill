@@ -409,6 +409,16 @@ function renderReport(data) {
         mutated: action.mutated,
         modifiedScopes: action.modifiedScopes,
         readbackValid: action.readbackValid,
+        verification: (action.type === 'sch.add_rectangle' || action.type === 'pcb.modify_attribute')
+          ? {
+            getReadbackValid: action.getReadbackValid === undefined ? null : action.getReadbackValid,
+            idDeltaVerified: action.idDeltaVerified === undefined ? null : action.idDeltaVerified,
+            identityVerified: action.identityVerified === undefined ? null : action.identityVerified,
+            identityBefore: action.identityBefore || null,
+            identityAfter: action.identityAfter || null,
+            getReadback: action.getReadback || null
+          }
+          : undefined,
         persisted: action.persisted,
         save: action.save || null,
         error: action.error || null

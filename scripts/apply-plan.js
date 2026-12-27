@@ -378,11 +378,40 @@ function __identity(params) {
   };
 }
 
+const __attributeFieldMap = {
+  layer: 'Layer',
+  x: 'X',
+  y: 'Y',
+  key: 'Key',
+  value: 'Value',
+  keyVisible: 'KeyVisible',
+  valueVisible: 'ValueVisible',
+  fontFamily: 'FontFamily',
+  fontSize: 'FontSize',
+  lineWidth: 'LineWidth',
+  alignMode: 'AlignMode',
+  rotation: 'Rotation',
+  reverse: 'Reverse',
+  expansion: 'Expansion',
+  mirror: 'Mirror',
+  primitiveLock: 'PrimitiveLock'
+};
+const __pcbImageLayers = new Set(
+  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 56]
+    .concat(Array.from({ length: 30 }, (_, index) => 15 + index))
+    .concat(Array.from({ length: 30 }, (_, index) => 71 + index))
+);
+
 const __targetKeys = {
   string: ['PrimitiveId', 'Layer', 'X', 'Y', 'Text', 'FontFamily', 'FontSize', 'LineWidth', 'AlignMode', 'Rotation', 'Reverse', 'Expansion', 'Mirror', 'PrimitiveLock'],
   component: ['PrimitiveId', 'Layer', 'X', 'Y', 'Rotation', 'PrimitiveLock', 'AddIntoBom', 'Designator', 'Name', 'UniqueId', 'Manufacturer', 'ManufacturerId', 'Supplier', 'SupplierId', 'OtherProperty'],
   line: ['PrimitiveId', 'Net', 'Layer', 'StartX', 'StartY', 'EndX', 'EndY', 'LineWidth', 'PrimitiveLock'],
-  via: ['PrimitiveId', 'Net', 'X', 'Y', 'HoleDiameter', 'Diameter', 'ViaType', 'DesignRuleBlindViaName', 'SolderMaskExpansion', 'PrimitiveLock']
+  via: ['PrimitiveId', 'Net', 'X', 'Y', 'HoleDiameter', 'Diameter', 'ViaType', 'DesignRuleBlindViaName', 'SolderMaskExpansion', 'PrimitiveLock'],
+  attribute: [
+    'PrimitiveId', 'ParentPrimitiveId', 'Layer', 'X', 'Y', 'Key', 'Value',
+    'KeyVisible', 'ValueVisible', 'FontFamily', 'FontSize', 'LineWidth',
+    'AlignMode', 'Rotation', 'Reverse', 'Expansion', 'Mirror', 'PrimitiveLock'
+  ]
 };
 
 function __mismatches(expected, actual, keys) {
@@ -435,15 +464,25 @@ async function __loadContext() {
 
 function __findSchematicPage(params) {
   const schMap = new Map((__schematicInfo || []).map((item) => [String(item.uuid), __text(item.name)]));
-  return (__schematicPages || []).find((page) => {
+  const matched = (__schematicPages || []).find((page) => {
     const schematicName = schMap.get(String(page.parentSchematicUuid || ''));
     return __text(page.name) === __text(params.pageName)
       && __text(schematicName) === __text(params.schematicName);
-  }) || null;
+  });
+  if (!matched) return null;
+  return Object.assign({}, matched, {
+    schematicName: schMap.get(String(matched.parentSchematicUuid || ''))
+      || __text(matched.schematicName)
+      || __text(params.schematicName)
+  });
 }
 
 function __baselinePage(params) {
   const pages = __baseline && __baseline.schematic && __baseline.schematic.pages || [];
+  if (params && params.uuid) {
+    const byUuid = pages.find((page) => String(page.uuid) === String(params.uuid));
+    if (byUuid) return byUuid;
+  }
   return pages.find((page) => (
     __text(page.schematicName) === __text(params.schematicName)
     && __text(page.name) === __text(params.pageName)
@@ -456,6 +495,7 @@ async function __readPcbState(kind, primitiveId) {
   else if (kind === 'component') object = await eda.pcb_PrimitiveComponent.get(primitiveId);
   else if (kind === 'line') object = await eda.pcb_PrimitiveLine.get(primitiveId);
   else if (kind === 'via') object = await eda.pcb_PrimitiveVia.get(primitiveId);
+  else if (kind === 'attribute') object = await eda.pcb_PrimitiveAttribute.get(primitiveId);
   else throw new Error('未知 PCB 图元类型: ' + kind);
   if (!object) throw new Error('PCB ' + kind + ' 不存在: ' + primitiveId);
   return __stateObjectMap(kind, object);
@@ -469,6 +509,1550 @@ async function __liveBoardBounds() {
   return __extractBoardBounds(states);
 }
 
+function __normalizeBox(value) {
+  if (!value || typeof value !== 'object') return null;
+  const minX = __finite(value.minX);
+  const minY = __finite(value.minY);
+  const maxX = __finite(value.maxX);
+  const maxY = __finite(value.maxY);
+  if ([minX, minY, maxX, maxY].includes(null) || maxX < minX || maxY < minY) return null;
+  return {
+    minX: __round(minX),
+    minY: __round(minY),
+    maxX: __round(maxX),
+    maxY: __round(maxY),
+    width: __round(maxX - minX),
+    height: __round(maxY - minY)
+  };
+}
+
+function __translateBox(box, dx, dy) {
+  const source = __normalizeBox(box);
+  if (!source) return null;
+  return __normalizeBox({
+    minX: source.minX + dx,
+    minY: source.minY + dy,
+    maxX: source.maxX + dx,
+    maxY: source.maxY + dy
+  });
+}
+
+function __rectIntersects(left, right) {
+  if (!left || !right) return false;
+  return !(
+    left.maxX <= right.minX
+    || left.minX >= right.maxX
+    || left.maxY <= right.minY
+    || left.minY >= right.maxY
+  );
+}
+
+function __segmentIntersectsRect(x1, y1, x2, y2, rect) {
+  if (![x1, y1, x2, y2].every(Number.isFinite) || !rect) return false;
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const checks = [
+    [-dx, x1 - rect.minX],
+    [dx, rect.maxX - x1],
+    [-dy, y1 - rect.minY],
+    [dy, rect.maxY - y1]
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) return false;
+      continue;
+    }
+    const ratio = q / p;
+    if (p < 0) {
+      if (ratio > t1) return false;
+      if (ratio > t0) t0 = ratio;
+    } else {
+      if (ratio < t0) return false;
+      if (ratio < t1) t1 = ratio;
+    }
+  }
+  return t0 <= t1;
+}
+
+function __frameBorderSegments(box) {
+  return [
+    { x1: box.minX, y1: box.minY, x2: box.maxX, y2: box.minY },
+    { x1: box.maxX, y1: box.minY, x2: box.maxX, y2: box.maxY },
+    { x1: box.maxX, y1: box.maxY, x2: box.minX, y2: box.maxY },
+    { x1: box.minX, y1: box.maxY, x2: box.minX, y2: box.minY }
+  ];
+}
+
+function __frameHitsObstacle(obstacle, box) {
+  if (!obstacle || !box) return false;
+  if (obstacle.polygon) {
+    const record = __polygonRecord(obstacle.polygon);
+    if (record && record.complete === true && record.closed === true && record.points.length >= 3) {
+      return __rectPolygonIntersects(box, record, 2);
+    }
+  }
+  if (!obstacle.box) return false;
+  if (obstacle.kind === '矩形') {
+    return __rectIntersects(box, __expandBox(obstacle.box, 2));
+  }
+  if (obstacle.segment) {
+    const segment = obstacle.segment;
+    return __frameBorderSegments(box).some((edge) => __segmentIntersectsRect(
+      segment.x1,
+      segment.y1,
+      segment.x2,
+      segment.y2,
+      __expandBox(box, 2 + segment.width / 2)
+    ));
+  }
+  const expanded = __expandBox(obstacle.box, 2);
+  return __frameBorderSegments(box).some((edge) => __segmentIntersectsRect(
+    edge.x1,
+    edge.y1,
+    edge.x2,
+    edge.y2,
+    expanded
+  ));
+}
+
+function __segmentRecordsHit(segments, box) {
+  for (const segment of Array.isArray(segments) ? segments : []) {
+    if (!segment) continue;
+    const x1 = __finite(segment.startX !== undefined ? segment.startX : segment.x1);
+    const y1 = __finite(segment.startY !== undefined ? segment.startY : segment.y1);
+    const x2 = __finite(segment.endX !== undefined ? segment.endX : segment.x2);
+    const y2 = __finite(segment.endY !== undefined ? segment.endY : segment.y2);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    if (__segmentIntersectsRect(x1, y1, x2, y2, box)) return true;
+  }
+  return false;
+}
+
+function __obstacleHit(obstacle, box, clearance) {
+  if (!obstacle || !box) return false;
+  const pad = __finite(clearance) || 0;
+  if (obstacle.polygon) {
+    const record = __polygonRecord(obstacle.polygon);
+    if (record && record.points && record.points.length >= 3) {
+      if (record.complete === true && record.closed === true
+        && record.BBox && record.BBox.width > 0 && record.BBox.height > 0) {
+        return __rectPolygonIntersects(box, record, pad);
+      }
+      const half = Math.max(0, __finite(record.strokeWidth) || 0) / 2;
+      const expandedSeg = __expandBox(box, pad + half);
+      const segments = record.segments && record.segments.length
+        ? record.segments
+        : __polySegmentsFromPoints(record.points, record.closed === true);
+      if (__segmentRecordsHit(segments, expandedSeg)) return true;
+      if (record.points.some((point) => __pointInside(point[0], point[1], expandedSeg))) return true;
+      if (!obstacle.box) return false;
+    }
+  }
+  if (Array.isArray(obstacle.segments) && obstacle.segments.length) {
+    const half = Math.max(0, __finite(
+      obstacle.segmentWidth !== undefined ? obstacle.segmentWidth : obstacle.strokeWidth
+    ) || 0) / 2;
+    const expanded = __expandBox(box, pad + half);
+    if (__segmentRecordsHit(obstacle.segments, expanded)) return true;
+    if (Array.isArray(obstacle.points)
+      && obstacle.points.some((point) => __pointInside(__finite(point && point[0]), __finite(point && point[1]), expanded))) {
+      return true;
+    }
+    if (!obstacle.box) return false;
+  }
+  if (!obstacle.box) return false;
+  if (obstacle.segment) {
+    const segment = obstacle.segment;
+    return __segmentIntersectsRect(
+      segment.x1,
+      segment.y1,
+      segment.x2,
+      segment.y2,
+      __expandBox(box, pad + segment.width / 2)
+    );
+  }
+  return __rectIntersects(__expandBox(box, pad), obstacle.box);
+}
+
+async function __attachLiveBoxes(objects, getBox) {
+  const rows = [];
+  for (const object of Array.isArray(objects) ? objects : []) {
+    const row = __state(object);
+    const id = __text(row && row.PrimitiveId);
+    if (id) {
+      try {
+        const raw = await getBox([id]);
+        const box = __normalizeBox(__clean(raw, 0));
+        if (box) {
+          row.BBox = box;
+          row.BBoxSource = 'getPrimitivesBBox';
+        }
+      } catch (error) {
+        row.BBoxError = __errorText(error);
+      }
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function __rectangleFrameLive(item) {
+  const source = item || {};
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return explicit;
+  const x = __finite(source.TopLeftX);
+  const y = __finite(source.TopLeftY);
+  const width = __finite(source.Width);
+  const height = __finite(source.Height);
+  if ([x, y, width, height].includes(null) || width <= 0 || height <= 0) return null;
+  // 新增矩形采用左上角原点：minX=x、minY=y、maxX=x+width、maxY=y+height，忽略 rotation 偏移
+  return __normalizeBox({
+    minX: x,
+    minY: y,
+    maxX: x + width,
+    maxY: y + height
+  });
+}
+
+function __rectangleFrameFromParams(params) {
+  const p = params || {};
+  const x = __finite(p.x);
+  const y = __finite(p.y);
+  const width = __finite(p.width);
+  const height = __finite(p.height);
+  if ([x, y, width, height].includes(null) || width <= 0 || height <= 0) return null;
+  return __normalizeBox({
+    minX: x,
+    minY: y,
+    maxX: x + width,
+    maxY: y + height
+  });
+}
+
+function __designatorContent(item) {
+  const source = item || {};
+  return [
+    source.KeyVisible === true ? __text(source.Key) : '',
+    source.ValueVisible === true ? __text(source.Value) : ''
+  ].filter(Boolean).join(':');
+}
+
+function __designatorFrameLive(item) {
+  const source = item || {};
+  if (source.ValueVisible !== true && source.KeyVisible !== true) return null;
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return explicit;
+  return __pcbTextFrame(Object.assign({}, source, {
+    Text: __designatorContent(source),
+    BBox: null
+  }), 'Text', 0);
+}
+
+function __pcbPadFrame(item) {
+  const source = item || {};
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return explicit;
+  const x = __finite(source.X);
+  const y = __finite(source.Y);
+  if (x === null || y === null) return null;
+  const shape = Array.isArray(source.Pad) ? source.Pad : [];
+  const width = Math.abs(__finite(shape[1]) || 0);
+  const height = Math.abs(__finite(shape[2]) || 0);
+  if (!width || !height) return __pointBox(x, y, 18);
+  const rotation = (__finite(source.Rotation) || 0) * Math.PI / 180;
+  const cosine = Math.abs(Math.cos(rotation));
+  const sine = Math.abs(Math.sin(rotation));
+  const halfWidth = (cosine * width + sine * height) / 2;
+  const halfHeight = (sine * width + cosine * height) / 2;
+  return __normalizeBox({
+    minX: x - halfWidth,
+    minY: y - halfHeight,
+    maxX: x + halfWidth,
+    maxY: y + halfHeight
+  });
+}
+
+function __numericPairs(value) {
+  if (!Array.isArray(value)) return [];
+  if (value.some((item) => Array.isArray(item) || (item && typeof item === 'object'))) {
+    return value.map((item) => {
+      if (Array.isArray(item)) return [__finite(item[0]), __finite(item[1])];
+      if (!item || typeof item !== 'object') return null;
+      return [
+        __finite(item.x !== undefined ? item.x : item.X),
+        __finite(item.y !== undefined ? item.y : item.Y)
+      ];
+    }).filter((point) => point && point[0] !== null && point[1] !== null);
+  }
+  if (value.some((item) => typeof item === 'string')) return [];
+  const points = [];
+  for (let index = 0; index + 1 < value.length; index += 2) {
+    const x = __finite(value[index]);
+    const y = __finite(value[index + 1]);
+    if (x === null || y === null) break;
+    points.push([x, y]);
+  }
+  return points;
+}
+
+function __geometryFrameLive(item) {
+  const source = item || {};
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return explicit;
+  for (const candidate of [
+    source.Polygon,
+    source.polygon,
+    source.Points,
+    source.points,
+    source.Polyline,
+    source.polyline,
+    source.Outline,
+    source.outline
+  ]) {
+    const points = __numericPairs(candidate);
+    const box = __bounds(points);
+    if (box) return __expandBox(box, Math.max(0, __finite(source.LineWidth) || 0) / 2);
+  }
+  return null;
+}
+
+function __polyPoint(value) {
+  if (Array.isArray(value)) {
+    const x = __finite(value[0]);
+    const y = __finite(value[1]);
+    return x === null || y === null ? null : [x, y];
+  }
+  if (!value || typeof value !== 'object') return null;
+  const x = __finite(value.x !== undefined ? value.x : value.X);
+  const y = __finite(value.y !== undefined ? value.y : value.Y);
+  return x === null || y === null ? null : [x, y];
+}
+
+function __polyIsClosed(points, tolerance) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const first = __polyPoint(points[0]);
+  const last = __polyPoint(points[points.length - 1]);
+  if (!first || !last) return false;
+  const eps = tolerance === undefined ? 0.01 : Math.abs(Number(tolerance) || 0);
+  return Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps;
+}
+
+function __polySegmentsFromPoints(points, closed) {
+  if (!Array.isArray(points) || points.length < 2) return [];
+  const ring = closed && points.length >= 4 && __polyIsClosed(points)
+    ? points.slice(0, -1)
+    : points.slice();
+  if (ring.length < 2) return [];
+  const segments = [];
+  const pushSegment = (start, end) => {
+    if (!start || !end) return;
+    if (Math.abs(start[0] - end[0]) <= 0.01 && Math.abs(start[1] - end[1]) <= 0.01) return;
+    segments.push({
+      startX: start[0],
+      startY: start[1],
+      endX: end[0],
+      endY: end[1],
+      start: start.slice(),
+      end: end.slice()
+    });
+  };
+  for (let index = 0; index + 1 < ring.length; index += 1) {
+    pushSegment(ring[index], ring[index + 1]);
+  }
+  if (closed && ring.length >= 3) pushSegment(ring[ring.length - 1], ring[0]);
+  return segments;
+}
+
+function __polyExpandBox(box, amount) {
+  if (!box) return null;
+  const pad = __finite(amount) || 0;
+  if (!pad) return box;
+  return __normalizeBox({
+    minX: box.minX - pad,
+    minY: box.minY - pad,
+    maxX: box.maxX + pad,
+    maxY: box.maxY + pad
+  });
+}
+
+function __polyCoordinatePoints(source) {
+  if (!Array.isArray(source) || !source.length) return [];
+  if (source.every((item) => typeof item === 'number' && Number.isFinite(item))) {
+    if (source.length % 2 !== 0) return [];
+    const points = [];
+    for (let index = 0; index + 1 < source.length; index += 2) {
+      points.push([source[index], source[index + 1]]);
+    }
+    return points;
+  }
+  if (source.every((item) => Array.isArray(item) || (item && typeof item === 'object'))) {
+    return source.map(__polyPoint).filter(Boolean);
+  }
+  return [];
+}
+
+function __polyTokenizeString(text) {
+  return String(text || '').split(/[\\s,]+/).filter(Boolean).map((token) => {
+    const number = __finite(token);
+    return number === null ? token : number;
+  });
+}
+
+function __polyPathTokens(path) {
+  if (typeof path === 'string') return __polyTokenizeString(path);
+  if (Array.isArray(path)) {
+    const tokens = [];
+    for (const item of path) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (/^[A-Za-z]$/.test(trimmed)) {
+          tokens.push(trimmed);
+          continue;
+        }
+        const split = __polyTokenizeString(trimmed);
+        if (split.length) tokens.push(...split);
+        else tokens.push(trimmed);
+      } else {
+        tokens.push(item);
+      }
+    }
+    return tokens;
+  }
+  if (!path || typeof path !== 'object') return [];
+  if (Array.isArray(path.path)) return __polyPathTokens(path.path);
+  if (Array.isArray(path.Path)) return __polyPathTokens(path.Path);
+  if (typeof path.path === 'string') return __polyPathTokens(path.path);
+  if (typeof path.Path === 'string') return __polyPathTokens(path.Path);
+  if (Array.isArray(path.points)) return path.points;
+  if (Array.isArray(path.Points)) return path.Points;
+  return [];
+}
+
+function __polyParsePath(path, strokeWidth) {
+  const width = Math.max(0, __finite(strokeWidth) || 0);
+  const source = __polyPathTokens(path);
+  const coordinatePoints = __polyCoordinatePoints(source);
+  if (coordinatePoints.length >= 2) {
+    const closed = coordinatePoints.length >= 3;
+    const centerlineBBox = __bounds(coordinatePoints);
+    const BBox = __polyExpandBox(centerlineBBox, width / 2);
+    const complete = coordinatePoints.length >= 3 && Boolean(BBox);
+    return {
+      path: Array.isArray(source) ? source.slice() : source,
+      points: coordinatePoints,
+      segments: __polySegmentsFromPoints(coordinatePoints, closed),
+      BBox,
+      centerlineBBox,
+      strokeWidth: width,
+      closed,
+      complete,
+      operations: [],
+      unresolvedOperations: [],
+      parseStatus: {
+        complete,
+        operationCount: 0,
+        segmentCount: closed ? coordinatePoints.length : Math.max(0, coordinatePoints.length - 1),
+        unresolvedOperations: [],
+        errors: complete ? [] : ['纯点数组至少需要三个有效顶点']
+      }
+    };
+  }
+  const points = [];
+  const segments = [];
+  const operations = [];
+  const unresolvedOperations = [];
+  const errors = [];
+  let current = null;
+  let startPoint = null;
+  let closedFlag = false;
+  let index = 0;
+  const firstX = __finite(source[0]);
+  const firstY = __finite(source[1]);
+  if (firstX !== null && firstY !== null) {
+    current = [firstX, firstY];
+    startPoint = current.slice();
+    points.push(current.slice());
+    index = 2;
+  }
+  while (index < source.length) {
+    if (typeof source[index] !== 'string') {
+      const startIndex = index;
+      const raw = [];
+      while (index < source.length && typeof source[index] !== 'string') {
+        raw.push(source[index]);
+        index += 1;
+      }
+      unresolvedOperations.push({ operation: '<missing-operation>', index: startIndex, raw });
+      continue;
+    }
+    const rawOp = __text(source[index]);
+    const operation = rawOp.toUpperCase();
+    const relative = rawOp === rawOp.toLowerCase() && rawOp !== rawOp.toUpperCase();
+    const operationIndex = index;
+    index += 1;
+    const values = [];
+    while (index < source.length && typeof source[index] !== 'string') {
+      values.push(source[index]);
+      index += 1;
+    }
+    if (operation === 'Z') {
+      if (current && startPoint && points.length >= 3) {
+        if (Math.abs(current[0] - startPoint[0]) > 0.01 || Math.abs(current[1] - startPoint[1]) > 0.01) {
+          segments.push({
+            operation: 'Z',
+            index: operationIndex,
+            startX: current[0],
+            startY: current[1],
+            endX: startPoint[0],
+            endY: startPoint[1],
+            start: current.slice(),
+            end: startPoint.slice()
+          });
+          points.push(startPoint.slice());
+        }
+        closedFlag = true;
+        current = startPoint.slice();
+        operations.push({ operation: 'Z', index: operationIndex, segmentCount: 1 });
+      } else {
+        unresolvedOperations.push({
+          operation: 'Z',
+          index: operationIndex,
+          raw: values,
+          reason: '缺少闭合路径起点或顶点不足'
+        });
+      }
+      continue;
+    }
+    if (operation === 'M' || operation === 'L') {
+      const numbers = values.map((value) => __finite(value));
+      const validNumbers = numbers.length > 0 && numbers.every((value) => value !== null);
+      if (!validNumbers || numbers.length % 2 !== 0) {
+        unresolvedOperations.push({
+          operation,
+          index: operationIndex,
+          raw: values,
+          reason: '直线参数不是有效的成对坐标'
+        });
+        continue;
+      }
+      let added = 0;
+      for (let i = 0; i + 1 < numbers.length; i += 2) {
+        let next = [numbers[i], numbers[i + 1]];
+        if (relative && current) next = [current[0] + next[0], current[1] + next[1]];
+        if (operation === 'M' && i === 0) {
+          current = next.slice();
+          startPoint = next.slice();
+          points.push(next.slice());
+          continue;
+        }
+        if (!current) {
+          current = next.slice();
+          startPoint = next.slice();
+          points.push(next.slice());
+          continue;
+        }
+        segments.push({
+          operation: 'L',
+          index: operationIndex,
+          startX: current[0],
+          startY: current[1],
+          endX: next[0],
+          endY: next[1],
+          start: current.slice(),
+          end: next.slice()
+        });
+        points.push(next.slice());
+        current = next.slice();
+        added += 1;
+      }
+      operations.push({ operation, index: operationIndex, segmentCount: added });
+      continue;
+    }
+    unresolvedOperations.push({
+      operation: operation || '<empty-operation>',
+      index: operationIndex,
+      raw: values
+    });
+    operations.push({ operation, index: operationIndex, resolved: false });
+  }
+  const centerlineBBox = __bounds(points);
+  const BBox = __polyExpandBox(centerlineBBox, width / 2);
+  const closed = closedFlag || __polyIsClosed(points);
+  const complete = errors.length === 0
+    && unresolvedOperations.length === 0
+    && segments.length > 0
+    && Boolean(BBox);
+  return {
+    path: Array.isArray(source) ? source.slice() : source,
+    points,
+    segments,
+    BBox,
+    centerlineBBox,
+    strokeWidth: width,
+    closed,
+    complete,
+    operations,
+    unresolvedOperations,
+    parseStatus: {
+      complete,
+      operationCount: operations.length,
+      segmentCount: segments.length,
+      unresolvedOperations,
+      errors
+    }
+  };
+}
+
+function __polygonSource(value, depth) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object' || (depth || 0) > 3) return null;
+  const keys = ['polygon', 'Polygon', 'Line', 'line', 'Points', 'points', 'path', 'Path'];
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const source = __polygonSource(value[key], (depth || 0) + 1);
+    if (source) return source;
+  }
+  return null;
+}
+
+function __polygonRecord(item) {
+  if (item === null || item === undefined) return null;
+  if (typeof item === 'string' || Array.isArray(item)) {
+    const parsedValue = __polyParsePath(item, 0);
+    if (!parsedValue || !parsedValue.points || parsedValue.points.length < 2) return null;
+    return {
+      points: parsedValue.points,
+      segments: parsedValue.segments,
+      BBox: parsedValue.BBox,
+      centerlineBBox: parsedValue.centerlineBBox,
+      strokeWidth: parsedValue.strokeWidth,
+      closed: parsedValue.closed,
+      complete: parsedValue.complete,
+      parseStatus: parsedValue.parseStatus
+    };
+  }
+  if (typeof item !== 'object') return null;
+  const source = item;
+  if (Array.isArray(source.points) && source.parseStatus && typeof source.parseStatus === 'object') {
+    const points = source.points.map(__polyPoint).filter(Boolean);
+    if (points.length < 2) return null;
+    const width = Math.max(0, __finite(
+      source.strokeWidth !== undefined ? source.strokeWidth : source.LineWidth
+    ) || 0);
+    const closed = source.closed === true || __polyIsClosed(points);
+    let segments = Array.isArray(source.segments) ? source.segments.map((segment) => {
+      if (!segment) return null;
+      const startX = __finite(segment.startX !== undefined ? segment.startX : segment.x1);
+      const startY = __finite(segment.startY !== undefined ? segment.startY : segment.y1);
+      const endX = __finite(segment.endX !== undefined ? segment.endX : segment.x2);
+      const endY = __finite(segment.endY !== undefined ? segment.endY : segment.y2);
+      if ([startX, startY, endX, endY].includes(null)) return null;
+      return {
+        startX,
+        startY,
+        endX,
+        endY,
+        start: [startX, startY],
+        end: [endX, endY]
+      };
+    }).filter(Boolean) : [];
+    if (!segments.length) segments = __polySegmentsFromPoints(points, closed);
+    const centerlineBBox = __normalizeBox(source.centerlineBBox) || __bounds(points);
+    const BBox = __normalizeBox(source.BBox) || __polyExpandBox(centerlineBBox, width / 2);
+    const parseStatus = source.parseStatus;
+    const complete = parseStatus.complete === true;
+    return {
+      points,
+      segments,
+      BBox,
+      centerlineBBox,
+      strokeWidth: width,
+      closed,
+      complete,
+      parseStatus
+    };
+  }
+  let rawPath = null;
+  for (const key of ['Line', 'line', 'path', 'Path', 'Points', 'points', 'polygon', 'Polygon']) {
+    if (source[key] !== undefined && source[key] !== null) {
+      rawPath = source[key];
+      break;
+    }
+  }
+  if (rawPath === null) {
+    rawPath = __polygonSource(source);
+    if (!rawPath) return null;
+  }
+  const width = Math.max(0, __finite(
+    source.LineWidth !== undefined ? source.LineWidth
+      : (source.strokeWidth !== undefined ? source.strokeWidth
+        : (source.width !== undefined ? source.width : source.Width))
+  ) || 0);
+  const parsed = __polyParsePath(rawPath, width);
+  if (!parsed || !parsed.points || parsed.points.length < 2) return null;
+  let closed = parsed.closed;
+  let complete = parsed.complete;
+  if (typeof source.closed === 'boolean') closed = source.closed;
+  if (source.parseStatus && typeof source.parseStatus === 'object') {
+    complete = source.parseStatus.complete === true;
+  } else if (typeof source.complete === 'boolean') {
+    complete = source.complete === true;
+  }
+  if (source.transformVerified === false) complete = false;
+  const centerlineBBox = __bounds(parsed.points);
+  const BBox = __normalizeBox(source.BBox) || parsed.BBox;
+  return {
+    points: parsed.points,
+    segments: parsed.segments,
+    BBox,
+    centerlineBBox,
+    strokeWidth: width,
+    closed,
+    complete,
+    parseStatus: parsed.parseStatus
+  };
+}
+
+function __validClosedPolygon(item) {
+  const record = __polygonRecord(item);
+  return Boolean(
+    record
+    && record.complete === true
+    && record.closed === true
+    && record.BBox
+    && record.BBox.width > 0
+    && record.BBox.height > 0
+    && record.points.length >= 3
+  );
+}
+
+function __pointToSegmentDistance(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  if (dx === 0 && dy === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function __polyPointInRing(x, y, polygon, tolerance) {
+  const px = __finite(x);
+  const py = __finite(y);
+  if (px === null || py === null) return false;
+  const points = Array.isArray(polygon) && polygon.every((item) => Array.isArray(item))
+    ? polygon
+    : (polygon && Array.isArray(polygon.points) ? polygon.points
+      : (polygon && Array.isArray(polygon.Points) ? polygon.Points : []));
+  if (points.length < 3) return false;
+  const eps = tolerance === undefined ? 0.01 : Math.abs(Number(tolerance) || 0);
+  const count = points.length;
+  for (let i = 0; i < count; i += 1) {
+    const a = __polyPoint(points[i]);
+    const b = __polyPoint(points[(i + 1) % count]);
+    if (!a || !b) continue;
+    if (__pointToSegmentDistance(px, py, a[0], a[1], b[0], b[1]) <= eps) return true;
+  }
+  let inside = false;
+  for (let i = 0, j = count - 1; i < count; j = i, i += 1) {
+    const a = __polyPoint(points[i]);
+    const b = __polyPoint(points[j]);
+    if (!a || !b) continue;
+    const intersects = ((a[1] > py) !== (b[1] > py))
+      && (px < (b[0] - a[0]) * (py - a[1]) / ((b[1] - a[1]) || 1e-12) + a[0]);
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function __polyOrientation(ax, ay, bx, by, cx, cy) {
+  const value = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  if (Math.abs(value) <= 1e-9) return 0;
+  return value > 0 ? 1 : -1;
+}
+
+function __polyPointOnSegment(px, py, ax, ay, bx, by, epsilon) {
+  const eps = epsilon === undefined ? 1e-6 : epsilon;
+  return __pointToSegmentDistance(px, py, ax, ay, bx, by) <= eps;
+}
+
+function __polySegmentsIntersect(a, b, epsilon) {
+  if (!a || !b) return false;
+  const eps = epsilon === undefined ? 1e-6 : Math.abs(epsilon);
+  const ax = __finite(a.x1 !== undefined ? a.x1 : a.startX);
+  const ay = __finite(a.y1 !== undefined ? a.y1 : a.startY);
+  const bx = __finite(a.x2 !== undefined ? a.x2 : a.endX);
+  const by = __finite(a.y2 !== undefined ? a.y2 : a.endY);
+  const cx = __finite(b.x1 !== undefined ? b.x1 : b.startX);
+  const cy = __finite(b.y1 !== undefined ? b.y1 : b.startY);
+  const dx = __finite(b.x2 !== undefined ? b.x2 : b.endX);
+  const dy = __finite(b.y2 !== undefined ? b.y2 : b.endY);
+  if ([ax, ay, bx, by, cx, cy, dx, dy].includes(null)) return false;
+  const o1 = __polyOrientation(ax, ay, bx, by, cx, cy);
+  const o2 = __polyOrientation(ax, ay, bx, by, dx, dy);
+  const o3 = __polyOrientation(cx, cy, dx, dy, ax, ay);
+  const o4 = __polyOrientation(cx, cy, dx, dy, bx, by);
+  if (o1 !== o2 && o3 !== o4) return true;
+  return (o1 === 0 && __polyPointOnSegment(cx, cy, ax, ay, bx, by, eps))
+    || (o2 === 0 && __polyPointOnSegment(dx, dy, ax, ay, bx, by, eps))
+    || (o3 === 0 && __polyPointOnSegment(ax, ay, cx, cy, dx, dy, eps))
+    || (o4 === 0 && __polyPointOnSegment(bx, by, cx, cy, dx, dy, eps));
+}
+
+function __rectPolygonIntersects(box, polygon, clearance) {
+  const rect = __normalizeBox(box);
+  const record = __polygonRecord(polygon);
+  if (!rect || !record || !record.BBox || record.points.length < 3) return false;
+  const gap = Math.max(0, __finite(clearance) || 0);
+  const half = (record.strokeWidth || 0) / 2;
+  const paddedRect = __expandBox(rect, gap);
+  const paddedPolygonBox = __expandBox(record.BBox, gap);
+  if (!__rectIntersects(paddedRect, paddedPolygonBox)) return false;
+  const segmentRect = __expandBox(rect, gap + half);
+  const segments = record.segments && record.segments.length
+    ? record.segments
+    : __polySegmentsFromPoints(record.points, record.closed === true);
+  if (__segmentRecordsHit(segments, segmentRect)) return true;
+  if (record.points.some((point) => __pointInside(point[0], point[1], paddedRect))) return true;
+  const corners = [
+    [paddedRect.minX, paddedRect.minY],
+    [paddedRect.maxX, paddedRect.minY],
+    [paddedRect.maxX, paddedRect.maxY],
+    [paddedRect.minX, paddedRect.maxY]
+  ];
+  return corners.some((point) => __polyPointInRing(point[0], point[1], record.points, gap + half + 0.01));
+}
+
+function __polygonPolygonIntersects(left, right, clearance) {
+  const a = __polygonRecord(left);
+  const b = __polygonRecord(right);
+  if (!a || !b || !a.BBox || !b.BBox || a.points.length < 3 || b.points.length < 3) return false;
+  const gap = Math.max(0, __finite(clearance) || 0);
+  const leftHalf = (a.strokeWidth || 0) / 2;
+  const rightHalf = (b.strokeWidth || 0) / 2;
+  if (!__rectIntersects(
+    __polyExpandBox(a.BBox, gap + rightHalf),
+    __polyExpandBox(b.BBox, gap + leftHalf)
+  )) return false;
+  const aSegments = a.segments.length ? a.segments : __polySegmentsFromPoints(a.points, a.closed === true);
+  const bSegments = b.segments.length ? b.segments : __polySegmentsFromPoints(b.points, b.closed === true);
+  const threshold = gap + leftHalf + rightHalf;
+  for (const sa of aSegments) {
+    const ax1 = __finite(sa.startX !== undefined ? sa.startX : sa.x1);
+    const ay1 = __finite(sa.startY !== undefined ? sa.startY : sa.y1);
+    const ax2 = __finite(sa.endX !== undefined ? sa.endX : sa.x2);
+    const ay2 = __finite(sa.endY !== undefined ? sa.endY : sa.y2);
+    for (const sb of bSegments) {
+      const bx1 = __finite(sb.startX !== undefined ? sb.startX : sb.x1);
+      const by1 = __finite(sb.startY !== undefined ? sb.startY : sb.y1);
+      const bx2 = __finite(sb.endX !== undefined ? sb.endX : sb.x2);
+      const by2 = __finite(sb.endY !== undefined ? sb.endY : sb.y2);
+      if ([ax1, ay1, ax2, ay2, bx1, by1, bx2, by2].includes(null)) continue;
+      if (__polySegmentsIntersect(
+        { x1: ax1, y1: ay1, x2: ax2, y2: ay2 },
+        { x1: bx1, y1: by1, x2: bx2, y2: by2 },
+        threshold + 0.01
+      )) return true;
+      if (__pointToSegmentDistance(bx1, by1, ax1, ay1, ax2, ay2) <= threshold + 0.01
+        || __pointToSegmentDistance(ax1, ay1, bx1, by1, bx2, by2) <= threshold + 0.01) {
+        return true;
+      }
+    }
+  }
+  if (a.points.some((point) => __polyPointInRing(point[0], point[1], b.points, gap + rightHalf + 0.01))) {
+    return true;
+  }
+  return b.points.some((point) => __polyPointInRing(point[0], point[1], a.points, gap + leftHalf + 0.01));
+}
+
+function __rectInsidePolygon(box, polygon) {
+  const rect = __normalizeBox(box);
+  const record = __polygonRecord(polygon);
+  if (!rect || !record || !record.BBox || record.points.length < 3) return false;
+  if (!__rectInside(rect, record.BBox)) return false;
+  const samples = [
+    [rect.minX, rect.minY],
+    [rect.maxX, rect.minY],
+    [rect.maxX, rect.maxY],
+    [rect.minX, rect.maxY],
+    [(rect.minX + rect.maxX) / 2, (rect.minY + rect.maxY) / 2]
+  ];
+  if (!samples.every((point) => __polyPointInRing(point[0], point[1], record.points, 0.01))) {
+    return false;
+  }
+  return !__segmentRecordsHit(
+    record.segments && record.segments.length
+      ? record.segments
+      : __polySegmentsFromPoints(record.points, record.closed === true),
+    rect
+  );
+}
+
+let __preflightState = null;
+
+function __pageStateKey(pageOrParams) {
+  return __text(pageOrParams && pageOrParams.schematicName)
+    + '\\u0000'
+    + __text(pageOrParams && pageOrParams.pageName !== undefined
+      ? pageOrParams.pageName
+      : pageOrParams.name);
+}
+
+function __sortedIds(items) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => __text(item && item.PrimitiveId))
+    .filter(Boolean)
+    .sort();
+}
+
+function __assertIdSetEqual(label, expected, actual) {
+  const left = __sortedIds(expected);
+  const right = __sortedIds(actual);
+  if (JSON.stringify(left) !== JSON.stringify(right)) {
+    throw new Error(label + '实时图元集合与基线不一致');
+  }
+}
+
+function __preflightVirtualState() {
+  if (__preflightState) return __preflightState;
+  const state = {
+    rectanglesByPage: new Map(),
+    polygonsByPage: new Map(),
+    textsByPage: new Map(),
+    attributesByPage: new Map(),
+    designators: new Map(),
+    strings: new Map(),
+    pcbLive: null,
+    pageCache: new Map()
+  };
+  for (const page of __baseline && __baseline.schematic && __baseline.schematic.pages || []) {
+    const key = __pageStateKey(page);
+    state.rectanglesByPage.set(key, (page.rectangles || []).map((item) => Object.assign({}, item)));
+    state.polygonsByPage.set(key, (page.polygons || []).map((item) => Object.assign({}, item)));
+    state.textsByPage.set(key, (page.texts || []).map((item) => Object.assign({}, item)));
+    state.attributesByPage.set(key, (page.attributes || []).map((item) => Object.assign({}, item)));
+  }
+  const pcb = __baseline && __baseline.pcb || {};
+  const attributes = Array.isArray(pcb.attributes) && pcb.attributes.length
+    ? pcb.attributes
+    : pcb.designators || [];
+  for (const item of attributes) {
+    const id = __text(item && item.PrimitiveId);
+    if (id) state.designators.set(id, Object.assign({}, item));
+  }
+  for (const item of pcb.strings || []) {
+    const id = __text(item && item.PrimitiveId);
+    if (id) state.strings.set(id, Object.assign({}, item));
+  }
+  __preflightState = state;
+  return state;
+}
+
+function __virtualPcbSnapshot() {
+  const state = __preflightVirtualState();
+  const live = state.pcbLive || {};
+  const baselinePcb = __baseline && __baseline.pcb || {};
+  const attributes = Array.from(state.designators.values());
+  const builtinSilk = Array.isArray(live.builtinSilk)
+    ? live.builtinSilk
+    : (Array.isArray(baselinePcb.builtinSilk) ? baselinePcb.builtinSilk : []);
+  return {
+    attributes,
+    designators: attributes.filter((item) => item && item.Key === 'Designator'),
+    strings: Array.from(state.strings.values()),
+    components: live.components || [],
+    pads: live.pads || [],
+    lines: live.lines || [],
+    vias: live.vias || [],
+    polylines: live.polylines || [],
+    arcs: live.arcs || [],
+    fills: live.fills || [],
+    regions: live.regions || [],
+    builtinSilk,
+    silkCoverage: live.silkCoverage || baselinePcb.silkCoverage || null
+  };
+}
+
+function __componentPadCandidates(component) {
+  const ids = new Set();
+  if (!component || typeof component !== 'object') return ids;
+  const componentId = __text(component.PrimitiveId !== undefined ? component.PrimitiveId : component.primitiveId);
+  const pads = Array.isArray(component.Pads)
+    ? component.Pads
+    : (Array.isArray(component.pads) ? component.pads : []);
+  const separators = ['/', ':', '.', '_', '-', '#', '|', '@'];
+  for (const pad of pads) {
+    const raw = pad && typeof pad === 'object'
+      ? (pad.PrimitiveId !== undefined ? pad.PrimitiveId
+        : (pad.primitiveId !== undefined ? pad.primitiveId
+          : (pad.id !== undefined ? pad.id : pad.ID)))
+      : pad;
+    const localId = __text(raw);
+    if (!localId) continue;
+    ids.add(localId);
+    if (!componentId) continue;
+    ids.add(componentId + localId);
+    for (const separator of separators) ids.add(componentId + separator + localId);
+  }
+  return ids;
+}
+
+function __padComponentMap(components, pads) {
+  const candidateMap = new Map();
+  for (const component of Array.isArray(components) ? components : []) {
+    const componentId = __text(component && component.PrimitiveId);
+    if (!componentId) continue;
+    for (const candidate of __componentPadCandidates(component)) {
+      if (!candidateMap.has(candidate)) candidateMap.set(candidate, componentId);
+    }
+  }
+  const result = new Map();
+  for (const pad of Array.isArray(pads) ? pads : []) {
+    const padId = __text(pad && pad.PrimitiveId);
+    if (!padId) continue;
+    const componentId = candidateMap.get(padId) || null;
+    if (componentId) result.set(padId, componentId);
+  }
+  return result;
+}
+
+function __pcbObstaclePairExempt(left, right) {
+  if (!left || !right) return false;
+  const leftType = __text(left.sourceType);
+  const rightType = __text(right.sourceType);
+  const leftComponent = __text(left.componentId);
+  const rightComponent = __text(right.componentId);
+  if (!leftComponent || !rightComponent || leftComponent !== rightComponent) return false;
+  if (leftType === 'footprint-builtin' && rightType === 'footprint-builtin') return true;
+  if (leftType === 'footprint-builtin' && rightType === 'pad') return true;
+  if (leftType === 'pad' && rightType === 'footprint-builtin') return true;
+  return false;
+}
+
+function __pcbObstaclesHit(obstacles, frame, clearance, candidate) {
+  for (const obstacle of obstacles || []) {
+    if (!__obstacleHit(obstacle, frame, clearance)) continue;
+    if (candidate && __pcbObstaclePairExempt(obstacle, candidate)) continue;
+    return obstacle;
+  }
+  return null;
+}
+
+function __geometryObstaclePayload(item) {
+  const payload = {};
+  const record = __polygonRecord(item);
+  if (!record || !record.points || record.points.length < 2) return payload;
+  if (record.complete === true && record.closed === true && record.points.length >= 3
+    && record.BBox && record.BBox.width > 0 && record.BBox.height > 0) {
+    payload.polygon = record;
+  } else {
+    payload.segments = record.segments && record.segments.length
+      ? record.segments
+      : __polySegmentsFromPoints(record.points, record.closed === true);
+    payload.segmentWidth = record.strokeWidth || 0;
+    payload.points = record.points;
+  }
+  return payload;
+}
+
+function __pcbObstaclesForPreflight(excludeIds) {
+  const pcb = __virtualPcbSnapshot();
+  const excluded = new Set((excludeIds || []).map((id) => __text(id)).filter(Boolean));
+  const obstacles = [];
+  const push = (obstacle) => {
+    if (!obstacle || !obstacle.box) return;
+    const id = __text(obstacle.id);
+    if (id && excluded.has(id)) return;
+    obstacles.push(obstacle);
+  };
+  const padComponentIds = __padComponentMap(pcb.components, pcb.pads);
+  for (const pad of pcb.pads || []) {
+    const padId = __text(pad && pad.PrimitiveId) || null;
+    push({
+      kind: '焊盘',
+      id: padId,
+      sourceType: 'pad',
+      componentId: padId ? (padComponentIds.get(padId) || null) : null,
+      layer: __finite(pad && pad.Layer),
+      box: __pcbPadFrame(pad)
+    });
+  }
+  for (const line of pcb.lines || []) {
+    const x1 = __finite(line && line.StartX);
+    const y1 = __finite(line && line.StartY);
+    const x2 = __finite(line && line.EndX);
+    const y2 = __finite(line && line.EndY);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    const width = Math.max(0, __finite(line && line.LineWidth) || 0);
+    const layer = __finite(line && line.Layer);
+    push({
+      kind: layer === 3 || layer === 4 ? '丝印线' : '走线',
+      id: __text(line && line.PrimitiveId) || null,
+      sourceType: 'line',
+      layer,
+      box: __segmentBox(x1, y1, x2, y2, width / 2),
+      segment: { x1, y1, x2, y2, width }
+    });
+  }
+  for (const via of pcb.vias || []) {
+    const x = __finite(via && via.X);
+    const y = __finite(via && via.Y);
+    const diameter = __finite(via && via.Diameter);
+    if (x === null || y === null || diameter === null) continue;
+    push({
+      kind: '过孔',
+      id: __text(via && via.PrimitiveId) || null,
+      sourceType: 'via',
+      box: __pointBox(x, y, Math.max(0, diameter) / 2)
+    });
+  }
+  for (const item of pcb.attributes || []) {
+    const layer = __finite(item && item.Layer);
+    if (layer !== 3 && layer !== 4) continue;
+    push({
+      kind: item.Key === 'Designator' ? '位号' : '可见属性',
+      id: __text(item && item.PrimitiveId) || null,
+      sourceType: 'attribute',
+      layer,
+      box: __designatorFrameLive(item)
+    });
+  }
+  for (const item of pcb.strings || []) {
+    const layer = __finite(item && item.Layer);
+    if (layer !== 3 && layer !== 4) continue;
+    const source = Object.assign({}, item, { BBox: null });
+    push({
+      kind: '丝印文本',
+      id: __text(item && item.PrimitiveId) || null,
+      sourceType: 'string',
+      layer,
+      box: __pcbTextFrame(source, 'Text', 0)
+    });
+  }
+  for (const [kind, items] of [
+    ['丝印折线', pcb.polylines],
+    ['丝印弧线', pcb.arcs],
+    ['丝印填充', pcb.fills],
+    ['丝印区域', pcb.regions]
+  ]) {
+    for (const item of items || []) {
+      const layer = __finite(item && item.Layer);
+      if (layer === 11 || (layer !== 3 && layer !== 4)) continue;
+      push(Object.assign({
+        kind,
+        id: __text(item && item.PrimitiveId) || null,
+        sourceType: 'board-silk',
+        layer,
+        box: __geometryFrameLive(item)
+      }, __geometryObstaclePayload(item)));
+    }
+  }
+  const componentMap = new Map((pcb.components || []).map((component) => [
+    __text(component && component.PrimitiveId),
+    component
+  ]));
+  const builtinSilk = Array.isArray(pcb.builtinSilk) ? pcb.builtinSilk : [];
+  for (let index = 0; index < builtinSilk.length; index += 1) {
+    const item = builtinSilk[index];
+    if (!item) continue;
+    const layer = __finite(item.layer);
+    if (layer !== 3 && layer !== 4) continue;
+    if (item.transformVerified !== true) continue;
+    const componentId = __text(item.componentId) || null;
+    const component = componentId ? componentMap.get(componentId) : null;
+    const componentLayerValue = __finite(item.componentLayer);
+    const componentLayer = componentLayerValue !== null
+      ? componentLayerValue
+      : (component ? __finite(component.Layer) : null);
+    const mappedLayer = component ? __finite(component.Layer) : null;
+    if (componentLayer !== 1 && mappedLayer !== 1) continue;
+    const record = __polygonRecord(item);
+    const box = __normalizeBox(item.BBox) || (record && record.BBox ? record.BBox : null);
+    if (!box) continue;
+    const recordId = __text(item.sourceRecordId || item.primitiveId) || String(index + 1);
+    const obstacle = {
+      kind: '封装内建丝印',
+      id: 'footprint-builtin:' + (componentId || 'unknown') + ':' + recordId,
+      sourceType: 'footprint-builtin',
+      componentId,
+      layer,
+      box
+    };
+    Object.assign(obstacle, __geometryObstaclePayload(record || item));
+    push(obstacle);
+  }
+  return obstacles;
+}
+
+async function __liveSchematicPageState(page) {
+  const state = __preflightVirtualState();
+  const key = __pageStateKey(page);
+  if (state.pageCache.has(key)) return state.pageCache.get(key);
+  const rectangleObjects = await __getAll(() => eda.sch_PrimitiveRectangle.getAll(), 3);
+  const rectangles = await __attachLiveBoxes(
+    rectangleObjects,
+    (ids) => eda.sch_Primitive.getPrimitivesBBox(ids)
+  );
+  const textObjects = await __getAll(() => eda.sch_PrimitiveText.getAll(), 3);
+  const texts = await __attachLiveBoxes(
+    textObjects,
+    (ids) => eda.sch_Primitive.getPrimitivesBBox(ids)
+  );
+  const attributeObjects = await __getAll(() => eda.sch_PrimitiveAttribute.getAll(), 3);
+  const attributes = await __attachLiveBoxes(
+    attributeObjects,
+    (ids) => eda.sch_Primitive.getPrimitivesBBox(ids)
+  );
+  const wireObjects = await __getAll(() => eda.sch_PrimitiveWire.getAll(), 3);
+  const wires = (Array.isArray(wireObjects) ? wireObjects : [])
+    .map((item) => __state(item));
+  const polygonObjects = await __getAll(() => eda.sch_PrimitivePolygon.getAll(), 3);
+  const polygons = (Array.isArray(polygonObjects) ? polygonObjects : []).map((item) => {
+    const polygonState = __state(item);
+    const record = __polygonRecord(polygonState);
+    if (!record) return polygonState;
+    return Object.assign({}, polygonState, {
+      points: record.points,
+      segments: record.segments,
+      BBox: __normalizeBox(polygonState.BBox) || record.BBox,
+      centerlineBBox: record.centerlineBBox,
+      strokeWidth: record.strokeWidth,
+      closed: record.closed,
+      complete: record.complete,
+      parseStatus: record.parseStatus,
+      unresolvedOperations: record.parseStatus && Array.isArray(record.parseStatus.unresolvedOperations)
+        ? record.parseStatus.unresolvedOperations
+        : []
+    });
+  });
+  const componentObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+  const components = (Array.isArray(componentObjects) ? componentObjects : [])
+    .map((item) => __state(item))
+    .filter((item) => item && (item.ComponentType === 'part' || !item.ComponentType));
+  const pins = {};
+  for (const component of components) {
+    const id = __text(component.PrimitiveId);
+    if (!id) continue;
+    try {
+      const rows = await __getAll(
+        () => eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(id),
+        2
+      );
+      pins[id] = (Array.isArray(rows) ? rows : []).map((item) => __state(item));
+    } catch (error) {
+      pins[id] = [];
+    }
+  }
+  const expectedPage = __baselinePage(page);
+  if (!expectedPage) throw new Error('基线中不存在当前原理图页面');
+  __assertIdSetEqual('原理图矩形', expectedPage.rectangles || [], rectangles);
+  __assertIdSetEqual('原理图文本', expectedPage.texts || [], texts);
+  __assertIdSetEqual('原理图多边形', expectedPage.polygons || [], polygons);
+  const isStableVisibleAttribute = (item) => Boolean(
+    item
+    && (item.ValueVisible === true || item.KeyVisible === true)
+    && item.Key !== 'Pin Name'
+    && item.Key !== 'Pin Number'
+  );
+  __assertIdSetEqual(
+    '原理图器件属性',
+    (expectedPage.attributes || []).filter(isStableVisibleAttribute),
+    attributes.filter(isStableVisibleAttribute)
+  );
+  __assertIdSetEqual('原理图器件', expectedPage.parts || [], components);
+  __assertIdSetEqual('原理图导线', expectedPage.wires || [], wires);
+  const expectedPins = Object.values(expectedPage.pins || {}).flatMap((items) => items || []);
+  const livePins = Object.values(pins || {}).flatMap((items) => items || []);
+  __assertIdSetEqual('原理图引脚', expectedPins, livePins);
+  state.polygonsByPage.set(key, polygons.map((item) => Object.assign({}, item)));
+  const result = { rectangles, texts, attributes, wires, components, pins, polygons };
+  state.pageCache.set(key, result);
+  return result;
+}
+
+async function __ensureLivePcbPreflightState(boardBounds) {
+  const state = __preflightVirtualState();
+  if (state.pcbLive) {
+    if (!__boundsEqual(state.pcbLive.boardBounds, boardBounds, 0.02)) {
+      throw new Error('实时 PCB 板框在预检期间发生变化');
+    }
+    return state.pcbLive;
+  }
+  await __openDocument(__pcbInfo.uuid);
+  const attributesRaw = await __getAll(() => eda.pcb_PrimitiveAttribute.getAll(), 3);
+  const attributes = await __attachLiveBoxes(
+    attributesRaw,
+    (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids)
+  );
+  const stringsRaw = await __getAll(() => eda.pcb_PrimitiveString.getAll(), 3);
+  const strings = await __attachLiveBoxes(
+    stringsRaw,
+    (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids)
+  );
+  const readStates = async (fn) => {
+    const raw = await __getAll(fn, 3);
+    return (Array.isArray(raw) ? raw : []).map((item) => __state(item));
+  };
+  const components = await readStates(() => eda.pcb_PrimitiveComponent.getAll());
+  const pads = await readStates(() => eda.pcb_PrimitivePad.getAll());
+  const lines = await readStates(() => eda.pcb_PrimitiveLine.getAll());
+  const vias = await readStates(() => eda.pcb_PrimitiveVia.getAll());
+  const attachGeometry = async (fn) => {
+    const raw = await __getAll(fn, 3);
+    return __attachLiveBoxes(raw, (ids) => eda.pcb_Primitive.getPrimitivesBBox(ids));
+  };
+  const polylines = await attachGeometry(() => eda.pcb_PrimitivePolyline.getAll());
+  const arcs = await attachGeometry(() => eda.pcb_PrimitiveArc.getAll());
+  const fills = await attachGeometry(() => eda.pcb_PrimitiveFill.getAll());
+  const regions = await attachGeometry(() => eda.pcb_PrimitiveRegion.getAll());
+  const baselinePcb = __baseline && __baseline.pcb || {};
+  const baselineComponents = new Map((baselinePcb.components || []).map((component) => [
+    __text(component && component.PrimitiveId),
+    component
+  ]));
+  for (const component of components) {
+    const base = baselineComponents.get(__text(component && component.PrimitiveId));
+    if (!base) continue;
+    if (!Array.isArray(component.Pads) && !Array.isArray(component.pads)
+      && (Array.isArray(base.Pads) || Array.isArray(base.pads))) {
+      component.Pads = Array.isArray(base.Pads) ? base.Pads : base.pads;
+    }
+    if (component.Layer === undefined && base.Layer !== undefined) component.Layer = base.Layer;
+  }
+  const live = {
+    boardBounds,
+    attributes,
+    strings,
+    components,
+    pads,
+    lines,
+    vias,
+    polylines,
+    arcs,
+    fills,
+    regions,
+    builtinSilk: Array.isArray(baselinePcb.builtinSilk) ? baselinePcb.builtinSilk : [],
+    silkCoverage: baselinePcb.silkCoverage || null
+  };
+  __assertIdSetEqual('PCB 属性', baselinePcb.attributes || baselinePcb.designators || [], attributes);
+  __assertIdSetEqual('PCB 丝印文本', baselinePcb.strings || [], strings);
+  __assertIdSetEqual('PCB 器件', baselinePcb.components || [], components);
+  __assertIdSetEqual('PCB 焊盘', baselinePcb.pads || [], pads);
+  __assertIdSetEqual('PCB 走线', baselinePcb.lines || [], lines);
+  __assertIdSetEqual('PCB 过孔', baselinePcb.vias || [], vias);
+  __assertIdSetEqual('PCB 折线', baselinePcb.polylines || [], polylines);
+  __assertIdSetEqual('PCB 弧线', baselinePcb.arcs || [], arcs);
+  __assertIdSetEqual('PCB 填充', baselinePcb.fills || [], fills);
+  __assertIdSetEqual('PCB 区域', baselinePcb.regions || [], regions);
+  state.pcbLive = live;
+  for (const item of attributes) {
+    const id = __text(item && item.PrimitiveId);
+    if (id) state.designators.set(id, Object.assign({}, item));
+  }
+  for (const item of strings) {
+    const id = __text(item && item.PrimitiveId);
+    if (id) state.strings.set(id, Object.assign({}, item));
+  }
+  return live;
+}
+
+function __schematicAttributeFrameLive(item, extra) {
+  const source = item || {};
+  if (source.ValueVisible !== true && source.KeyVisible !== true) return null;
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return __expandBox(explicit, extra || 0);
+  const content = [
+    source.KeyVisible === true ? __text(source.Key) : '',
+    source.ValueVisible === true ? __text(source.Value) : ''
+  ].filter(Boolean).join(':');
+  const x = __finite(source.X);
+  const y = __finite(source.Y);
+  if (!content || x === null || y === null) return null;
+  return __schematicTextFrame(x, y, content, 15, extra || 4);
+}
+
+function __schematicTextFrameLive(item, extra) {
+  const source = item || {};
+  const explicit = __normalizeBox(source.BBox);
+  if (explicit) return __expandBox(explicit, extra || 0);
+  const x = __finite(source.X);
+  const y = __finite(source.Y);
+  if (x === null || y === null) return null;
+  return __schematicTextFrame(x, y, __text(source.Content), 18, extra || 0);
+}
+
+function __schematicObstaclesLive(liveState, pageKeyValue, excludeIds) {
+  const state = __preflightVirtualState();
+  const excluded = new Set((excludeIds || []).map((id) => __text(id)).filter(Boolean));
+  const obstacles = __schematicHardObstacles(liveState);
+  const push = (obstacle) => {
+    if (!obstacle || !obstacle.box) return;
+    const id = __text(obstacle.id);
+    if (id && excluded.has(id)) return;
+    obstacles.push(obstacle);
+  };
+  for (const wire of liveState.wires || []) {
+    const line = wire && wire.Line;
+    if (!Array.isArray(line) || line.length < 4) continue;
+    const x1 = __finite(line[0]);
+    const y1 = __finite(line[1]);
+    const x2 = __finite(line[2]);
+    const y2 = __finite(line[3]);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    const width = Math.max(1, __finite(wire.LineWidth) || 1);
+    push({
+      kind: '导线',
+      id: __text(wire.PrimitiveId) || null,
+      box: __segmentBox(x1, y1, x2, y2, width / 2),
+      segment: { x1, y1, x2, y2, width }
+    });
+  }
+  for (const attribute of state.attributesByPage.get(pageKeyValue) || []) {
+    push({
+      kind: '可见属性',
+      id: __text(attribute && attribute.PrimitiveId) || null,
+      box: __schematicAttributeFrameLive(attribute, 4)
+    });
+  }
+  for (const text of state.textsByPage.get(pageKeyValue) || []) {
+    push({
+      kind: '文本',
+      id: __text(text && text.PrimitiveId) || null,
+      box: __schematicTextFrameLive(text, 4)
+    });
+  }
+  for (const rectangle of state.rectanglesByPage.get(pageKeyValue) || []) {
+    push({
+      kind: '矩形',
+      id: __text(rectangle && rectangle.PrimitiveId) || null,
+      box: __rectangleFrameLive(rectangle)
+    });
+  }
+  for (const polygonObstacle of __schematicPolygonObstacles(state.polygonsByPage.get(pageKeyValue) || [])) {
+    push(polygonObstacle);
+  }
+  return obstacles;
+}
+
+function __schematicPolygonObstacles(polygons) {
+  const obstacles = [];
+  for (const item of Array.isArray(polygons) ? polygons : []) {
+    const record = __polygonRecord(item);
+    if (!record || record.complete !== true || record.closed !== true
+      || !record.BBox || !(record.BBox.width > 0) || !(record.BBox.height > 0)
+      || record.points.length < 3) continue;
+    obstacles.push({
+      kind: '多边形',
+      id: __text(item && item.PrimitiveId) || null,
+      box: record.BBox,
+      polygon: record,
+      sourceType: 'schematic-polygon'
+    });
+  }
+  return obstacles;
+}
+
+function __schematicHardObstacles(liveState) {
+  const obstacles = [];
+  for (const component of liveState.components || []) {
+    const id = __text(component.PrimitiveId);
+    const componentPins = liveState.pins && liveState.pins[id] || [];
+    const pinPoints = componentPins
+      .map((pin) => [__finite(pin.X), __finite(pin.Y)])
+      .filter((point) => point[0] !== null && point[1] !== null);
+    let box = __bounds(pinPoints);
+    if (box) box = __expandBox(box, 12);
+    else {
+      const x = __finite(component.X);
+      const y = __finite(component.Y);
+      box = x === null || y === null ? null : __pointBox(x, y, 65);
+    }
+    if (box) {
+      obstacles.push({
+        kind: '器件',
+        id: id || null,
+        box
+      });
+    }
+  }
+  for (const [componentId, componentPins] of Object.entries(liveState.pins || {})) {
+    for (const pin of Array.isArray(componentPins) ? componentPins : []) {
+      const x = __finite(pin.X);
+      const y = __finite(pin.Y);
+      if (x === null || y === null) continue;
+      const radius = Math.max(3, (__finite(pin.PinLength) || 10) / 2);
+      obstacles.push({
+        kind: '引脚',
+        id: __text(pin.PrimitiveId) || componentId,
+        box: __pointBox(x, y, radius)
+      });
+    }
+  }
+  return obstacles;
+}
+
+function __validateAttributeParams(p) {
+  const source = p || {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(source, key);
+  const requireNumber = (key, options) => {
+    if (!has(key)) return;
+    const value = source[key];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 必须为有限数值');
+    }
+    const opts = options || {};
+    if (opts.integer && !Number.isInteger(value)) {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 必须为整数');
+    }
+    if (opts.positive && !(value > 0)) {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 必须大于 0');
+    }
+    if (opts.nonNegative && value < 0) {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 不能小于 0');
+    }
+  };
+  requireNumber('x');
+  requireNumber('y');
+  requireNumber('rotation', { integer: true });
+  requireNumber('fontSize', { positive: true });
+  requireNumber('lineWidth', { positive: true });
+  requireNumber('alignMode', { integer: true });
+  requireNumber('layer', { integer: true });
+  requireNumber('expansion', { nonNegative: true });
+  if (has('layer') && typeof source.layer === 'number' && Number.isFinite(source.layer)
+    && !__pcbImageLayers.has(source.layer)) {
+    throw new Error('pcb.modify_attribute 参数 layer 不在允许层范围: ' + source.layer);
+  }
+  if (has('alignMode') && typeof source.alignMode === 'number' && Number.isFinite(source.alignMode)
+    && ![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(source.alignMode)) {
+    throw new Error('pcb.modify_attribute 参数 alignMode 不在 1..9: ' + source.alignMode);
+  }
+  for (const key of ['key', 'value', 'fontFamily']) {
+    if (!has(key)) continue;
+    if (typeof source[key] !== 'string' || !__text(source[key])) {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 必须为非空字符串');
+    }
+  }
+  for (const key of ['keyVisible', 'valueVisible', 'reverse', 'mirror', 'primitiveLock']) {
+    if (!has(key)) continue;
+    if (typeof source[key] !== 'boolean') {
+      throw new Error('pcb.modify_attribute 参数 ' + key + ' 必须为布尔值');
+    }
+  }
+  return true;
+}
+
+function __rectangleStatesEqual(expected, actual) {
+  const keys = [
+    'TopLeftX', 'TopLeftY', 'Width', 'Height', 'CornerRadius',
+    'Rotation', 'Color', 'FillColor', 'LineWidth'
+  ].filter((key) => expected && expected[key] !== undefined);
+  const mismatch = __mismatches(expected, actual, keys);
+  return mismatch.length === 0;
+}
+
 async function __preflightAction(action) {
   await __loadContext();
   if (__contextError) throw __contextError;
@@ -476,6 +2060,160 @@ async function __preflightAction(action) {
   const expectedProjectId = __text(__baseline.projectId);
   if (!__liveProjectId || __liveProjectId !== expectedProjectId) {
     throw new Error('工程 projectId 与基线不一致: ' + __liveProjectId + ' != ' + expectedProjectId);
+  }
+
+  if (action.type === 'sch.add_rectangle') {
+    const allowedKeys = ['projectId', 'schematicName', 'pageName', 'x', 'y', 'width', 'height', 'rotation'];
+    const paramKeys = Object.keys(p);
+    const extraKeys = paramKeys.filter((key) => !allowedKeys.includes(key));
+    if (extraKeys.length) throw new Error('sch.add_rectangle 参数包含不允许字段: ' + extraKeys.join(', '));
+    const missingKeys = allowedKeys.filter((key) => !Object.prototype.hasOwnProperty.call(p, key));
+    if (missingKeys.length) throw new Error('sch.add_rectangle 缺少必填字段: ' + missingKeys.join(', '));
+    if (typeof p.projectId !== 'string' || !__text(p.projectId)) {
+      throw new Error('sch.add_rectangle projectId 必须为非空字符串');
+    }
+    if (__text(p.projectId) !== __text(__baseline.projectId)) {
+      throw new Error('sch.add_rectangle projectId 与基线不一致');
+    }
+    if (typeof p.schematicName !== 'string' || !__text(p.schematicName)) {
+      throw new Error('sch.add_rectangle schematicName 必须为非空字符串');
+    }
+    if (typeof p.pageName !== 'string' || !__text(p.pageName)) {
+      throw new Error('sch.add_rectangle pageName 必须为非空字符串');
+    }
+    if (!['x', 'y', 'width', 'height', 'rotation'].every((key) => (
+      typeof p[key] === 'number' && Number.isFinite(p[key])
+    ))) {
+      throw new Error('sch.add_rectangle 坐标/尺寸/旋转必须为有限数值');
+    }
+    if (!(p.width > 0) || !(p.height > 0)) {
+      throw new Error('sch.add_rectangle width/height 必须大于 0');
+    }
+    if (p.rotation !== 0) {
+      throw new Error('sch.add_rectangle rotation 必须为 0');
+    }
+    const expectedPage = __baselinePage(p);
+    if (!expectedPage) throw new Error('基线中不存在目标原理图页面');
+    const page = __findSchematicPage(p);
+    if (!page) throw new Error('实时工程中不存在目标原理图页面');
+    if (expectedPage.uuid && String(page.uuid) !== String(expectedPage.uuid)) {
+      throw new Error('原理图页面 UUID 已变化');
+    }
+    await __openDocument(page.uuid);
+    const liveGeometry = __pageGeometry(page);
+    if (!liveGeometry) throw new Error('实时页面缺少有效几何边界');
+    if (expectedPage.geometry && !__boundsEqual(liveGeometry, expectedPage.geometry, 0.02)) {
+      throw new Error('实时原理图页面边界与基线不一致');
+    }
+    const frame = __rectangleFrameFromParams(p);
+    if (!frame) throw new Error('矩形参数无法形成有效几何边界');
+    if (!__rectInside(frame, liveGeometry)) throw new Error('新增矩形超出实时页面边界');
+
+    const liveState = await __liveSchematicPageState(page);
+    const baselineRectangles = Array.isArray(expectedPage.rectangles) ? expectedPage.rectangles : [];
+    const baselineIds = baselineRectangles.map((item) => __text(item && item.PrimitiveId)).filter(Boolean).sort();
+    const liveIds = (liveState.rectangles || [])
+      .map((item) => __text(item && item.PrimitiveId)).filter(Boolean).sort();
+    if (__canonical(baselineIds) !== __canonical(liveIds)) {
+      throw new Error('实时矩形图元集合与基线不一致');
+    }
+    for (const expectedRectangle of baselineRectangles) {
+      const liveRectangle = (liveState.rectangles || []).find((item) => (
+        __text(item.PrimitiveId) === __text(expectedRectangle.PrimitiveId)
+      ));
+      if (!liveRectangle || !__rectangleStatesEqual(expectedRectangle, liveRectangle)) {
+        throw new Error('目标页面矩形已变化: ' + (expectedRectangle.PrimitiveId || '未知 ID'));
+      }
+      const expectedBox = __rectangleFrameLive(expectedRectangle);
+      const liveBox = __normalizeBox(liveRectangle.BBox) || __rectangleFrameLive(liveRectangle);
+      if (expectedBox && liveBox && !__boundsEqual(expectedBox, liveBox, 0.2)) {
+        throw new Error('目标页面矩形边界已变化: ' + (expectedRectangle.PrimitiveId || '未知 ID'));
+      }
+    }
+
+    const targetTitleId = __text(action.target && action.target.titlePrimitiveId);
+    const liveTitles = (liveState.texts || [])
+      .map((item) => ({
+        id: __text(item && item.PrimitiveId),
+        content: __text(item && item.Content),
+        box: __normalizeBox(item && item.BBox)
+      }))
+      .filter((item) => item.content.startsWith('◆') && item.box);
+    const otherTitleCollision = liveTitles.find((item) => (
+      item.id !== targetTitleId && __rectIntersects(frame, item.box)
+    ));
+    if (otherTitleCollision) {
+      throw new Error('新增矩形与另一模块标题相交: ' + (otherTitleCollision.id || otherTitleCollision.content));
+    }
+    let targetTitle = null;
+    if (targetTitleId) {
+      targetTitle = liveTitles.find((item) => item.id === targetTitleId) || null;
+      if (!targetTitle) throw new Error('指定模块标题在实时页面中不存在');
+      if (!__rectInside(targetTitle.box, frame)) {
+        throw new Error('新增矩形未完整覆盖指定模块标题');
+      }
+    }
+
+    const state = __preflightVirtualState();
+    const pageKey = __pageStateKey(page);
+    const virtualRows = state.rectanglesByPage.get(pageKey) || [];
+    const baselinePolygons = Array.isArray(expectedPage.polygons) ? expectedPage.polygons : [];
+    const livePolygons = Array.isArray(liveState.polygons) && liveState.polygons.length
+      ? liveState.polygons
+      : (state.polygonsByPage.get(pageKey) || baselinePolygons);
+    const polygonObstacles = __schematicPolygonObstacles(
+      livePolygons.length ? livePolygons : baselinePolygons
+    );
+    const hardObstacles = __schematicHardObstacles(liveState)
+      .concat(virtualRows.map((item) => ({
+        kind: '矩形',
+        id: __text(item && item.PrimitiveId) || null,
+        box: __rectangleFrameLive(item)
+      })))
+      .concat(polygonObstacles);
+    const hardCollision = hardObstacles.find((obstacle) => __frameHitsObstacle(obstacle, frame));
+    if (hardCollision) {
+      throw new Error(
+        '新增矩形边界或区域与'
+        + hardCollision.kind
+        + ' '
+        + (hardCollision.id || '')
+        + (hardCollision.kind === '多边形' ? '（有效闭合多边形）' : '')
+        + ' 冲突'
+      );
+    }
+    virtualRows.push({
+      PrimitiveId: '__planned_' + __text(action.id),
+      TopLeftX: p.x,
+      TopLeftY: p.y,
+      Width: p.width,
+      Height: p.height,
+      Rotation: p.rotation,
+      BBox: frame
+    });
+    state.rectanglesByPage.set(pageKey, virtualRows);
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pageUuid: page.uuid,
+        pageGeometry: liveGeometry,
+        rectangleFrame: frame,
+        baselineRectangleIds: baselineIds,
+        liveRectangleCount: liveIds.length,
+        baselinePolygonCount: baselinePolygons.length,
+        livePolygonCount: livePolygons.length,
+        validClosedPolygonCount: polygonObstacles.length,
+        targetTitle: targetTitle ? {
+          PrimitiveId: targetTitle.id,
+          Content: targetTitle.content,
+          BBox: targetTitle.box
+        } : null,
+        otherTitleCollisionCount: 0,
+        hardObstacleCount: hardObstacles.length,
+        hardCollisionCount: 0
+      }
+    };
   }
 
   if (action.type === 'sch.add_text' || action.type === 'sch.update_component_attribute') {
@@ -709,6 +2447,148 @@ async function __preflightAction(action) {
         pcbUuid: __pcbInfo.uuid,
         boardBounds: liveBounds,
         segmentBounds: __segmentBox(p.startX, p.startY, p.endX, p.endY, p.lineWidth / 2)
+      }
+    };
+  }
+
+  if (action.type === 'pcb.modify_attribute') {
+    const targetId = __text(p.primitiveId);
+    if (!targetId) throw new Error('pcb.modify_attribute 缺少 primitiveId');
+    const allowedKeys = Object.keys(__attributeFieldMap);
+    const paramKeys = Object.keys(p);
+    const unknownKeys = paramKeys.filter((key) => key !== 'primitiveId' && !allowedKeys.includes(key));
+    if (unknownKeys.length) {
+      throw new Error('pcb.modify_attribute 参数包含不允许字段: ' + unknownKeys.join(', '));
+    }
+    const effects = paramKeys.filter((key) => key !== 'primitiveId');
+    if (!effects.length) throw new Error('属性修改缺少实际变化字段');
+    __validateAttributeParams(p);
+
+    const live = await __ensureLivePcbPreflightState(liveBounds);
+    const baselinePcb = __baseline.pcb || {};
+    const baselineAttributes = Array.isArray(baselinePcb.attributes) && baselinePcb.attributes.length
+      ? baselinePcb.attributes
+      : (baselinePcb.designators || []);
+    const expected = baselineAttributes.find((item) => (
+      __text(item && item.PrimitiveId) === targetId
+    )) || null;
+    if (!expected) throw new Error('基线中不存在目标 PCB 属性');
+    const liveAttributes = Array.isArray(live.attributes) ? live.attributes : [];
+    const current = liveAttributes.find((item) => (
+      __text(item && item.PrimitiveId) === targetId
+    )) || null;
+    if (!current) throw new Error('目标 PCB 属性在实时工程中不存在');
+    const mismatch = __mismatches(expected, current, __targetKeys.attribute);
+    if (mismatch.length) throw new Error('目标 PCB 属性已变化: ' + JSON.stringify(mismatch));
+
+    const isDesignator = __text(current.Key) === 'Designator';
+    if (isDesignator) {
+      if (![3, 4].includes(__finite(current.Layer))) {
+        throw new Error('目标 PCB 位号原始 Layer 必须为 3 或 4');
+      }
+      if (current.ValueVisible !== true) throw new Error('目标 PCB 位号当前不可见，禁止自动移动');
+      if (current.PrimitiveLock === true) throw new Error('目标 PCB 位号已锁定，禁止修改');
+      if (Object.prototype.hasOwnProperty.call(p, 'key') && __text(p.key) !== 'Designator') {
+        throw new Error('位号属性禁止将 Key 修改为非 Designator');
+      }
+    }
+
+    const final = Object.assign({}, current);
+    for (const key of effects) {
+      final[__attributeFieldMap[key]] = p[key];
+    }
+    const finalLayer = __finite(final.Layer);
+    const finalX = __finite(final.X);
+    const finalY = __finite(final.Y);
+    const finalRotation = __finite(final.Rotation);
+    const finalFontSize = __finite(final.FontSize);
+    const finalLineWidth = __finite(final.LineWidth);
+    const finalAlignMode = __finite(final.AlignMode);
+    const finalExpansion = __finite(final.Expansion);
+    if ([finalLayer, finalX, finalY, finalRotation, finalFontSize, finalLineWidth, finalAlignMode, finalExpansion]
+      .includes(null)) {
+      throw new Error('属性最终数值字段不完整');
+    }
+    if (!(finalFontSize > 0) || !(finalLineWidth > 0)) throw new Error('属性最终字号与线宽必须大于 0');
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(finalAlignMode)) throw new Error('属性最终 alignMode 非法');
+    if (finalExpansion < 0) throw new Error('属性最终 expansion 不能小于 0');
+    if (typeof final.Key !== 'string' || !__text(final.Key)) throw new Error('属性最终 Key 必须为非空字符串');
+    if (typeof final.Value !== 'string') throw new Error('属性最终 Value 必须为字符串');
+    if (typeof final.FontFamily !== 'string') throw new Error('属性最终 fontFamily 必须为字符串');
+    for (const key of ['KeyVisible', 'ValueVisible', 'Reverse', 'Mirror', 'PrimitiveLock']) {
+      if (typeof final[key] !== 'boolean') throw new Error('属性最终布尔字段非法: ' + key);
+    }
+    if (isDesignator) {
+      if (![3, 4].includes(finalLayer)) throw new Error('位号最终 Layer 必须为 3 或 4');
+      if (final.ValueVisible !== true) throw new Error('位号最终 valueVisible 必须保持 true');
+      if (final.PrimitiveLock !== false) throw new Error('位号最终 primitiveLock 必须保持 false');
+      if (__text(final.Key) !== 'Designator') throw new Error('位号最终 Key 必须保持 Designator');
+    } else if (!__pcbImageLayers.has(finalLayer)) {
+      throw new Error('属性最终 Layer 非法: ' + final.Layer);
+    }
+
+    const visible = final.KeyVisible === true || final.ValueVisible === true;
+    const positionalOnly = effects.every((key) => key === 'x' || key === 'y');
+    let frame = null;
+    if (visible) {
+      const originalFrame = __designatorFrameLive(current);
+      frame = positionalOnly && originalFrame
+        ? __translateBox(
+          originalFrame,
+          finalX - (__finite(current.X) || 0),
+          finalY - (__finite(current.Y) || 0)
+        )
+        : __pcbTextFrame(Object.assign({}, final, {
+          BBox: null,
+          Text: __designatorContent(final)
+        }), 'Text', 0);
+      if (!frame) throw new Error((isDesignator ? '位号' : '属性') + '最终位置无法计算有效文本框');
+      if (!__rectInside(frame, liveBounds)) {
+        throw new Error((isDesignator ? '位号' : '属性') + '最终文本框超出实时板框');
+      }
+    }
+
+    const safetyMargin = 12;
+    let obstacles = [];
+    if (visible) {
+      obstacles = __pcbObstaclesForPreflight([targetId]);
+      // 候选为文本/位号：不得豁免任何封装内建丝印、板级丝印或焊盘
+      const collision = __pcbObstaclesHit(obstacles, frame, safetyMargin, {
+        sourceType: isDesignator ? 'designator' : 'attribute',
+        id: targetId,
+        componentId: null
+      });
+      if (collision) {
+        throw new Error(
+          (isDesignator ? '位号' : '属性')
+          + '目标位置与' + collision.kind + ' ' + (collision.id || '')
+          + ' 的安全间距不足 ' + safetyMargin
+        );
+      }
+    }
+    const state = __preflightVirtualState();
+    state.designators.set(targetId, Object.assign({}, final, {
+      BBox: frame,
+      BBoxSource: 'apply-virtual-readback'
+    }));
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        target: current,
+        final,
+        frame,
+        safetyMargin,
+        attributeKind: isDesignator ? 'Designator' : 'Attribute',
+        identity: {
+          PrimitiveId: current.PrimitiveId !== undefined ? current.PrimitiveId : null,
+          ParentPrimitiveId: current.ParentPrimitiveId !== undefined ? current.ParentPrimitiveId : null
+        },
+        obstacleCount: obstacles.length,
+        builtinSilkObstacleCount: obstacles.filter((item) => item.sourceType === 'footprint-builtin').length,
+        collisionCount: 0
       }
     };
   }
@@ -986,6 +2866,141 @@ async function __executeAction(action, precheck) {
       const mismatch = __mismatches(expected, after, Object.keys(expected));
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('新建走线回读不匹配: ' + JSON.stringify(mismatch));
+    } else if (action.type === 'sch.add_rectangle') {
+      const page = __findSchematicPage(p);
+      if (!page) throw new Error('实时工程中不存在目标原理图页面');
+      await __openDocument(page.uuid);
+      const beforeObjects = await __getAll(() => eda.sch_PrimitiveRectangle.getAll(), 3);
+      const beforeIds = new Set((Array.isArray(beforeObjects) ? beforeObjects : [])
+        .map((item) => __text(__state(item).PrimitiveId))
+        .filter(Boolean));
+      const addParams = {
+        projectId: p.projectId,
+        schematicName: p.schematicName,
+        pageName: p.pageName,
+        x: p.x,
+        y: p.y,
+        width: p.width,
+        height: p.height,
+        rotation: p.rotation
+      };
+      const rawAdd = await eda.sch_SourcePrimitiveRectangle.add(addParams);
+      const addResult = __clean(rawAdd, 0);
+      result.returnValue = { primitiveId: null, addResult };
+      if (!rawAdd || typeof rawAdd !== 'object' || rawAdd.ok !== true || !rawAdd.value) {
+        const errorInfo = rawAdd && typeof rawAdd === 'object' && rawAdd.error ? rawAdd.error : {};
+        throw new Error(
+          'SCH_SourcePrimitiveRectangle.add 失败: '
+          + (errorInfo.code || 'SOURCE_ERROR')
+          + (errorInfo.message ? ' - ' + errorInfo.message : '')
+        );
+      }
+      const addValue = rawAdd.value;
+      const newId = __text(
+        addValue && typeof addValue === 'object'
+          ? (addValue.primitiveId !== undefined ? addValue.primitiveId
+            : (addValue.PrimitiveId !== undefined ? addValue.PrimitiveId : ''))
+          : (typeof addValue === 'string' ? addValue : '')
+      );
+      if (!newId) throw new Error('SCH_SourcePrimitiveRectangle.add 未返回有效 primitiveId');
+      result.returnValue = { primitiveId: newId, addResult };
+      result.mutated = true;
+      result.modifiedScopes = ['schematic'];
+      let newIds = [];
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await __sleep(attempt === 0 ? 350 : 300);
+        await __openDocument(page.uuid);
+        const afterObjects = await __getAll(() => eda.sch_PrimitiveRectangle.getAll(), 3);
+        const afterIds = new Set((Array.isArray(afterObjects) ? afterObjects : [])
+          .map((item) => __text(__state(item).PrimitiveId))
+          .filter(Boolean));
+        newIds = Array.from(afterIds).filter((id) => !beforeIds.has(id));
+        if (newIds.length === 1) break;
+      }
+      if (newIds.length !== 1) {
+        throw new Error('新增矩形图元 ID 增量校验失败: 期望恰好新增 1 个，实际 ' + newIds.length);
+      }
+      if (newIds[0] !== newId) {
+        throw new Error('新增矩形图元 ID 与返回 primitiveId 不一致: ' + newIds[0] + ' != ' + newId);
+      }
+      result.idDeltaVerified = true;
+      const rawGet = await eda.sch_PrimitiveRectangle.get(newId);
+      if (!rawGet) throw new Error('SCH_PrimitiveRectangle.get 返回空值: ' + newId);
+      const getState = __state(rawGet);
+      result.getReadback = getState;
+      result.after = getState;
+      result.returnValue = { primitiveId: newId, addResult, object: getState };
+      const getMismatch = [];
+      if (__text(getState.PrimitiveId) !== newId) getMismatch.push('PrimitiveId');
+      if (!__near(getState.TopLeftX, p.x, 0.01)) getMismatch.push('TopLeftX');
+      if (!__near(getState.TopLeftY, p.y, 0.01)) getMismatch.push('TopLeftY');
+      if (!__near(getState.Width, p.width, 0.01)) getMismatch.push('Width');
+      if (!__near(getState.Height, p.height, 0.01)) getMismatch.push('Height');
+      if (!__near(getState.Rotation, p.rotation, 0.01)) getMismatch.push('Rotation');
+      result.getReadbackValid = getMismatch.length === 0;
+      result.readbackValid = result.getReadbackValid;
+      if (!result.getReadbackValid) {
+        throw new Error('新增原理图矩形独立回读不匹配: ' + getMismatch.join(', '));
+      }
+    } else if (action.type === 'pcb.modify_attribute') {
+      await __openDocument(__pcbInfo.uuid);
+      const before = await __readPcbState('attribute', p.primitiveId);
+      const props = {};
+      for (const key of Object.keys(__attributeFieldMap)) {
+        if (Object.prototype.hasOwnProperty.call(p, key)) props[key] = p[key];
+      }
+      if (!Object.keys(props).length) throw new Error('修改 PCB 属性缺少可提交字段');
+      const modifyResult = await eda.pcb_PrimitiveAttribute.modify(p.primitiveId, props);
+      if (modifyResult === undefined || modifyResult === null) {
+        throw new Error('PCB_PrimitiveAttribute.modify 返回 ' + (modifyResult === null ? 'null' : 'undefined'));
+      }
+      if (typeof modifyResult === 'object' && !Array.isArray(modifyResult)
+        && Object.keys(modifyResult).length === 0) {
+        throw new Error('PCB_PrimitiveAttribute.modify 返回空对象');
+      }
+      result.returnValue = { primitiveId: p.primitiveId, object: __clean(modifyResult, 0) };
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      await __sleep(250);
+      await __openDocument(__pcbInfo.uuid);
+      const got = await eda.pcb_PrimitiveAttribute.get(p.primitiveId);
+      if (!got) throw new Error('PCB_PrimitiveAttribute.get 返回空值: ' + p.primitiveId);
+      const after = __state(got);
+      result.getReadback = after;
+      result.after = after;
+      const identityBefore = {
+        PrimitiveId: before && before.PrimitiveId !== undefined ? before.PrimitiveId : null,
+        ParentPrimitiveId: before && before.ParentPrimitiveId !== undefined ? before.ParentPrimitiveId : null
+      };
+      const identityAfter = {
+        PrimitiveId: after && after.PrimitiveId !== undefined ? after.PrimitiveId : null,
+        ParentPrimitiveId: after && after.ParentPrimitiveId !== undefined ? after.ParentPrimitiveId : null
+      };
+      result.identityBefore = identityBefore;
+      result.identityAfter = identityAfter;
+      const samePrimitiveId = __text(identityAfter.PrimitiveId) !== ''
+        && __text(identityAfter.PrimitiveId) === __text(identityBefore.PrimitiveId);
+      const sameParentId = __text(identityAfter.ParentPrimitiveId) === __text(identityBefore.ParentPrimitiveId);
+      result.identityVerified = samePrimitiveId && sameParentId;
+      const mismatch = [];
+      for (const [key, expectedValue] of Object.entries(props)) {
+        const stateKey = __attributeFieldMap[key];
+        if (!__sameValue(expectedValue, after ? after[stateKey] : undefined)) {
+          mismatch.push({
+            key: stateKey,
+            expected: expectedValue,
+            actual: after ? after[stateKey] : undefined
+          });
+        }
+      }
+      if (!result.identityVerified) {
+        mismatch.push({ key: 'identity', expected: identityBefore, actual: identityAfter });
+      }
+      result.getReadbackValid = mismatch.length === 0;
+      result.readbackValid = result.getReadbackValid;
+      if (!result.readbackValid) {
+        throw new Error('修改 PCB 属性回读不匹配: ' + JSON.stringify(mismatch));
+      }
     } else {
       throw new Error('不支持的实时动作: ' + action.type);
     }
@@ -1176,7 +3191,9 @@ try {
 function compactBaseline(snapshot, plan) {
   const pagesByKey = new Map();
   for (const action of plan.actions || []) {
-    if (action.type !== 'sch.add_text' && action.type !== 'sch.update_component_attribute') continue;
+    if (action.type !== 'sch.add_text'
+      && action.type !== 'sch.update_component_attribute'
+      && action.type !== 'sch.add_rectangle') continue;
     const p = action.params || {};
     const key = `${common.text(p.schematicName)}|${common.text(p.pageName)}`;
     const page = (snapshot.schematic && snapshot.schematic.pages || []).find((item) => (
@@ -1195,37 +3212,210 @@ function compactBaseline(snapshot, plan) {
       Designator: component.Designator || null,
       OtherProperty: component.OtherProperty || {}
     })),
-    attributes: (page.attributes || []).map((item) => ({
-      PrimitiveId: item.PrimitiveId || null,
-      ParentPrimitiveId: item.ParentPrimitiveId || null,
-      Key: item.Key || null,
-      Value: item.Value,
-      KeyVisible: item.KeyVisible,
-      ValueVisible: item.ValueVisible,
-      X: item.X,
-      Y: item.Y,
-      Rotation: item.Rotation
+    pins: Object.fromEntries(Object.entries(page.pins || {}).map(([id, rows]) => [
+      id,
+      (Array.isArray(rows) ? rows : []).map((pin) => ({
+        PrimitiveId: pin && pin.PrimitiveId || null
+      }))
+    ])),
+    wires: (page.wires || []).map((wire) => ({
+      PrimitiveId: wire && wire.PrimitiveId || null
     })),
+    attributes: (page.attributes || [])
+      .filter((item) => Boolean(item && (item.ValueVisible === true || item.KeyVisible === true)))
+      .map((item) => ({
+        PrimitiveId: item.PrimitiveId || null,
+        ParentPrimitiveId: item.ParentPrimitiveId || null,
+        Key: item.Key || null,
+        Value: item.Value,
+        KeyVisible: item.KeyVisible,
+        ValueVisible: item.ValueVisible,
+        X: item.X,
+        Y: item.Y,
+        Rotation: item.Rotation,
+        FontFamily: item.FontFamily,
+        FontSize: item.FontSize,
+        LineWidth: item.LineWidth,
+        AlignMode: item.AlignMode,
+        Reverse: item.Reverse,
+        Expansion: item.Expansion,
+        Mirror: item.Mirror,
+        BBox: item.BBox || null,
+        BBoxSource: item.BBoxSource || null
+      })),
     texts: (page.texts || []).map((item) => ({
       PrimitiveId: item.PrimitiveId || null,
       Content: item.Content,
       X: item.X,
       Y: item.Y,
-      Rotation: item.Rotation
+      Rotation: item.Rotation,
+      BBox: item.BBox || null,
+      BBoxSource: item.BBoxSource || null
+    })),
+    rectangles: (page.rectangles || []).map((item) => Object.assign({}, item, {
+      PrimitiveId: item && item.PrimitiveId || null,
+      BBox: item && item.BBox || null,
+      BBoxSource: item && item.BBoxSource || null
+    })),
+    polygons: (page.polygons || []).map((item) => ({
+      PrimitiveId: item && item.PrimitiveId || null,
+      Line: item && item.Line !== undefined ? item.Line : (item && item.line),
+      line: item && item.line !== undefined ? item.line : (item && item.Line),
+      LineWidth: item && item.LineWidth,
+      Points: item && item.Points,
+      points: item && Array.isArray(item.points) ? item.points : null,
+      segments: item && Array.isArray(item.segments) ? item.segments : null,
+      path: item && item.path,
+      strokeWidth: item && item.strokeWidth,
+      closed: item && item.closed,
+      complete: item && item.complete,
+      parseStatus: item && item.parseStatus ? item.parseStatus : null,
+      unresolvedOperations: item && item.unresolvedOperations || [],
+      BBox: item && item.BBox || null,
+      centerlineBBox: item && item.centerlineBBox || null,
+      BBoxSource: item && item.BBoxSource || null,
+      source: item && item.source || null,
+      readStatus: item && item.readStatus || null
     }))
   }));
 
   const pcb = snapshot.pcb || {};
+  const attributes = (Array.isArray(pcb.attributes) && pcb.attributes.length
+    ? pcb.attributes
+    : (pcb.designators || [])).map((item) => ({
+    PrimitiveId: item.PrimitiveId || null,
+    ParentPrimitiveId: item.ParentPrimitiveId || null,
+    Layer: item.Layer,
+    X: item.X,
+    Y: item.Y,
+    Key: item.Key,
+    Value: item.Value,
+    KeyVisible: item.KeyVisible,
+    ValueVisible: item.ValueVisible,
+    FontFamily: item.FontFamily,
+    FontSize: item.FontSize,
+    LineWidth: item.LineWidth,
+    AlignMode: item.AlignMode,
+    Rotation: item.Rotation,
+    Reverse: item.Reverse,
+    Expansion: item.Expansion,
+    Mirror: item.Mirror,
+    PrimitiveLock: item.PrimitiveLock,
+    BBox: item.BBox || null,
+    BBoxSource: item.BBoxSource || null
+  }));
+  const geometryItems = (items) => (items || []).map((item) => {
+    const out = {
+      PrimitiveId: item && item.PrimitiveId || null,
+      Layer: item && item.Layer,
+      BBox: item && item.BBox || null,
+      BBoxSource: item && item.BBoxSource || null
+    };
+    if (!item || typeof item !== 'object') return out;
+    for (const key of [
+      'Polygon', 'polygon', 'Points', 'points', 'Polyline', 'polyline',
+      'Outline', 'outline', 'StartX', 'StartY', 'EndX', 'EndY', 'ArcAngle',
+      'LineWidth', 'Width', 'Net'
+    ]) {
+      if (item[key] !== undefined) out[key] = item[key];
+    }
+    return out;
+  });
+  const components = (pcb.components || []).map((component) => {
+    const out = {
+      PrimitiveId: component && component.PrimitiveId || null,
+      Designator: component && component.Designator || null,
+      Layer: component && component.Layer,
+      X: component && component.X,
+      Y: component && component.Y,
+      Rotation: component && component.Rotation
+    };
+    const padRefs = component && (Array.isArray(component.Pads)
+      ? component.Pads
+      : (Array.isArray(component.pads) ? component.pads : []));
+    out.Pads = padRefs.map((pad) => {
+      if (pad && typeof pad === 'object') {
+        const id = pad.PrimitiveId !== undefined ? pad.PrimitiveId
+          : pad.primitiveId !== undefined ? pad.primitiveId
+            : (pad.id !== undefined ? pad.id : pad.ID);
+        return id === undefined ? {} : { PrimitiveId: id };
+      }
+      return pad;
+    });
+    return out;
+  });
+  const pads = (pcb.pads || []).map((pad) => ({
+    PrimitiveId: pad && pad.PrimitiveId || null,
+    Layer: pad && pad.Layer,
+    X: pad && pad.X,
+    Y: pad && pad.Y,
+    Pad: pad && pad.Pad,
+    Rotation: pad && pad.Rotation,
+    Hole: pad && pad.Hole,
+    HoleOffsetX: pad && pad.HoleOffsetX,
+    HoleOffsetY: pad && pad.HoleOffsetY,
+    PadNumber: pad && pad.PadNumber,
+    Net: pad && pad.Net,
+    BBox: pad && pad.BBox || null,
+    BBoxSource: pad && pad.BBoxSource || null
+  }));
+  const topComponentIds = new Set((pcb.components || [])
+    .filter((component) => component && component.Layer === 1)
+    .map((component) => common.text(component.PrimitiveId))
+    .filter(Boolean));
+  const builtinSilk = (pcb.builtinSilk || [])
+    .filter((item) => Boolean(
+      item
+      && (item.layer === 3 || item.layer === 4)
+      && item.transformVerified === true
+      && (item.componentLayer === 1 || topComponentIds.has(common.text(item.componentId)))
+    ))
+    .map((item) => {
+      const rawSegments = Array.isArray(item.segments) ? item.segments : [];
+      const segments = rawSegments.map((segment) => ({
+        startX: segment.startX !== undefined ? segment.startX : segment.x1,
+        startY: segment.startY !== undefined ? segment.startY : segment.y1,
+        endX: segment.endX !== undefined ? segment.endX : segment.x2,
+        endY: segment.endY !== undefined ? segment.endY : segment.y2
+      }));
+      const record = {
+        componentId: item.componentId || null,
+        sourceType: item.sourceType || 'footprint-builtin',
+        componentLayer: item.componentLayer,
+        layer: item.layer,
+        sourceRecordId: item.sourceRecordId || null,
+        primitiveId: item.primitiveId || null,
+        strokeWidth: item.strokeWidth !== undefined ? item.strokeWidth : (item.width || 0),
+        closed: item.closed === true,
+        complete: item.complete === true,
+        transformVerified: item.transformVerified === true,
+        BBox: item.BBox || null,
+        segments
+      };
+      if (!segments.length && Array.isArray(item.points)) record.points = item.points;
+      return record;
+    });
+
   return {
     projectId: snapshot.meta && snapshot.meta.project && snapshot.meta.project.projectId || null,
     schematic: { pages },
     pcb: {
       info: Array.isArray(pcb.pcbs) && pcb.pcbs.length ? pcb.pcbs[0] : null,
       boardBounds: pcb.boardBounds || null,
+      attributes,
+      designators: attributes.filter((item) => item.Key === 'Designator'),
       strings: pcb.strings || [],
-      components: pcb.components || [],
+      components,
+      pads,
       lines: pcb.lines || [],
-      vias: pcb.vias || []
+      vias: pcb.vias || [],
+      builtinSilk,
+      silkCoverage: pcb.silkCoverage || null,
+      builtinSilkSummary: pcb.builtinSilkSummary || null,
+      polylines: geometryItems(pcb.polylines),
+      arcs: geometryItems(pcb.arcs),
+      fills: geometryItems(pcb.fills),
+      regions: geometryItems(pcb.regions)
     }
   };
 }

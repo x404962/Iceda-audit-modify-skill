@@ -74,6 +74,51 @@ const PCB_VIA_FIELDS = [
   ['primitiveLock', 'PrimitiveLock']
 ];
 
+// PCB 属性可修改的全部 16 个字段（动作参数名 -> 状态字段名）
+const PCB_ATTRIBUTE_FIELDS = [
+  ['layer', 'Layer'],
+  ['x', 'X'],
+  ['y', 'Y'],
+  ['key', 'Key'],
+  ['value', 'Value'],
+  ['keyVisible', 'KeyVisible'],
+  ['valueVisible', 'ValueVisible'],
+  ['fontFamily', 'FontFamily'],
+  ['fontSize', 'FontSize'],
+  ['lineWidth', 'LineWidth'],
+  ['alignMode', 'AlignMode'],
+  ['rotation', 'Rotation'],
+  ['reverse', 'Reverse'],
+  ['expansion', 'Expansion'],
+  ['mirror', 'Mirror'],
+  ['primitiveLock', 'PrimitiveLock']
+];
+
+// PCB 属性身份字段：修改前后必须保持不变
+const PCB_ATTRIBUTE_IDENTITY_FIELDS = ['PrimitiveId', 'ParentPrimitiveId'];
+
+// 原理图矩形快照行使用 TopLeftX/TopLeftY/Width/Height/Rotation，
+// 动作参数使用 x/y/width/height/rotation；rotation 必须为 0。
+const SCHEMATIC_RECTANGLE_FIELDS = [
+  ['x', 'TopLeftX'],
+  ['y', 'TopLeftY'],
+  ['width', 'Width'],
+  ['height', 'Height'],
+  ['rotation', 'Rotation']
+];
+
+// sch.add_rectangle 动作参数应包含的 8 个字段
+const SCHEMATIC_RECTANGLE_PARAM_FIELDS = [
+  'projectId',
+  'schematicName',
+  'pageName',
+  'x',
+  'y',
+  'width',
+  'height',
+  'rotation'
+];
+
 function hasOwn(object, key) {
   return Boolean(object) && Object.prototype.hasOwnProperty.call(object, key);
 }
@@ -150,6 +195,8 @@ function primitiveIdsFromActionResult(actionResult) {
   const result = actionResult || {};
   const returnValue = result.returnValue;
   add(result.after && result.after.PrimitiveId);
+  add(result.primitiveId);
+  add(result.getReadback && result.getReadback.PrimitiveId);
   add(returnValue && returnValue.primitiveId);
   add(returnValue && returnValue.PrimitiveId);
   add(returnValue && typeof returnValue.value === 'string' ? returnValue.value : null);
@@ -192,6 +239,13 @@ function applyStatusMismatches(applyAction) {
   return mismatches;
 }
 
+// apply-plan 的独立 get 回读校验：优先使用 getReadbackValid，缺失时回退到 readbackValid。
+function applyGetReadbackValid(applyAction) {
+  if (!applyAction || typeof applyAction !== 'object') return false;
+  if (hasOwn(applyAction, 'getReadbackValid')) return applyAction.getReadbackValid === true;
+  return applyAction.readbackValid === true;
+}
+
 function readbackCreateAction(action, applyAction, baselineSnapshot, afterSnapshot, config) {
   const params = action.params || {};
   const idInfo = primitiveIdsFromActionResult(applyAction);
@@ -205,6 +259,38 @@ function readbackCreateAction(action, applyAction, baselineSnapshot, afterSnapsh
     mismatches.push('primitiveIdInBaseline');
   }
 
+  if (config.requireIdDelta === true) {
+    // 新建动作：基线图元一个都不能少，且本动作返回的新 ID 必须出现在基线到快照的新增集合中。
+    // 计划可能在同一轮创建多个图元，因此这里按“本动作新 ID 属于增量集合”判定；
+    // “执行前后恰好新增一个”由 apply-plan 的实时 idDeltaVerified 逐动作保证。
+    const afterIds = primitiveIdSet(config.afterItems);
+    const newIds = [...afterIds].filter((id) => !baselineIds.has(id));
+    const missingIds = [...baselineIds].filter((id) => !afterIds.has(id));
+    if (missingIds.length) mismatches.push('baselinePrimitiveMissing');
+    if (!idInfo.primitiveId || !newIds.includes(idInfo.primitiveId)) {
+      mismatches.push('newPrimitiveIdDelta');
+    }
+    if (!applyAction || applyAction.idDeltaVerified !== true) {
+      mismatches.push('apply.idDeltaVerified');
+    }
+    if (!applyGetReadbackValid(applyAction)) {
+      mismatches.push('apply.getReadbackValid');
+    }
+    const getReadback = applyAction && applyAction.getReadback;
+    if (!getReadback || typeof getReadback !== 'object') {
+      mismatches.push('apply.getReadback');
+    } else {
+      if (common.text(getReadback.PrimitiveId) !== common.text(idInfo.primitiveId)) {
+        mismatches.push('apply.getReadback.PrimitiveId');
+      }
+      const getResult = compareMappedFields(params, getReadback, config.fields || []);
+      mismatches.push(...getResult.mismatches.map((key) => 'apply.getReadback.' + key));
+      compared.push(...getResult.compared.map((entry) => Object.assign({}, entry, {
+        source: 'apply.getReadback'
+      })));
+    }
+  }
+
   const afterItem = findById(config.afterItems, idInfo.primitiveId);
   if (!afterItem) mismatches.push(config.missingField || 'snapshotPrimitive');
   if (afterItem) {
@@ -213,15 +299,16 @@ function readbackCreateAction(action, applyAction, baselineSnapshot, afterSnapsh
     compared.push(...result.compared);
   }
 
+  const unique = [...new Set(mismatches)];
   return {
     actionId: action.id || null,
     type: action.type || null,
     primitiveId: idInfo.primitiveId,
-    ok: mismatches.length === 0,
-    mismatches: [...new Set(mismatches)],
+    ok: unique.length === 0,
+    mismatches: unique,
     compared,
     observedPrimitiveIds: idInfo.observed,
-    error: mismatches.length ? null : null
+    error: unique.length && config.errorPrefix ? config.errorPrefix + unique.join(', ') : null
   };
 }
 
@@ -392,6 +479,177 @@ function readbackSchematicAttribute(action, applyAction, afterSnapshot) {
   };
 }
 
+function snapshotProjectId(snapshot) {
+  return common.text(
+    snapshot && snapshot.meta && snapshot.meta.project && snapshot.meta.project.projectId
+  );
+}
+
+function pcbAttributeRows(pcb) {
+  const source = pcb || {};
+  if (Array.isArray(source.attributes) && source.attributes.length) return source.attributes;
+  return Array.isArray(source.designators) ? source.designators : [];
+}
+
+// pcb.modify_attribute：在通用字段回读之外，额外校验
+// 1) apply-plan 回读契约（identityVerified/getReadbackValid/getReadback）；
+// 2) 目标图元匹配 params.primitiveId；
+// 3) PrimitiveId 与 ParentPrimitiveId 相对基线保持不变。
+function readbackPcbAttribute(action, applyAction, baselineSnapshot, afterSnapshot) {
+  const params = action.params || {};
+  const primitiveId = common.text(params.primitiveId) || null;
+  const baselineAttributes = pcbAttributeRows(baselineSnapshot && baselineSnapshot.pcb);
+  const afterAttributes = pcbAttributeRows(afterSnapshot && afterSnapshot.pcb);
+  const base = readbackModifyAction(action, applyAction, afterAttributes, PCB_ATTRIBUTE_FIELDS);
+  const mismatches = [...base.mismatches];
+  const compared = [...base.compared];
+
+  if (!primitiveId) mismatches.push('primitiveId');
+
+  if (!applyAction || applyAction.identityVerified !== true) {
+    mismatches.push('apply.identityVerified');
+  }
+  if (!applyGetReadbackValid(applyAction)) {
+    mismatches.push('apply.getReadbackValid');
+  }
+
+  // 优先使用 apply-plan 独立 getReadback 状态；缺失时回退到 applyAction.after。
+  const applyGetReadback = applyAction && applyAction.getReadback;
+  const applyState = applyGetReadback && typeof applyGetReadback === 'object'
+    ? applyGetReadback
+    : (applyAction && applyAction.after && typeof applyAction.after === 'object'
+      ? applyAction.after
+      : null);
+  if (applyState) {
+    if (common.text(applyState.PrimitiveId) !== common.text(primitiveId)) {
+      mismatches.push('apply.PrimitiveId');
+    }
+    const applyResult = compareMappedFields(params, applyState, PCB_ATTRIBUTE_FIELDS);
+    mismatches.push(...applyResult.mismatches.map((key) => 'apply.' + key));
+    if (applyGetReadback && typeof applyGetReadback === 'object') {
+      compared.push(...applyResult.compared.map((entry) => Object.assign({}, entry, {
+        source: 'apply.getReadback'
+      })));
+    }
+  }
+
+  // 身份字段：基线（修改前快照）与修改后快照必须一致，且 PrimitiveId 必须等于 params.primitiveId。
+  const baselineItem = findById(baselineAttributes, primitiveId);
+  const afterItem = findById(afterAttributes, primitiveId);
+  if (!baselineItem) mismatches.push('baselinePrimitive');
+  if (afterItem && common.text(afterItem.PrimitiveId) !== common.text(params.primitiveId)) {
+    mismatches.push('afterPrimitiveId');
+  }
+  if (baselineItem && afterItem) {
+    for (const key of PCB_ATTRIBUTE_IDENTITY_FIELDS) {
+      if (canonicalJson(baselineItem[key]) !== canonicalJson(afterItem[key])) {
+        mismatches.push('identityChanged.' + key);
+      }
+    }
+  }
+
+  // apply-plan 若提供 identityBefore/identityAfter，则两者之间及与基线/快照必须一致。
+  const identityBefore = applyAction && applyAction.identityBefore;
+  const identityAfter = applyAction && applyAction.identityAfter;
+  if (identityBefore !== undefined || identityAfter !== undefined) {
+    if (!identityBefore || !identityAfter) {
+      mismatches.push('apply.identity');
+    } else if (typeof identityBefore !== 'object' || typeof identityAfter !== 'object') {
+      if (canonicalJson(identityBefore) !== canonicalJson(identityAfter)) {
+        mismatches.push('apply.identityChanged');
+      }
+    } else {
+      for (const key of PCB_ATTRIBUTE_IDENTITY_FIELDS) {
+        if (!hasOwn(identityBefore, key) && !hasOwn(identityAfter, key)) continue;
+        if (canonicalJson(identityBefore[key]) !== canonicalJson(identityAfter[key])) {
+          mismatches.push('apply.identityChanged.' + key);
+        }
+        if (baselineItem && canonicalJson(identityBefore[key]) !== canonicalJson(baselineItem[key])) {
+          mismatches.push('apply.identityBefore.' + key);
+        }
+        if (afterItem && canonicalJson(identityAfter[key]) !== canonicalJson(afterItem[key])) {
+          mismatches.push('apply.identityAfter.' + key);
+        }
+      }
+    }
+  }
+
+  const unique = [...new Set(mismatches)];
+  return {
+    actionId: base.actionId,
+    type: base.type,
+    primitiveId,
+    ok: unique.length === 0,
+    mismatches: unique,
+    compared,
+    error: unique.length ? 'PCB 属性修改回读失败: ' + unique.join(', ') : null
+  };
+}
+
+// sch.add_rectangle：校验 projectId 与页面上下文、8 个参数字段、rotation===0、
+// 基线到修改后快照的矩形 ID 增量恰好为 1 个且与 apply-plan 返回的新 ID 一致。
+function readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot) {
+  const params = action.params || {};
+  const mismatches = [];
+
+  const afterProjectId = snapshotProjectId(afterSnapshot);
+  const baselineProjectId = snapshotProjectId(baselineSnapshot);
+  const paramProjectId = common.text(params.projectId);
+  if (
+    !paramProjectId
+    || !afterProjectId
+    || paramProjectId !== afterProjectId
+    || paramProjectId !== baselineProjectId
+  ) {
+    mismatches.push('projectId');
+  }
+
+  const allowedParams = new Set(SCHEMATIC_RECTANGLE_PARAM_FIELDS);
+  if (Object.keys(params).some((key) => !allowedParams.has(key))) {
+    mismatches.push('paramFields');
+  }
+  for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
+    if (!hasOwn(params, key)) mismatches.push('param.' + key);
+  }
+  if (params.rotation !== 0) mismatches.push('rotation');
+
+  const baselinePage = findSchematicPage(baselineSnapshot, params);
+  const afterPage = findSchematicPage(afterSnapshot, params);
+  if (!baselinePage) mismatches.push('baselinePage');
+  if (!afterPage) mismatches.push('afterPage');
+
+  let base = null;
+  if (baselinePage && afterPage) {
+    base = readbackCreateAction(action, applyAction, baselineSnapshot, afterSnapshot, {
+      baselineItems: baselinePage.rectangles || [],
+      afterItems: afterPage.rectangles || [],
+      fields: SCHEMATIC_RECTANGLE_FIELDS,
+      missingField: 'snapshotRectangle',
+      requireIdDelta: true,
+      errorPrefix: '原理图矩形回读失败: '
+    });
+    mismatches.push(...base.mismatches);
+  }
+
+  const unique = [...new Set(mismatches)];
+  if (base) {
+    return Object.assign({}, base, {
+      ok: unique.length === 0,
+      mismatches: unique,
+      error: unique.length ? '原理图矩形回读失败: ' + unique.join(', ') : null
+    });
+  }
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId: primitiveIdsFromActionResult(applyAction).primitiveId,
+    ok: false,
+    mismatches: unique,
+    compared: [],
+    error: '原理图矩形回读失败: ' + unique.join(', ')
+  };
+}
+
 function evaluateReadback(options) {
   const o = options || {};
   const plan = o.plan || {};
@@ -485,6 +743,12 @@ function evaluateReadback(options) {
           fields: PCB_LINE_FIELDS,
           missingField: 'snapshotLine'
         });
+      }
+      if (action.type === 'pcb.modify_attribute') {
+        return readbackPcbAttribute(action, applyAction, baselineSnapshot, afterSnapshot);
+      }
+      if (action.type === 'sch.add_rectangle') {
+        return readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot);
       }
       return {
         actionId: action.id || null,
