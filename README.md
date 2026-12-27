@@ -1,46 +1,64 @@
-# 原理图与PCB设计规范检查 AI Skill
-基于嘉立创 EDA CLI 实现原理图+PCB全流程设计规范自动校验
+# 嘉立创 EDA 实时巡检与修改 AI Skill（jlc-eda-live）
+
+基于嘉立创 EDA 专业版本机 CLI，实时读取、审计并修改 `.eprj3` 工程的原理图与 PCB，输出带完整证据链的 Markdown 报告。
 
 #嘉立创EDA AI生态热身赛
 
 ## 功能特性
-按「先原理图、后PCB」的设计流程执行校验，覆盖11大类设计要求：
-1.  图纸模块化分区标注，器件电气参数完整细化
-2.  电源支路隔离点、关键信号测试点、闲置引脚标记
-3.  阻容规格统一简化BOM，预留兼容电路减少改版
-4.  数字/模拟地区分，网络命名与低有效信号标准化
-5.  接口防反接保护、模拟信号流向、高速差分约束
-6.  版本变更追溯，图纸信息规范化
-7.  PCB器件布局合理，走线简洁少弯折
-8.  PCB丝印无重叠，字符清晰可读
-9.  原理图布局易读，减少不必要绕线
-10. PCB线宽、铜皮、焊盘、过孔、拐角、阻抗全工艺可靠性检查
-11. 原理图整体运行可行性快速验证与调整建议
+
+- **实时数据**：所有工程状态、规则结论、修改结果均来自本次运行时的嘉立创 EDA CLI 证据，不使用静态预置结果。
+- **38 条设计规则审计**：覆盖基础标注与可测性、地网络、安全容错、PCB 布局、布线、工艺可靠性与丝印等；每条规则输出 `pass` / `warning` / `error` / `blocked` / `unknown` / `not_applicable` / `manual` 明确状态。
+- **三种模式**：
+  - `inspect`：只读巡检 + 审计报告
+  - `modify`：备份 → 实时快照 → 白名单计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
+  - `apply`：校验外部计划与实时基线一致后执行
+- **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读、CLI 会话残留审计、结构化产物与 `result.json`。
+- **安全边界**：修改前强制工程级备份；任一动作、保存、回读或会话审计失败即停止并以非零退出码结束。
 
 ## 目录结构
-lceda-schematic-check/
-├── SKILL.md          # 技能定义文件
-├── rules.json        # 规则库（原理图 + PCB 分组）
-├── README.md
-├── scripts/
-│   └── check_rules.py
-└── examples/
-└── check_input.json
 
+```
+jlc-eda-live/
+├── SKILL.md                      # 技能定义与执行边界
+├── package.json
+├── references/
+│   ├── design-rules.md           # 设计规则清单与人工判断边界
+│   ├── live-operations.md        # 允许动作、API 约束与会话归属
+│   └── report-format.md          # 报告格式、唯一路径与证据规则
+└── scripts/
+    ├── run.js                    # 统一入口
+    ├── jlc.js                    # CLI 调用与会话管理
+    ├── common.js                 # 公共工具
+    ├── snapshot.js               # 实时快照采集
+    ├── audit.js                  # 38 条规则审计
+    ├── plan.js                   # 白名单修改计划
+    ├── apply-plan.js             # 计划执行与前置复核
+    └── report.js                 # 报告与产物生成
+```
 
 ## 使用环境
-- 嘉立创 EDA 专业版 V4.1+
+
+- 嘉立创 EDA 专业版 V4.1+（CLI 最低版本 4.1.83）
+- Node.js 18+
 - TRAE 客户端
-- Python 3.8+
 
 ## 使用方法
-1. 将本文件夹放入项目 `.trae/skills/` 目录
-2. 在 TRAE 中加载本 Skill
-3. 输入指令：检查指定 .eprj3 工程的设计规范
-4. 自动生成 Markdown 格式检查报告
 
-## 测试案例
-见 `examples` 目录，包含可直接运行的测试输入样例。
+1. 将本仓库内容放入项目 `.trae/skills/jlc-eda-live/` 目录（或直接作为 Skill 目录）。
+2. 在 TRAE 中加载本 Skill。
+3. 执行：
+
+```powershell
+node scripts/run.js <工程.eprj3> --mode modify
+```
+
+其他用法（只读巡检、自定义产物目录、应用外部计划）见 `SKILL.md`。
+
+## 说明
+
+- 本仓库已由新版 `jlc-eda-live` Skill 替换旧版 `lceda-schematic-check`（旧版静态规则脚本已移除）。
+- 报告默认输出到系统临时目录下的 `jlc-eda-live/runs/`；修改前备份固定写入工程父目录的 `.jlc-eda-live-backups/<工程名>-<时间戳>`。
 
 ## 开源协议
+
 Apache License 2.0

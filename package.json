@@ -1,0 +1,8 @@
+{
+  "name": "jlc-eda-live-skill",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  }
+}
