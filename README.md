@@ -6,14 +6,15 @@
 
 ## 功能特性
 
-- **实时数据**：所有工程状态、规则结论、修改结果均来自本次运行时的嘉立创 EDA CLI 证据，不使用静态预置结果。
-- **38 条设计规则审计**：覆盖基础标注与可测性、地网络、安全容错、PCB 布局、布线、工艺可靠性与丝印等；每条规则输出 `pass` / `warning` / `error` / `blocked` / `unknown` / `not_applicable` / `manual` 明确状态。
+- **实时数据**：所有工程状态、规则结论、修改结果与回读结论均来自本次运行时的嘉立创 EDA CLI 证据，不使用静态预置结果。
+- **38 条设计规则审计**：固定输出 11 类基础规范 27 条（原理图 16 条、PCB 11 条）、扩展检查 8 条（原理图 2 条、PCB 6 条）与扩展优化 3 条（PCB），覆盖模块化分区、器件参数、防反接/电源隔离/测试点、BOM 统一、网络命名、布局、丝印、走线、45° 拐角、阻抗、差分、线宽、间距、焊盘等；其中 `pcb_silk_no_overlap` 丝印重叠检查基于实时几何覆盖证据（silkCoverage）。每条规则输出 `pass` / `warning` / `error` / `blocked` / `unknown` / `not_applicable` / `manual` 明确状态，并保留高风险人工判断边界。
 - **三种模式**：
-  - `inspect`：只读巡检 + 审计报告
-  - `modify`：备份 → 实时快照 → 白名单计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
+  - `inspect`：只读巡检 + 审计报告（不改动工程文件）
+  - `modify`：备份 → 实时快照 → 白名单修改计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
   - `apply`：校验外部计划与实时基线一致后执行
-- **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读、CLI 会话残留审计、结构化产物与 `result.json`。
-- **安全边界**：修改前强制工程级备份；任一动作、保存、回读或会话审计失败即停止并以非零退出码结束。
+- **十类受限动作**：仅允许 `sch.add_text`、`sch.add_rectangle`、`sch.update_component_attribute`、`pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`；支持 `pcb.modify_attribute` 属性/位号丝印避让移动与 `sch.add_rectangle` 原理图模块分区框，不猜测属性键、图元 ID 或坐标。
+- **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读（逐项核对动作与字段）、CLI 会话残留审计、结构化产物与 `result.json`；报告如实记录失败阶段与未取得项，DFM 等结果保留原始 `status` / `available` / `reason` 字段。
+- **安全边界**：修改前强制创建工程级备份（工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`）；任一动作、保存、回读、指纹或会话审计失败即停止后续修改并以非零退出码结束；仅关闭本 Skill 自建会话；支持 `--cli <lceda-pro.exe>` 显式指定 CLI，参数兼容 `--key value` 与 `--key=value`。
 
 ## 目录结构
 
