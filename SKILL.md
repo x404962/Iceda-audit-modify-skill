@@ -43,13 +43,13 @@ node scripts/run.js <工程.eprj3> --mode apply --plan <plan.json> --baseline <s
 1. 校验 CLI 版本和工程入口，冻结唯一报告路径。
 2. 记录修改前设计文件指纹；修改模式先创建唯一备份。
 3. 用强制新会话采集实时快照并执行 38 条规则审计。
-4. 根据当前快照生成动作白名单内的计划；`apply` 模式先校验外部计划与基线一致。
+4. 根据当前快照生成动作白名单内的计划（含 `pcb.modify_attribute` 位号丝印避让移动与 `sch.add_rectangle` 原理图模块分区矩形）；`apply` 模式先校验外部计划与基线一致。
 5. 在独立修改会话中先全量前置复核，再逐项修改和保存。
 6. 记录修改后指纹，再用另一个强制新会话采集快照并逐项回读。
 7. 审计本 Skill 创建的 CLI 会话均已关闭且无残留。
 8. 写入 Markdown 报告、结构化产物和 `result.json`。
 
-默认产物位于系统临时目录下的 `jlc-eda-live/runs/<工程名>-...`。八类允许动作、API 约束和会话归属规则见 [实时操作约束](references/live-operations.md)。
+默认产物位于系统临时目录下的 `jlc-eda-live/runs/<工程名>-...`。十类允许动作（含 `pcb.modify_attribute` 属性/位号丝印避让、`sch.add_rectangle` 模块分区框）、API 约束和会话归属规则见 [实时操作约束](references/live-operations.md)。
 
 ## 证据与报告
 
