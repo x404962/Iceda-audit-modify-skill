@@ -1,0 +1,1689 @@
+#!/usr/bin/env node
+'use strict';
+
+const path = require('path');
+const jlc = require('./jlc');
+const common = require('./common');
+
+const AUDIT_SCHEMA = 'jlc-eda-live/audit/1';
+const VALID_STATUSES = new Set([
+  'pass',
+  'warning',
+  'error',
+  'not_applicable',
+  'unknown',
+  'blocked',
+  'manual'
+]);
+const ACTION_TYPES = Object.freeze([
+  '自动检测',
+  '自动修改',
+  '需工程判断'
+]);
+
+function evidence(source, detail, data) {
+  const item = { source, detail };
+  if (data !== undefined) item.data = data;
+  return item;
+}
+
+function makeRule(input) {
+  return {
+    id: input.id,
+    category: input.category,
+    group: input.group || input.category,
+    name: input.name,
+    actionType: input.actionType,
+    severity: input.severity || 'warning',
+    status: VALID_STATUSES.has(input.status) ? input.status : 'unknown',
+    evidence: Array.isArray(input.evidence) ? input.evidence : [],
+    suggestion: input.suggestion || '',
+    metrics: input.metrics || null
+  };
+}
+
+function pageTitleValue(titleBlock, key) {
+  const entry = titleBlock && titleBlock[key];
+  if (entry && typeof entry === 'object') return common.text(entry.value);
+  return common.text(entry);
+}
+
+function componentDesignatorSet(components) {
+  return new Set((components || [])
+    .map((item) => common.text(item && (item.Designator || item.ref)))
+    .filter(Boolean));
+}
+
+function splitDesignators(value) {
+  return common.text(value)
+    .split(/[,，;；\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function bomDesignatorSet(bom) {
+  const out = new Set();
+  for (const row of bom && bom.rows || []) {
+    const values = [row.Designator, row.Designators, row['位号'], row.Reference, row.References];
+    for (const value of values) {
+      for (const ref of splitDesignators(value)) out.add(ref);
+    }
+  }
+  return out;
+}
+
+function normalizeBomRows(bom) {
+  const rows = bom && Array.isArray(bom.rows) ? bom.rows : [];
+  return rows.map((row) => {
+    const value = common.text(
+      row.Value || row.Comment || row['值'] || row['规格'] || row.ValueName
+    );
+    const footprint = common.text(
+      row.Footprint || row['封装'] || row.Package
+    );
+    const quantity = common.finite(row.Quantity || row.Qty || row['数量']) || 0;
+    const designators = splitDesignators(
+      row.Designator || row.Designators || row['位号'] || row.Reference || row.References
+    );
+    return { value, footprint, quantity, designators };
+  });
+}
+
+function netlistComponentMap(netlist) {
+  const out = new Map();
+  for (const component of netlist && netlist.components || []) {
+    const ref = common.text(component.ref);
+    if (ref) out.set(ref, component);
+  }
+  return out;
+}
+
+function canonicalNetlist(netlist) {
+  const out = {};
+  for (const [name, pins] of Object.entries(netlist && netlist.nets || {})) {
+    out[name] = (Array.isArray(pins) ? pins : [])
+      .map((pin) => String(pin))
+      .sort((a, b) => common.refKey(a).localeCompare(common.refKey(b), 'en', { numeric: true }));
+  }
+  return out;
+}
+
+function comparableNetlist(netlist) {
+  const comps = (netlist && netlist.components || [])
+    .map((component) => ({
+      ref: common.text(component.ref),
+      pins: Object.entries(component.pins || {})
+        .map(([pin, net]) => `${pin}:${common.text(net)}`)
+        .sort()
+    }))
+    .sort((a, b) => common.refKey(a.ref).localeCompare(common.refKey(b.ref), 'en', { numeric: true }));
+  const nets = canonicalNetlist(netlist);
+  return {
+    components: comps,
+    nets: Object.keys(nets).sort().map((name) => ({ name, pins: nets[name] }))
+  };
+}
+
+function estimateTextWidth(content, fontSize) {
+  const size = common.finite(fontSize) || 15;
+  let units = 0;
+  for (const character of String(content || '')) {
+    if (/[\u2e80-\u9fff\uff00-\uffef]/.test(character)) units += 1;
+    else if (/\s/.test(character)) units += 0.35;
+    else units += 0.58;
+  }
+  return units * size;
+}
+
+function textBox(item, contentKey, fallbackFontSize) {
+  const x = common.finite(item && (item.X !== undefined ? item.X : item.x));
+  const y = common.finite(item && (item.Y !== undefined ? item.Y : item.y));
+  if (x === null || y === null) return null;
+  const content = common.text(item && (item[contentKey] !== undefined ? item[contentKey] : item.Content));
+  const font = common.finite(item && (item.FontSize !== undefined ? item.FontSize : item.fontSize))
+    || fallbackFontSize;
+  const width = Math.max(12, estimateTextWidth(content, font));
+  const height = Math.max(12, font * 1.35);
+  return {
+    minX: x,
+    minY: y - height,
+    maxX: x + width,
+    maxY: y + height * 0.25,
+    width,
+    height
+  };
+}
+
+function segmentIntersectsRect(x1, y1, x2, y2, rect) {
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+  return !(maxX < rect.minX || minX > rect.maxX || maxY < rect.minY || minY > rect.maxY);
+}
+
+function wireSegment(wire) {
+  const line = wire && wire.Line;
+  if (!Array.isArray(line) || line.length < 4) return null;
+  const x1 = common.finite(line[0]);
+  const y1 = common.finite(line[1]);
+  const x2 = common.finite(line[2]);
+  const y2 = common.finite(line[3]);
+  if ([x1, y1, x2, y2].includes(null)) return null;
+  return { x1, y1, x2, y2 };
+}
+
+function orientation(ax, ay, bx, by, cx, cy) {
+  const value = (by - ay) * (cx - bx) - (bx - ax) * (cy - by);
+  if (Math.abs(value) < 1e-6) return 0;
+  return value > 0 ? 1 : 2;
+}
+
+function segmentsIntersect(a, b) {
+  const o1 = orientation(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1);
+  const o2 = orientation(a.x1, a.y1, a.x2, a.y2, b.x2, b.y2);
+  const o3 = orientation(b.x1, b.y1, b.x2, b.y2, a.x1, a.y1);
+  const o4 = orientation(b.x1, b.y1, b.x2, b.y2, a.x2, a.y2);
+  if (o1 !== o2 && o3 !== o4) return true;
+  return false;
+}
+
+function countSchematicCrossings(wires) {
+  const segmentWires = (wires || [])
+    .map((wire) => ({ wire, segment: wireSegment(wire) }))
+    .filter((item) => item.segment);
+  let crossings = 0;
+  for (let i = 0; i < segmentWires.length; i += 1) {
+    for (let j = i + 1; j < segmentWires.length; j += 1) {
+      const a = segmentWires[i];
+      const b = segmentWires[j];
+      if (common.text(a.wire.Net) && common.text(a.wire.Net) === common.text(b.wire.Net)) continue;
+      if (segmentsIntersect(a.segment, b.segment)) crossings += 1;
+    }
+  }
+  return crossings;
+}
+
+function componentProperty(component, key) {
+  return common.text(component && component.OtherProperty && component.OtherProperty[key]);
+}
+
+function componentHasAnyProperty(component, keys) {
+  const props = component && component.OtherProperty || {};
+  const normalized = new Map(
+    Object.entries(props).map(([key, value]) => [
+      key.toLowerCase().replace(/[\s_()\-]+/g, ''),
+      common.text(value)
+    ])
+  );
+  return keys.some((key) => {
+    const value = normalized.get(key.toLowerCase().replace(/[\s_()\-]+/g, ''));
+    return Boolean(value);
+  });
+}
+
+function pinNetSet(netlist, designator) {
+  const component = netlistComponentMap(netlist).get(designator);
+  return new Set(Object.values(component && component.pins || {}).map(common.text).filter(Boolean));
+}
+
+function looksLikePowerInputConnector(component, netlist) {
+  const text = [
+    component && component.Designator,
+    component && component.Name,
+    component && component.Component && component.Component.name,
+    component && component.Symbol && component.Symbol.name,
+    component && component.Footprint && component.Footprint.name
+  ].map(common.text).join(' ');
+  const nets = pinNetSet(netlist, component && component.Designator);
+  const isConnector = /(^J|CONN|USB|TYPE-?C|HEADER|TERMINAL|PH2|接插件|接口)/i.test(text);
+  const hasExternalPower = [...nets].some((net) => /^(VBUS|VIN|DCIN|USB_?5V|\+5V)$/i.test(net));
+  return isConnector && hasExternalPower;
+}
+
+function protectionDeviceCandidates(components) {
+  return (components || []).filter((component) => {
+    const description = [
+      component && component.Designator,
+      component && component.Name,
+      component && component.Component && component.Component.name,
+      componentProperty(component, 'Description'),
+      componentProperty(component, 'LCSC Part Name')
+    ].map(common.text).join(' ');
+    if (/^LED/i.test(common.text(component && component.Designator))) return false;
+    return /(TVS|ESD|保险丝|自恢复|FUSE|SCHOTTKY|肖特基|MOSFET|PMOS|NMOS|防反接)/i.test(description);
+  });
+}
+
+function normalizeAngle(angle) {
+  if (angle === null || !Number.isFinite(angle)) return null;
+  return angle;
+}
+
+function analyzeBends(lines) {
+  const endpointMap = new Map();
+  for (const line of lines || []) {
+    const layer = common.finite(line && line.Layer);
+    const net = common.text(line && line.Net);
+    const startX = common.finite(line && line.StartX);
+    const startY = common.finite(line && line.StartY);
+    const endX = common.finite(line && line.EndX);
+    const endY = common.finite(line && line.EndY);
+    if (layer === null || [startX, startY, endX, endY].includes(null)) continue;
+    const add = (x, y, otherX, otherY) => {
+      const key = `${layer}|${net}|${x.toFixed(3)}|${y.toFixed(3)}`;
+      if (!endpointMap.has(key)) endpointMap.set(key, []);
+      endpointMap.get(key).push({ x, y, otherX, otherY, line });
+    };
+    add(startX, startY, endX, endY);
+    add(endX, endY, startX, startY);
+  }
+
+  const counts = { bends: 0, acute: 0, right: 0, diagonal45: 0, straight: 0, oblique: 0 };
+  const acuteSamples = [];
+  const obliqueSamples = [];
+  for (const entries of endpointMap.values()) {
+    if (entries.length < 2) continue;
+    for (let i = 0; i < entries.length; i += 1) {
+      for (let j = i + 1; j < entries.length; j += 1) {
+        const a = entries[i];
+        const b = entries[j];
+        const angle = normalizeAngle(common.bendAngleDegrees(
+          a.otherX, a.otherY, a.x, a.y, b.otherX, b.otherY
+        ));
+        if (angle === null) continue;
+        counts.bends += 1;
+        if (Math.abs(angle - 180) <= 10) {
+          counts.straight += 1;
+        } else if (Math.abs(angle - 135) <= 12) {
+          counts.diagonal45 += 1;
+        } else if (Math.abs(angle - 90) <= 10) {
+          counts.right += 1;
+        } else if (angle < 75) {
+          counts.acute += 1;
+          if (acuteSamples.length < 8) {
+            acuteSamples.push({
+              x: common.round(a.x),
+              y: common.round(a.y),
+              layer: common.finite(a.line.Layer),
+              net: common.text(a.line.Net),
+              angle: common.round(angle, 1),
+              primitiveIds: [
+                common.text(a.line.PrimitiveId),
+                common.text(b.line.PrimitiveId)
+              ]
+            });
+          }
+        } else {
+          counts.oblique += 1;
+          if (obliqueSamples.length < 8) {
+            obliqueSamples.push({
+              x: common.round(a.x),
+              y: common.round(a.y),
+              layer: common.finite(a.line.Layer),
+              net: common.text(a.line.Net),
+              angle: common.round(angle, 1)
+            });
+          }
+        }
+      }
+    }
+  }
+  return { counts, acuteSamples, obliqueSamples };
+}
+
+function padShapeSize(pad) {
+  const shape = Array.isArray(pad && pad.Pad) ? pad.Pad : [];
+  const width = common.finite(shape[1]);
+  const height = common.finite(shape[2]);
+  return {
+    width: width === null ? null : Math.abs(width),
+    height: height === null ? null : Math.abs(height)
+  };
+}
+
+function holeSize(pad) {
+  const hole = pad && pad.Hole;
+  if (hole === null || hole === undefined) return null;
+  if (Array.isArray(hole)) {
+    const values = hole.slice(1).map(common.finite).filter((value) => value !== null).map(Math.abs);
+    return values.length ? Math.max(...values) : null;
+  }
+  const value = common.finite(hole);
+  return value === null ? null : Math.abs(value);
+}
+
+function padAnnularRing(pad) {
+  const size = padShapeSize(pad);
+  if (size.width === null || size.height === null) return null;
+  const hole = pad && pad.Hole;
+  if (hole === null || hole === undefined) return null;
+
+  const padRotation = (common.finite(pad.Rotation) ?? 0) * Math.PI / 180;
+  const holeRotation = (common.finite(pad.HoleRotation) ?? 0) * Math.PI / 180;
+  const outerWidth = Math.abs(Math.cos(padRotation)) * size.width
+    + Math.abs(Math.sin(padRotation)) * size.height;
+  const outerHeight = Math.abs(Math.sin(padRotation)) * size.width
+    + Math.abs(Math.cos(padRotation)) * size.height;
+
+  let holeWidth;
+  let holeHeight;
+  if (Array.isArray(hole)) {
+    const type = common.text(hole[0]).toUpperCase();
+    const diameter = Math.abs(common.finite(hole[1]) ?? NaN);
+    if (!Number.isFinite(diameter)) return null;
+    if (type === 'SLOT') {
+      const length = Math.abs(common.finite(hole[2]) ?? diameter);
+      const slotLength = Math.max(diameter, length);
+      // SLOT 的 length 默认沿 X 轴，再应用 HoleRotation；不旋转时按最大孔径处理。
+      holeWidth = Math.abs(Math.cos(holeRotation)) * slotLength
+        + Math.abs(Math.sin(holeRotation)) * diameter;
+      holeHeight = Math.abs(Math.sin(holeRotation)) * slotLength
+        + Math.abs(Math.cos(holeRotation)) * diameter;
+    } else {
+      holeWidth = diameter;
+      holeHeight = diameter;
+    }
+  } else {
+    const diameter = Math.abs(common.finite(hole) ?? NaN);
+    if (!Number.isFinite(diameter)) return null;
+    holeWidth = diameter;
+    holeHeight = diameter;
+  }
+
+  const offsetX = Math.abs(common.finite(pad.HoleOffsetX) ?? 0);
+  const offsetY = Math.abs(common.finite(pad.HoleOffsetY) ?? 0);
+  return Math.min(
+    (outerWidth - holeWidth) / 2 - offsetX,
+    (outerHeight - holeHeight) / 2 - offsetY
+  );
+}
+
+function padCenter(pad) {
+  const x = common.finite(pad && pad.X);
+  const y = common.finite(pad && pad.Y);
+  return x === null || y === null ? null : { x, y };
+}
+
+function padsOfComponent(pcb, component) {
+  const id = common.text(component && component.PrimitiveId);
+  if (!id) return [];
+  return (pcb.pads || []).filter((pad) => common.text(pad && pad.PrimitiveId).startsWith(id));
+}
+
+function nearestDistance(a, b) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return Math.hypot(dx, dy);
+}
+
+function capDecouplingDistances(snapshot) {
+  const schematic = snapshot.schematic || {};
+  const pcb = snapshot.pcb || {};
+  const netlist = schematic.netlist || {};
+  const icComponents = pcb.components.filter((component) => /^U\d+/i.test(common.text(component.Designator)));
+  const caps = pcb.components.filter((component) => /^C\d+/i.test(common.text(component.Designator)));
+  const componentMap = netlistComponentMap(netlist);
+  const measured = [];
+  for (const cap of caps) {
+    const ref = common.text(cap.Designator);
+    const sample = componentMap.get(ref);
+    const nets = new Set(Object.values(sample && sample.pins || {}).map(common.text));
+    if (![...nets].some((net) => /^(VCC|VDD|VBUS|BAT\+|VIN)$/i.test(net))) continue;
+    const capPoint = { x: common.finite(cap.X), y: common.finite(cap.Y) };
+    if (capPoint.x === null || capPoint.y === null) continue;
+    let nearest = null;
+    for (const ic of icComponents) {
+      const icPoint = { x: common.finite(ic.X), y: common.finite(ic.Y) };
+      if (icPoint.x === null || icPoint.y === null) continue;
+      const distance = nearestDistance(capPoint, icPoint);
+      if (!nearest || distance < nearest.distance) {
+        nearest = { ic: common.text(ic.Designator), distance: common.round(distance, 1) };
+      }
+    }
+    if (nearest) measured.push({ ref, ...nearest });
+  }
+  measured.sort((a, b) => b.distance - a.distance);
+  return measured;
+}
+
+function compareNetlists(schematicNetlist, pcbNetlist) {
+  const left = comparableNetlist(schematicNetlist);
+  const right = comparableNetlist(pcbNetlist);
+  const leftText = JSON.stringify(left);
+  const rightText = JSON.stringify(right);
+  const leftRefs = new Set(left.components.map((item) => item.ref));
+  const rightRefs = new Set(right.components.map((item) => item.ref));
+  const missingInPcb = [...leftRefs].filter((ref) => !rightRefs.has(ref));
+  const extraInPcb = [...rightRefs].filter((ref) => !leftRefs.has(ref));
+  const leftNets = new Map(left.nets.map((item) => [item.name, item.pins.join(',')]));
+  const rightNets = new Map(right.nets.map((item) => [item.name, item.pins.join(',')]));
+  const netNames = new Set([...leftNets.keys(), ...rightNets.keys()]);
+  const differingNets = [];
+  for (const name of [...netNames].sort()) {
+    if (leftNets.get(name) !== rightNets.get(name)) {
+      differingNets.push({
+        name,
+        schematicPins: leftNets.get(name) || null,
+        pcbPins: rightNets.get(name) || null
+      });
+    }
+  }
+  return {
+    equal: leftText === rightText,
+    missingInPcb,
+    extraInPcb,
+    differingNets
+  };
+}
+
+function auditSnapshot(snapshot) {
+  if (!snapshot || snapshot.schema !== 'jlc-eda-live/snapshot/1') {
+    throw new Error('审计输入不是 jlc-eda-live/snapshot/1 快照');
+  }
+  const sch = snapshot.schematic || {};
+  const pcb = snapshot.pcb || {};
+  const pages = sch.pages || [];
+  const components = sch.components || [];
+  const wires = sch.wires || [];
+  const texts = sch.texts || [];
+  const erc = sch.erc || {};
+  const drc = pcb.drc || {};
+  const dfm = pcb.dfm || {};
+  const ratlines = pcb.ratlines || {};
+  const netlist = sch.netlist || {};
+  const pcbNetlist = pcb.netlist || {};
+  const bom = sch.bom || {};
+  const pcbBom = pcb.bom || {};
+  const titleBlock = pages[0] && pages[0].titleBlockData || {};
+  const rules = [];
+
+  const moduleLabels = texts.filter((item) => /◆|模块|区域|说明[:：]/u.test(common.text(item.Content)));
+  rules.push(makeRule({
+    id: 'sch_modular_zone',
+    category: '图纸标注与可读性',
+    group: '11类基础规范',
+    name: '模块化分区标注',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: 'manual',
+    evidence: [
+      evidence('schematic.texts', `实时读取到 ${texts.length} 条图面文本，其中疑似模块/说明标题 ${moduleLabels.length} 条。`, {
+        textCount: texts.length,
+        moduleLabels: moduleLabels.map((item) => common.text(item.Content)).slice(0, 12)
+      })
+    ],
+    suggestion: '人工确认电源、充电、保护、振荡和指示灯各功能区边界清楚；Skill 不凭文本数量推断语义完整性。',
+    metrics: { textCount: texts.length, moduleLabelCount: moduleLabels.length }
+  }));
+
+  const paramProblems = [];
+  const checkedParamRefs = [];
+  for (const component of components) {
+    const ref = common.text(component.Designator);
+    if (/^R\d+/i.test(ref)) {
+      const missing = ['Value', 'Tolerance', 'Power(Watts)']
+        .filter((key) => !componentProperty(component, key));
+      checkedParamRefs.push(ref);
+      if (missing.length) paramProblems.push({ ref, missing });
+    } else if (/^C\d+/i.test(ref)) {
+      const missing = ['Value', 'Tolerance', 'Voltage Rating', 'Temperature Coefficient']
+        .filter((key) => !componentProperty(component, key));
+      checkedParamRefs.push(ref);
+      if (missing.length) paramProblems.push({ ref, missing });
+    } else if (/^L\d+/i.test(ref)) {
+      const missing = [];
+      if (!componentHasAnyProperty(component, ['Value', 'Inductance', '电感量'])) {
+        missing.push('电感量(Value/Inductance)');
+      }
+      if (!componentHasAnyProperty(component, [
+        'Saturation Current',
+        'Saturation current',
+        'Isat',
+        '饱和电流'
+      ])) {
+        missing.push('饱和电流(Isat/Saturation Current)');
+      }
+      checkedParamRefs.push(ref);
+      if (missing.length) paramProblems.push({ ref, missing });
+    } else if (/^FB\d+/i.test(ref)) {
+      const missing = [];
+      if (!componentHasAnyProperty(component, [
+        'Impedance',
+        'Impedance@100MHz',
+        'Rated Impedance',
+        '额定阻抗',
+        '阻抗'
+      ])) {
+        missing.push('磁珠阻抗(Impedance/Rated Impedance)');
+      }
+      if (!componentHasAnyProperty(component, [
+        'Rated Current',
+        'Current Rating',
+        'Irated',
+        '额定电流'
+      ])) {
+        missing.push('额定电流(Rated Current/Current Rating)');
+      }
+      checkedParamRefs.push(ref);
+      if (missing.length) paramProblems.push({ ref, missing });
+    }
+  }
+  rules.push(makeRule({
+    id: 'sch_component_param_full',
+    category: '图纸标注与可读性',
+    group: '11类基础规范',
+    name: '阻容感与磁珠电气参数完整',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: paramProblems.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.components', `检查 ${checkedParamRefs.length} 个 R/C/L/FB 器件的参数属性，缺失或未识别 ${paramProblems.length} 个。`, {
+        checkedDesignators: checkedParamRefs,
+        incomplete: paramProblems.slice(0, 30),
+        incompleteCount: paramProblems.length
+      })
+    ],
+    suggestion: paramProblems.length
+      ? '补齐电阻/电容的数值、精度、功率或耐压与材质，以及电感饱和电流、磁珠阻抗和额定电流后再确认 BOM。'
+      : 'R/C/L/FB 参数齐全；量产前仍需结合具体料号复核额定值余量。',
+    metrics: { checkedCount: checkedParamRefs.length, incompleteCount: paramProblems.length }
+  }));
+
+  const crossings = countSchematicCrossings(wires);
+  rules.push(makeRule({
+    id: 'sch_layout_readable',
+    category: '图纸标注与可读性',
+    group: '11类基础规范',
+    name: '原理图布局简洁易读',
+    actionType: '需工程判断',
+    severity: 'info',
+    status: 'manual',
+    evidence: [
+      evidence('schematic.geometry', `实时读取 ${components.length} 个器件、${wires.length} 条导线；几何检测到 ${crossings} 处不同网络线段交叉。`, {
+        componentCount: components.length,
+        wireCount: wires.length,
+        differentNetCrossings: crossings
+      })
+    ],
+    suggestion: '人工检查信号流向和跨页可读性；几何交叉数仅作定位线索，不替代设计师判断。',
+    metrics: { differentNetCrossings: crossings }
+  }));
+
+  const externalPowerConnectors = components.filter((component) => looksLikePowerInputConnector(component, netlist));
+  const protectionCandidates = protectionDeviceCandidates(components);
+  rules.push(makeRule({
+    id: 'sch_reverse_protect',
+    category: '安全容错与信号完整性',
+    group: '11类基础规范',
+    name: '外部电源接口防反接与限流保护',
+    actionType: '需工程判断',
+    severity: 'error',
+    status: externalPowerConnectors.length === 0
+      ? 'not_applicable'
+      : protectionCandidates.length
+        ? 'manual'
+        : 'warning',
+    evidence: [
+      evidence('schematic.components+netlist', `识别到 ${externalPowerConnectors.length} 个外部电源连接器，未排除 LED 后识别到 ${protectionCandidates.length} 个保护器件候选。`, {
+        connectors: externalPowerConnectors.map((item) => ({
+          designator: common.text(item.Designator),
+          name: common.text(item.Name),
+          powerNets: [...pinNetSet(netlist, item.Designator)].filter((net) => /POWER|VBUS|VIN|5V/i.test(net))
+        })),
+        protectionCandidates: protectionCandidates.map((item) => common.text(item.Designator))
+      })
+    ],
+    suggestion: externalPowerConnectors.length === 0
+      ? '未发现外部电源输入连接器。'
+      : protectionCandidates.length
+        ? '核对保护器件是否确实串/并在外部电源入口，并验证反接、浪涌和过流能力。'
+        : '未发现明确的 TVS/ESD、保险丝、防反接二极管或 MOSFET 候选；请结合接口规范评估后由工程师决定是否改拓扑。',
+    metrics: {
+      externalPowerConnectorCount: externalPowerConnectors.length,
+      protectionCandidateCount: protectionCandidates.length
+    }
+  }));
+
+  const powerIsolationCandidates = components.filter((component) => {
+    const props = component.OtherProperty || {};
+    const desc = [
+      component.Name,
+      props.Value,
+      props.Description,
+      props['LCSC Part Name']
+    ].map(common.text).join(' ');
+    return /(^FB\d*|磁珠|ferrite|0[ΩR]|0欧|zero ohm)/i.test(desc)
+      || /^FB\d+/i.test(common.text(component.Designator));
+  });
+  rules.push(makeRule({
+    id: 'sch_power_isolation',
+    category: '可测试性与维修',
+    group: '11类基础规范',
+    name: '电源支路预留隔离测试点',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: powerIsolationCandidates.length ? 'manual' : 'warning',
+    evidence: [
+      evidence('schematic.components', `识别到 ${powerIsolationCandidates.length} 个磁珠或 0Ω 隔离器件候选。`, {
+        candidates: powerIsolationCandidates.map((item) => common.text(item.Designator))
+      })
+    ],
+    suggestion: powerIsolationCandidates.length
+      ? '确认隔离器件的额定电流与测试可达性；修改电源拓扑前必须人工复核。'
+      : '各电源支路可能需要 0Ω 电阻、磁珠或明确测试点，便于分路断电与测流；是否加入由工程师决定。',
+    metrics: { isolationCandidateCount: powerIsolationCandidates.length }
+  }));
+
+  const testPointCandidates = components.filter((component) => {
+    const text = [
+      component.Designator,
+      component.Name,
+      component.Component && component.Component.name,
+      componentProperty(component, 'LCSC Part Name')
+    ].map(common.text).join(' ');
+    return /^TP\d*/i.test(common.text(component.Designator)) || /(TEST\s*POINT|测试点)/i.test(text);
+  });
+  rules.push(makeRule({
+    id: 'sch_test_point',
+    category: '可测试性与维修',
+    group: '11类基础规范',
+    name: '关键电源与信号测试点',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: testPointCandidates.length ? 'manual' : 'warning',
+    evidence: [
+      evidence('schematic.components', `实时读取到 ${testPointCandidates.length} 个测试点器件候选。`, {
+        testPoints: testPointCandidates.map((item) => common.text(item.Designator))
+      })
+    ],
+    suggestion: testPointCandidates.length
+      ? '核对测试点是否覆盖关键电源、复位、时钟/振荡与难测信号，并检查 PCB 可接触性。'
+      : '未发现专用测试点器件；建议工程评估关键电源和难测信号的可测性。',
+    metrics: { testPointCount: testPointCandidates.length }
+  }));
+
+  const floatingRule = erc.violations && erc.violations.find((item) => item.rule === 'CHECKFLOATPIN');
+  const floatingPins = floatingRule ? floatingRule.primitives || [] : [];
+  rules.push(makeRule({
+    id: 'sch_unused_pin_mark',
+    category: '可测试性与维修',
+    group: '11类基础规范',
+    name: '闲置引脚处理标记',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: erc.status === 'blocked' || erc.status === 'unknown'
+      ? 'unknown'
+      : floatingPins.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.erc', `ERC 状态 ${erc.status || 'unknown'}；CHECKFLOATPIN 命中 ${floatingPins.length} 个引脚。`, {
+        ercStatus: erc.status || 'unknown',
+        floatingPins: floatingPins.map((item) => ({
+          designator: common.text(item.designator),
+          pin: common.text(item.name),
+          primitiveId: common.text(item.id)
+        }))
+      })
+    ],
+    suggestion: floatingPins.length
+      ? '明确每个悬空引脚是允许悬空、上拉、下拉还是接地；Skill 不会在缺少器件语义时自动改线。'
+      : '未发现 ERC 悬空引脚告警。',
+    metrics: { floatingPinCount: floatingPins.length }
+  }));
+
+  const bomRows = normalizeBomRows(bom);
+  const byFootprint = new Map();
+  for (const row of bomRows) {
+    if (!row.footprint || !row.value) continue;
+    if (!byFootprint.has(row.footprint)) byFootprint.set(row.footprint, new Set());
+    byFootprint.get(row.footprint).add(row.value);
+  }
+  const nonUniform = [...byFootprint.entries()]
+    .filter(([, values]) => values.size > 3)
+    .map(([footprint, values]) => ({ footprint, values: [...values] }));
+  rules.push(makeRule({
+    id: 'sch_bom_unify',
+    category: '物料与生产优化',
+    group: '11类基础规范',
+    name: '阻容规格统一并简化 BOM',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: !bom.ok ? (bom.status === 'blocked' ? 'blocked' : 'unknown') : nonUniform.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.bom', `BOM 共 ${bom.rowCount || 0} 行；按封装聚合后，有 ${nonUniform.length} 个封装超过 3 种规格。`, {
+        rowCount: bom.rowCount || 0,
+        footprints: [...byFootprint.entries()].map(([footprint, values]) => ({
+          footprint,
+          distinctValues: values.size,
+          values: [...values]
+        })),
+        nonUniform
+      })
+    ],
+    suggestion: nonUniform.length
+      ? '在不影响精度、耐压和时序的前提下合并相近阻容规格；是否替换料号需工程确认。'
+      : '当前 BOM 规格集中度可接受。',
+    metrics: { footprintCount: byFootprint.size, nonUniformFootprintCount: nonUniform.length }
+  }));
+
+  const ioReserve = components.filter((component) => /(CONN|HEADER|USB|接口|接插件|扩展|IO)/i.test([
+    component.Designator,
+    component.Name,
+    component.Component && component.Component.name
+  ].map(common.text).join(' ')));
+  rules.push(makeRule({
+    id: 'sch_io_reserve',
+    category: '物料与生产优化',
+    group: '11类基础规范',
+    name: 'IO 接口与兼容电路预留',
+    actionType: '需工程判断',
+    severity: 'info',
+    status: 'manual',
+    evidence: [
+      evidence('schematic.components', `识别到 ${ioReserve.length} 个接口/连接器类器件，无法仅凭网表判断产品迭代需求。`, {
+        connectors: ioReserve.map((item) => common.text(item.Designator))
+      })
+    ],
+    suggestion: '按产品迭代计划评估是否预留调试 UART/SWD、跳线或兼容封装。',
+    metrics: { connectorCandidateCount: ioReserve.length }
+  }));
+
+  const groundNets = Object.keys(netlist.nets || {}).filter((name) => /GND|地/i.test(name));
+  rules.push(makeRule({
+    id: 'sch_ground_split',
+    category: '电源地与网络命名',
+    group: '11类基础规范',
+    name: '数字地/模拟地与共地策略',
+    actionType: '需工程判断',
+    severity: 'error',
+    status: groundNets.length ? 'manual' : 'unknown',
+    evidence: [
+      evidence('schematic.netlist', `网表共 ${Object.keys(netlist.nets || {}).length} 个网络，识别到地网络：${groundNets.join('、') || '无'}。`, {
+        groundNets
+      })
+    ],
+    suggestion: '确认当前混合信号接地策略是否满足低噪声与回流要求；单点共地或分割地属于拓扑修改，必须人工决策。',
+    metrics: { groundNetCount: groundNets.length }
+  }));
+
+  const allNets = Object.keys(netlist.nets || {});
+  const namingProblems = allNets.filter((name) => {
+    if (/[/\\]/.test(name)) return true;
+    if (/^(VCC|VDD|VBUS|GND|AGND|DGND|VIN|\+?\d+V)$/i.test(name)) return false;
+    if (/^[a-z][a-z0-9_-]*$/.test(name)) return true;
+    return false;
+  });
+  rules.push(makeRule({
+    id: 'sch_net_naming',
+    category: '电源地与网络命名',
+    group: '11类基础规范',
+    name: '网络命名标准化',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: !netlist.ok ? 'unknown' : namingProblems.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.netlist', `检查 ${allNets.length} 个网络名，命中 ${namingProblems.length} 个可疑命名。`, {
+        suspicious: namingProblems.slice(0, 50),
+        activeLowNets: allNets.filter((name) => name.endsWith('#')).sort()
+      })
+    ],
+    suggestion: namingProblems.length
+      ? '统一使用大写电源/地网络、模块前缀和低有效信号后缀；自动重命名会改变网表，不建议在已布线工程中盲改。'
+      : '网络名符合当前标准化规则。',
+    metrics: { netCount: allNets.length, suspiciousCount: namingProblems.length }
+  }));
+
+  const directionTexts = texts.filter((item) => /(输入|输出|→|<-|->|IN[:：]|OUT[:：])/iu.test(common.text(item.Content)));
+  rules.push(makeRule({
+    id: 'sch_analog_direction',
+    category: '安全容错与信号完整性',
+    group: '11类基础规范',
+    name: '模拟链路信号流向标注',
+    actionType: '需工程判断',
+    severity: 'info',
+    status: 'manual',
+    evidence: [
+      evidence('schematic.texts', `实时读取到 ${directionTexts.length} 条可能包含流向信息的图面文本。`, {
+        directionTexts: directionTexts.map((item) => common.text(item.Content)).slice(0, 12)
+      })
+    ],
+    suggestion: '人工确认模拟链路的方向、关键节点和反馈路径是否清晰。',
+    metrics: { directionTextCount: directionTexts.length }
+  }));
+
+  const differentialNets = allNets.filter((name) =>
+    /(?:^|[_\-\s])(D\+|D-|DP|DN|P|N)(?:$|[_\-\s])/i.test(name)
+    || /(?:USB|HDMI|LVDS|ETH|CAN).*(?:_P|_N|\+|-$)/i.test(name)
+  );
+  rules.push(makeRule({
+    id: 'sch_diff_constraint',
+    category: '安全容错与信号完整性',
+    group: '11类基础规范',
+    name: '高速差分线约束标注',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: differentialNets.length ? 'manual' : 'not_applicable',
+    evidence: [
+      evidence('schematic.netlist', `疑似差分网络 ${differentialNets.length} 对/条：${differentialNets.join('、') || '无'}。`, {
+        differentialNets
+      })
+    ],
+    suggestion: differentialNets.length
+      ? '为差分对补充阻抗、间距、等长容差并同步到 PCB 规则。'
+      : '当前网表未识别到高速差分信号，无需强制添加差分约束。',
+    metrics: { differentialNetCount: differentialNets.length }
+  }));
+
+  const versionTexts = texts.filter((item) => /(版本|修订|变更|REVISION|\bREV\b|V\d+\.\d+)/i.test(common.text(item.Content)));
+  rules.push(makeRule({
+    id: 'sch_version_log',
+    category: '版本追溯与文档',
+    group: '11类基础规范',
+    name: '参数与设计修改版本记录',
+    actionType: '自动修改',
+    severity: 'info',
+    status: versionTexts.length ? 'pass' : 'warning',
+    evidence: [
+      evidence('schematic.texts+titleBlock', `图面版本/修订文本 ${versionTexts.length} 条；标题栏 Version=${pageTitleValue(titleBlock, 'Version') || '空'}，更新日期=${pageTitleValue(titleBlock, '@Update Date') || '空'}。`, {
+        versionTexts: versionTexts.map((item) => common.text(item.Content)),
+        titleVersion: pageTitleValue(titleBlock, 'Version') || null,
+        titleUpdateDate: pageTitleValue(titleBlock, '@Update Date') || null
+      })
+    ],
+    suggestion: versionTexts.length
+      ? '保持版本记录与实际改动一致。'
+      : '默认自动修改流程会在图页空闲区追加带日期的修订说明，不触碰电气连线。',
+    metrics: { versionTextCount: versionTexts.length }
+  }));
+
+  const titleKeys = [
+    '@Project Name',
+    'Version',
+    '@Update Date',
+    'Drawed',
+    'Reviewed',
+    '@Page No',
+    '@Page Count'
+  ];
+  const titleValues = Object.fromEntries(titleKeys.map((key) => [key, pageTitleValue(titleBlock, key) || null]));
+  const missingTitle = titleKeys.filter((key) => !titleValues[key]);
+  const pendingReview = /待.*复核|TODO|TBD|未审/i.test(titleValues.Reviewed || '');
+  rules.push(makeRule({
+    id: 'sch_title_info',
+    category: '版本追溯与文档',
+    group: '11类基础规范',
+    name: '图纸标题栏信息规范化',
+    actionType: '自动检测',
+    severity: 'info',
+    status: missingTitle.length ? 'warning' : pendingReview ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.pages.titleBlockData', `标题栏必填字段缺失 ${missingTitle.length} 个；Reviewed=${titleValues.Reviewed || '空'}。`, {
+        values: titleValues,
+        missing: missingTitle
+      })
+    ],
+    suggestion: missingTitle.length
+      ? '补齐标题栏字段；自动流程不会替用户伪造审核人。'
+      : pendingReview
+        ? '标题栏信息完整，但审核状态仍为待人工复核。'
+        : '标题栏信息完整。',
+    metrics: { missingTitleCount: missingTitle.length, pendingReview }
+  }));
+
+  const ercCounts = erc.counts || {};
+  const ercErrors = (ercCounts.fatalError || 0) + (ercCounts.error || 0);
+  rules.push(makeRule({
+    id: 'sch_erc',
+    category: '原理图快速验证',
+    group: '扩展检查',
+    name: '原理图 ERC 实时检查',
+    actionType: '自动检测',
+    severity: 'error',
+    status: erc.status === 'blocked' || erc.status === 'unknown'
+      ? 'unknown'
+      : ercErrors > 0
+        ? 'error'
+        : (ercCounts.warn || 0) > 0 ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.erc', `ERC 状态 ${erc.status || 'unknown'}：fatal=${ercCounts.fatalError ?? '未知'}，error=${ercCounts.error ?? '未知'}，warn=${ercCounts.warn ?? '未知'}。`, {
+        counts: ercCounts,
+        violations: (erc.violations || []).slice(0, 20)
+      })
+    ],
+    suggestion: ercErrors > 0
+      ? '先修复 ERC error 再继续自动修改。'
+      : (ercCounts.warn || 0) > 0
+        ? '逐条确认 ERC warning 是否为设计意图。'
+        : 'ERC 无错误与告警。',
+    metrics: { counts: ercCounts }
+  }));
+
+  const schRefs = componentDesignatorSet(netlist.components || []);
+  const schBomRefs = bomDesignatorSet(bom);
+  const missingBom = [...schRefs].filter((ref) => !schBomRefs.has(ref));
+  const extraBom = [...schBomRefs].filter((ref) => !schRefs.has(ref));
+  rules.push(makeRule({
+    id: 'sch_bom_coverage',
+    category: '物料与生产优化',
+    group: '扩展检查',
+    name: '原理图 BOM 覆盖完整',
+    actionType: '自动检测',
+    severity: 'error',
+    status: !bom.ok || !netlist.ok ? 'unknown' : (missingBom.length || extraBom.length) ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.bom+netlist', `网表 ${schRefs.size} 个器件，BOM 位号 ${schBomRefs.size} 个；BOM 缺失 ${missingBom.length} 个，额外 ${extraBom.length} 个。`, {
+        netlistComponentCount: schRefs.size,
+        bomDesignatorCount: schBomRefs.size,
+        missingInBom: missingBom,
+        extraInBom: extraBom
+      })
+    ],
+    suggestion: missingBom.length || extraBom.length
+      ? '核对 AddIntoBom 与 BOM 位号一致性。'
+      : '原理图 BOM 与网表器件位号一致。',
+    metrics: { missingCount: missingBom.length, extraCount: extraBom.length }
+  }));
+
+  rules.push(makeRule({
+    id: 'sch_quick_verify',
+    category: '原理图快速验证',
+    group: '11类基础规范',
+    name: '整体运行可行性快速核验',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: erc.status === 'blocked' || erc.status === 'unknown'
+      ? 'unknown'
+      : ercErrors > 0 ? 'error' : (ercCounts.warn || 0) > 0 ? 'warning' : 'pass',
+    evidence: [
+      evidence('schematic.erc+netlist', `网表包含 ${netlist.stats && netlist.stats.components || 0} 个器件、${netlist.stats && netlist.stats.nets || 0} 个网络；ERC error=${ercCounts.error ?? '未知'}，warn=${ercCounts.warn ?? '未知'}，当前快照不能替代上电、波形与热验证。`, {
+        netlistStats: netlist.stats || null,
+        ercCounts
+      })
+    ],
+    suggestion: '在物理样机上验证供电、阈值、振荡频率、LED 电流与温升；依据实时数据判断，不预设电路一定正确。',
+    metrics: { ercCounts, netlistStats: netlist.stats || null }
+  }));
+
+  const decouplingDistances = capDecouplingDistances(snapshot);
+  const farthestDecoupling = decouplingDistances[0] || null;
+  rules.push(makeRule({
+    id: 'pcb_placement_rational',
+    category: 'PCB 布局与丝印',
+    group: '11类基础规范',
+    name: '器件布局与去耦就近',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: 'manual',
+    evidence: [
+      evidence('pcb.components+netlist', `计算到最近 IC 的电源去耦电容 ${decouplingDistances.length} 个，最远距离 ${farthestDecoupling ? `${farthestDecoupling.ref}→${farthestDecoupling.ic}=${farthestDecoupling.distance}` : '未知'}。`, {
+        distances: decouplingDistances.slice(0, 20)
+      })
+    ],
+    suggestion: '人工确认每个电源引脚的去耦回路、功能区块和接口靠边布局；单位面积间距仅作定位线索。',
+    metrics: { decouplingCount: decouplingDistances.length, farthest: farthestDecoupling }
+  }));
+
+  const stringBoxes = (pcb.strings || []).map((item) => ({
+    item,
+    box: textBox(item, 'Text', 45)
+  })).filter((item) => item.box);
+  let boardStringOverlaps = 0;
+  for (let i = 0; i < stringBoxes.length; i += 1) {
+    for (let j = i + 1; j < stringBoxes.length; j += 1) {
+      if (common.rectIntersects(stringBoxes[i].box, stringBoxes[j].box)) boardStringOverlaps += 1;
+    }
+    for (const pad of pcb.pads || []) {
+      const center = padCenter(pad);
+      if (!center) continue;
+      const size = padShapeSize(pad);
+      if (size.width === null || size.height === null) continue;
+      const padBox = {
+        minX: center.x - size.width / 2,
+        minY: center.y - size.height / 2,
+        maxX: center.x + size.width / 2,
+        maxY: center.y + size.height / 2
+      };
+      if (common.rectIntersects(stringBoxes[i].box, padBox)) boardStringOverlaps += 1;
+    }
+    for (const via of pcb.vias || []) {
+      const x = common.finite(via.X);
+      const y = common.finite(via.Y);
+      const diameter = common.finite(via.Diameter);
+      if (x === null || y === null || diameter === null) continue;
+      const viaBox = {
+        minX: x - diameter / 2,
+        minY: y - diameter / 2,
+        maxX: x + diameter / 2,
+        maxY: y + diameter / 2
+      };
+      if (common.rectIntersects(stringBoxes[i].box, viaBox)) boardStringOverlaps += 1;
+    }
+  }
+  rules.push(makeRule({
+    id: 'pcb_silk_no_overlap',
+    category: 'PCB 布局与丝印',
+    group: '11类基础规范',
+    name: '丝印无重叠且清晰可读',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: stringBoxes.length === 0
+      ? 'unknown'
+      : boardStringOverlaps > 0 ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.strings+pads+vias', `实时读取板级丝印文本 ${stringBoxes.length} 条，几何检测到 ${boardStringOverlaps} 处与焊盘/过孔/其他文本重叠；封装内丝印未由当前快照导出。`, {
+        stringCount: stringBoxes.length,
+        overlapCount: boardStringOverlaps,
+        scope: '仅板级 PrimitiveString，不含封装内建丝印'
+      })
+    ],
+    suggestion: stringBoxes.length === 0
+      ? '当前没有板级丝印字符串，无法据此证明完整丝印清晰；请在视觉复核或制造预览中检查封装内建丝印。'
+      : boardStringOverlaps > 0
+        ? '调整重叠文本；自动规划器只会在空闲区新增无重叠版本丝印。'
+        : '板级丝印几何未发现重叠；量产前仍应查看顶层/底层制造预览。',
+    metrics: { boardStringCount: stringBoxes.length, boardStringOverlapCount: boardStringOverlaps }
+  }));
+
+  const traceLengthByLayer = new Map();
+  let totalTraceLength = 0;
+  const widths = [];
+  for (const line of pcb.lines || []) {
+    const x1 = common.finite(line.StartX);
+    const y1 = common.finite(line.StartY);
+    const x2 = common.finite(line.EndX);
+    const y2 = common.finite(line.EndY);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    const length = Math.hypot(x2 - x1, y2 - y1);
+    totalTraceLength += length;
+    const layer = String(common.finite(line.Layer) ?? '未知');
+    traceLengthByLayer.set(layer, (traceLengthByLayer.get(layer) || 0) + length);
+    const width = common.finite(line.LineWidth);
+    if (width !== null) widths.push(width);
+  }
+  rules.push(makeRule({
+    id: 'pcb_routing_clean',
+    category: 'PCB 布线与信号完整性',
+    group: '11类基础规范',
+    name: '走线简洁与路径合理性',
+    actionType: '需工程判断',
+    severity: 'info',
+    status: 'manual',
+    evidence: [
+      evidence('pcb.lines', `共 ${pcb.lines.length} 条走线，总长度 ${common.round(totalTraceLength, 1)}；各层长度 ${JSON.stringify(Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)])))}。`, {
+        lineCount: pcb.lines.length,
+        totalLength: common.round(totalTraceLength, 1),
+        layerLengths: Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)]))
+      })
+    ],
+    suggestion: '结合功能模块、参考平面和电流回路人工检查绕线、换层与并联路径；自动脚本不直接重布线已通过 DRC 的工程。',
+    metrics: { lineCount: pcb.lines.length, totalLength: common.round(totalTraceLength, 1) }
+  }));
+
+  const bendAnalysis = analyzeBends(pcb.lines || []);
+  const bendCounts = bendAnalysis.counts;
+  rules.push(makeRule({
+    id: 'pcb_corner_45deg',
+    category: 'PCB 布线与信号完整性',
+    group: '11类基础规范',
+    name: '走线拐角符合 45°/90° 规范',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: bendCounts.acute > 0 ? 'error' : bendCounts.oblique > 0 ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.lines.geometry', `同层同网共享端点共识别 ${bendCounts.bends} 个夹角：直角 ${bendCounts.right}、45°折角(内角135°) ${bendCounts.diagonal45}、直续 ${bendCounts.straight}、锐角 ${bendCounts.acute}、非典型斜角 ${bendCounts.oblique}。`, {
+        counts: bendCounts,
+        acuteSamples: bendAnalysis.acuteSamples,
+        obliqueSamples: bendAnalysis.obliqueSamples
+      })
+    ],
+    suggestion: bendCounts.acute
+      ? '优先消除锐角拐点。'
+      : bendCounts.oblique
+        ? '复核非典型斜角样本；若为封装扇出或特殊约束可保留，否则整理为 45°/90° 路径。'
+        : '未发现违反 45°/90° 规则的拐角。',
+    metrics: bendCounts
+  }));
+
+  const impedanceCandidates = allNets.filter((name) => /(USB|HDMI|LVDS|ETH|CAN|DIFF)/i.test(name));
+  rules.push(makeRule({
+    id: 'pcb_impedance_control',
+    category: 'PCB 布线与信号完整性',
+    group: '11类基础规范',
+    name: '阻抗与叠层控制',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: impedanceCandidates.length ? 'manual' : 'not_applicable',
+    evidence: [
+      evidence('pcb.snapshot', `疑似需阻抗控制网络 ${impedanceCandidates.length} 个；当前实时快照未导出完整叠层、介质厚度、铜厚和目标阻抗规则。`, {
+        candidates: impedanceCandidates
+      })
+    ],
+    suggestion: impedanceCandidates.length
+      ? '从制造设置与板厂叠层参数计算线宽/间距，人工核对目标阻抗；证据不足，不判定为通过。'
+      : '未识别到 USB、差分或其他需阻抗控制候选网络，本项不适用；若后续增加高速接口需重新检查。',
+    metrics: { candidateCount: impedanceCandidates.length }
+  }));
+
+  rules.push(makeRule({
+    id: 'pcb_diff_route',
+    category: 'PCB 布线与信号完整性',
+    group: '11类基础规范',
+    name: '差分线同层、等距与等长',
+    actionType: '自动检测',
+    severity: 'error',
+    status: differentialNets.length ? 'manual' : 'not_applicable',
+    evidence: [
+      evidence('pcb.netlist+schematic.netlist', `原理图疑似差分网络 ${differentialNets.length} 条；PCB 网表网络 ${Object.keys(pcbNetlist.nets || {}).length} 个。`, {
+        differentialNets
+      })
+    ],
+    suggestion: differentialNets.length
+      ? '按目标协议人工设置差分规则并检查层、间距和长度误差；Skill 不盲改差分拓扑。'
+      : '未识别到差分对，本规则不适用。',
+    metrics: { differentialNetCount: differentialNets.length }
+  }));
+
+  const powerNetPattern = /^(VBUS|VCC|VDD|GND|AGND|DGND|BAT[+-]?|VIN|VDW)$/i;
+  const powerWidths = [];
+  const signalWidths = [];
+  for (const line of pcb.lines || []) {
+    const width = common.finite(line.LineWidth);
+    if (width === null) continue;
+    if (powerNetPattern.test(common.text(line.Net))) powerWidths.push(width);
+    else signalWidths.push(width);
+  }
+  const minPowerWidth = powerWidths.length ? Math.min(...powerWidths) : null;
+  const minSignalWidth = signalWidths.length ? Math.min(...signalWidths) : null;
+  const narrowPower = powerWidths.filter((width) => width < 10).length;
+  const narrowSignal = signalWidths.filter((width) => width < 8).length;
+  rules.push(makeRule({
+    id: 'pcb_trace_width',
+    category: 'PCB 工艺与可靠性',
+    group: '11类基础规范',
+    name: '线宽匹配电流与工艺能力',
+    actionType: '自动检测',
+    severity: 'error',
+    status: narrowPower > 0 || narrowSignal > 0 ? 'error' : 'pass',
+    evidence: [
+      evidence('pcb.lines', `电源/地线最小线宽 ${minPowerWidth ?? '未知'}，窄于 10 的 ${narrowPower} 段；信号线最小线宽 ${minSignalWidth ?? '未知'}，窄于 8 的 ${narrowSignal} 段。`, {
+        powerMinWidth: minPowerWidth,
+        signalMinWidth: minSignalWidth,
+        narrowPowerCount: narrowPower,
+        narrowSignalCount: narrowSignal,
+        widthRange: widths.length ? { min: Math.min(...widths), max: Math.max(...widths) } : null
+      })
+    ],
+    suggestion: narrowPower || narrowSignal
+      ? '检查细线是否仅用于焊盘颈部短距离扇出；当前阈值下存在低于 10/8 mil 的线段。'
+      : '所有实时走线满足 10 mil 电源/地、8 mil 信号的最低检测阈值；仍需按实际电流、铜厚和温升复核。',
+    metrics: { minPowerWidth, minSignalWidth, narrowPower, narrowSignal }
+  }));
+
+  const clearanceGroup = (drc.groups || []).find((group) => /clearance/i.test(group.name || ''));
+  const clearanceViolations = clearanceGroup
+    ? clearanceGroup.count
+    : drc.totalCount === 0 ? 0 : null;
+  rules.push(makeRule({
+    id: 'pcb_copper_clearance',
+    category: 'PCB 工艺与可靠性',
+    group: '11类基础规范',
+    name: '铜皮与走线安全间距',
+    actionType: '自动检测',
+    severity: 'error',
+    status: drc.status === 'passed' && clearanceViolations === 0
+      ? 'pass'
+      : drc.status === 'failed' || (clearanceViolations !== null && clearanceViolations > 0)
+        ? 'error'
+        : 'unknown',
+    evidence: [
+      evidence('pcb.drc', `实时 DRC 状态 ${drc.status || 'unknown'}，总计 ${drc.totalCount ?? '未知'} 项；Clearance Error 组 ${clearanceViolations ?? '未取得'} 项。`, {
+        drcStatus: drc.status || 'unknown',
+        totalCount: drc.totalCount,
+        clearanceCount: clearanceViolations,
+        groups: drc.groups || []
+      })
+    ],
+    suggestion: drc.status === 'passed'
+      ? '实时 DRC 未发现间距问题；当前工程没有覆铜，覆铜后必须重新运行 DRC。'
+      : '修复 DRC 间距问题后再生成制造数据。',
+    metrics: { clearanceCount: clearanceViolations, drcTotal: drc.totalCount }
+  }));
+
+  const annularRings = (pcb.pads || [])
+    .filter((pad) => pad && pad.Metallization === true)
+    .map((pad) => ({ pad, ring: padAnnularRing(pad) }))
+    .filter((item) => item.ring !== null);
+  const minAnnular = annularRings.length
+    ? Math.min(...annularRings.map((item) => item.ring))
+    : null;
+  const thinAnnular = annularRings.filter((item) => item.ring < 4);
+  rules.push(makeRule({
+    id: 'pcb_pad_reliability',
+    category: 'PCB 工艺与可靠性',
+    group: '11类基础规范',
+    name: '焊盘孔径与焊环可靠性',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: annularRings.length === 0
+      ? 'not_applicable'
+      : thinAnnular.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.pads', `检查 ${annularRings.length} 个金属化通孔焊盘，最小焊环 ${minAnnular === null ? '未知' : common.round(minAnnular, 3)} mil；小于 4 mil 的 ${thinAnnular.length} 个。`, {
+        checkedPads: annularRings.length,
+        minAnnularRing: minAnnular === null ? null : common.round(minAnnular, 3),
+        thinPads: thinAnnular.slice(0, 20).map((item) => ({
+          primitiveId: item.pad.PrimitiveId,
+          padNumber: item.pad.PadNumber,
+          annularRing: common.round(item.ring, 3)
+        }))
+      })
+    ],
+    suggestion: thinAnnular.length
+      ? '增大焊盘外径或减小孔径，避免钻孔偏位导致破环。'
+      : '当前通孔焊盘焊环满足 4 mil 自动检测阈值；仍需按板厂工艺等级复核。',
+    metrics: { minAnnularRing: minAnnular === null ? null : common.round(minAnnular, 3), thinCount: thinAnnular.length }
+  }));
+
+  const viaRings = (pcb.vias || []).map((via) => {
+    const hole = common.finite(via.HoleDiameter);
+    const diameter = common.finite(via.Diameter);
+    return {
+      via,
+      ring: hole === null || diameter === null ? null : (diameter - hole) / 2
+    };
+  }).filter((item) => item.ring !== null);
+  const minViaRing = viaRings.length ? Math.min(...viaRings.map((item) => item.ring)) : null;
+  const thinVias = viaRings.filter((item) => item.ring < 4);
+  const powerVias = (pcb.vias || []).filter((via) => powerNetPattern.test(common.text(via.Net)));
+  rules.push(makeRule({
+    id: 'pcb_via_reliability',
+    category: 'PCB 工艺与可靠性',
+    group: '11类基础规范',
+    name: '过孔导通与散热可靠性',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: viaRings.length === 0
+      ? 'not_applicable'
+      : thinVias.length ? 'error' : 'pass',
+    evidence: [
+      evidence('pcb.vias', `共 ${pcb.vias.length} 个过孔，最小焊环 ${minViaRing === null ? '未知' : minViaRing} mil；电源/地网络过孔 ${powerVias.length} 个，焊环小于 4 mil 的 ${thinVias.length} 个。`, {
+        viaCount: pcb.vias.length,
+        minRing: minViaRing,
+        powerViaCount: powerVias.length,
+        powerViasByNet: powerVias.reduce((out, via) => {
+          const key = common.text(via.Net) || '无网络';
+          out[key] = (out[key] || 0) + 1;
+          return out;
+        }, {})
+      })
+    ],
+    suggestion: thinVias.length
+      ? '增大过孔外径或减小钻孔，保证最小焊环。'
+      : '过孔焊环满足 4 mil 检测阈值；大电流路径仍需按载流能力和温升决定并联过孔数量。',
+    metrics: { minRing: minViaRing, thinViaCount: thinVias.length, powerViaCount: powerVias.length }
+  }));
+
+  const pours = pcb.pours || [];
+  const isolatedPours = pours.filter((pour) => !common.text(pour.Net));
+  rules.push(makeRule({
+    id: 'pcb_remove_island',
+    category: 'PCB 工艺与可靠性',
+    group: '11类基础规范',
+    name: '清除孤立铜岛',
+    actionType: '自动检测',
+    severity: 'info',
+    status: pours.length === 0 ? 'not_applicable' : isolatedPours.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.pours', `实时读取覆铜 ${pours.length} 个，其中未命名/无网络 ${isolatedPours.length} 个。`, {
+        pourCount: pours.length,
+        isolatedCount: isolatedPours.length
+      })
+    ],
+    suggestion: pours.length === 0
+      ? '当前工程没有覆铜对象，本规则不适用。'
+      : isolatedPours.length
+        ? '复核孤铜是否仍能清除且不影响热平衡，再删除或改网。'
+        : '未发现无网络覆铜。',
+    metrics: { pourCount: pours.length, isolatedCount: isolatedPours.length }
+  }));
+
+  const layerTraceCounts = {};
+  for (const line of pcb.lines || []) {
+    const layer = String(common.finite(line.Layer) ?? '未知');
+    layerTraceCounts[layer] = (layerTraceCounts[layer] || 0) + 1;
+  }
+  const layerEntries = Object.entries(layerTraceCounts).map(([layer, count]) => ({ layer, count })).sort((a, b) => b.count - a.count);
+  const dominantShare = layerEntries.length && pcb.lines.length
+    ? layerEntries[0].count / pcb.lines.length
+    : null;
+  rules.push(makeRule({
+    id: 'pcb_layer_balance',
+    category: 'PCB 布线与信号完整性',
+    group: '扩展优化',
+    name: '布线与参考平面分布均衡',
+    actionType: '需工程判断',
+    severity: 'info',
+    status: layerEntries.length < 2 ? 'manual' : dominantShare >= 0.8 ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.lines', `各层走线数量 ${layerEntries.map((item) => `L${item.layer}=${item.count}`).join('，') || '无'}；主导层占比 ${dominantShare === null ? '未知' : `${common.round(dominantShare * 100, 1)}%`}。`, {
+        layerTraceCounts,
+        dominantShare: dominantShare === null ? null : common.round(dominantShare, 4)
+      })
+    ],
+    suggestion: dominantShare !== null && dominantShare >= 0.8
+      ? '检查是否可把长距离信号或完整地回流安排到底层，减少顶层拥塞；改线前必须重建并复核 DRC。'
+      : '走线层分布未见明显单层拥塞。',
+    metrics: { layerTraceCounts, dominantShare }
+  }));
+
+  const gndVias = (pcb.vias || []).filter((via) => /^GND$/i.test(common.text(via.Net)));
+  rules.push(makeRule({
+    id: 'pcb_ground_return',
+    category: 'PCB 工艺与可靠性',
+    group: '扩展优化',
+    name: '地回流路径与覆铜完整性',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: pours.length === 0 ? 'warning' : gndVias.length > 0 ? 'manual' : 'warning',
+    evidence: [
+      evidence('pcb.pours+vias', `覆铜 ${pours.length} 个，GND 过孔 ${gndVias.length} 个；GND 走线 ${(pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length} 段。`, {
+        pourCount: pours.length,
+        gndViaCount: gndVias.length,
+        gndLineCount: (pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length
+      })
+    ],
+    suggestion: pours.length === 0
+      ? '当前没有覆铜，地回流依赖布线；请评估是否增加完整 GND 覆铜与缝合过孔，并由工程师确认回流和热焊接影响。'
+      : '检查覆铜连通性、孤岛与缝合过孔；覆铜后的 DRC 必须重新运行。',
+    metrics: { pourCount: pours.length, gndViaCount: gndVias.length }
+  }));
+
+  const heatCandidates = [];
+  for (const component of pcb.components || []) {
+    const designator = common.text(component.Designator);
+    if (!/^(U|Q|IC)\d+/i.test(designator)) continue;
+    const footprintText = [
+      component.Footprint && component.Footprint.name,
+      component.Name,
+      componentProperty(component, 'Footprint'),
+      componentProperty(component, 'LCSC Part Name')
+    ].map(common.text).join(' ');
+    const hasThermalHint = /(?:QFN|DFN|SON|ESOP|HTSSOP|THERMAL|EXPOSED|POWERPAD|散热焊盘)/i.test(footprintText);
+    const componentPads = padsOfComponent(pcb, component);
+    const gndPads = componentPads.filter((pad) => /^GND$/i.test(common.text(pad.Net)));
+    if (!gndPads.length) continue;
+    const sorted = gndPads
+      .map((pad) => ({
+        pad,
+        size: padShapeSize(pad),
+        shapeType: common.text(Array.isArray(pad.Pad) ? pad.Pad[0] : '').toUpperCase()
+      }))
+      .sort((a, b) => (b.size.width || 0) * (b.size.height || 0) - (a.size.width || 0) * (a.size.height || 0));
+    const largest = sorted[0];
+    const padArea = largest
+      ? (largest.size.width || 0) * (largest.size.height || 0)
+      : 0;
+    if (
+      !largest
+      || (largest.size.width || 0) < 50
+      || (largest.size.height || 0) < 50
+      || !['RECT', 'RECTANGLE'].includes(largest.shapeType)
+      || (!hasThermalHint && padArea < 6000)
+    ) continue;
+    const center = padCenter(largest.pad);
+    if (!center) continue;
+    const nearbyVias = gndVias.filter((via) => {
+      const x = common.finite(via.X);
+      const y = common.finite(via.Y);
+      return x !== null && y !== null && nearestDistance(center, { x, y }) <= 180;
+    });
+    heatCandidates.push({
+      designator,
+      padNumber: common.text(largest.pad.PadNumber),
+      shapeType: largest.shapeType,
+      padSize: largest.size,
+      nearbyGndVias: nearbyVias.length
+    });
+  }
+  const insufficientHeat = heatCandidates.filter((item) => item.nearbyGndVias === 0);
+  rules.push(makeRule({
+    id: 'pcb_heat_via',
+    category: 'PCB 工艺与可靠性',
+    group: '扩展优化',
+    name: '散热焊盘就近过孔',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: heatCandidates.length === 0
+      ? 'not_applicable'
+      : insufficientHeat.length ? 'warning' : 'pass',
+    evidence: [
+      evidence('pcb.pads+vias', `仅从 U/Q/IC 的矩形大焊盘识别到 ${heatCandidates.length} 个散热焊盘候选，其中 ${insufficientHeat.length} 个在 180 mil 内没有 GND 过孔。`, {
+        candidates: heatCandidates
+      })
+    ],
+    suggestion: heatCandidates.length === 0
+      ? '当前快照未识别到明显的大面积 GND 散热焊盘。'
+      : insufficientHeat.length
+      ? '评估在散热焊盘附近增加 GND 过孔，并验证回流与焊接工艺；Skill 不自动添加散热过孔。'
+        : '大面积 GND 焊盘附近已有 GND 过孔；仍需结合热仿真或实测温升确认数量。',
+    metrics: { candidateCount: heatCandidates.length, insufficientCount: insufficientHeat.length }
+  }));
+
+  const boardBounds = pcb.boardBounds || null;
+  const outlinePolylines = (pcb.polylines || []).filter((item) => common.finite(item.Layer) === 11);
+  rules.push(makeRule({
+    id: 'pcb_board_outline',
+    category: 'PCB 工艺与可靠性',
+    group: '扩展检查',
+    name: '板框完整性与几何范围',
+    actionType: '自动检测',
+    severity: 'error',
+    status: boardBounds && outlinePolylines.length ? 'pass' : 'warning',
+    evidence: [
+      evidence('pcb.polylines', `板框层图元 ${outlinePolylines.length} 个；解析范围 ${boardBounds ? `${boardBounds.minX}..${boardBounds.maxX} × ${boardBounds.minY}..${boardBounds.maxY}` : '未知'}。`, {
+        outlinePrimitiveCount: outlinePolylines.length,
+        boardBounds
+      })
+    ],
+    suggestion: boardBounds
+      ? '板框闭合范围已解析；制造前仍需在板厂预览中确认圆角、槽孔和外形公差。'
+      : '未解析到有效板框范围，禁止执行依赖板内坐标的自动修改。',
+    metrics: { boardBounds }
+  }));
+
+  const drcTotal = common.finite(drc.totalCount);
+  rules.push(makeRule({
+    id: 'pcb_drc',
+    category: 'PCB 工艺与可靠性',
+    group: '扩展检查',
+    name: 'PCB DRC 实时检查',
+    actionType: '自动检测',
+    severity: 'error',
+    status: drc.status === 'passed'
+      ? 'pass'
+      : drc.status === 'failed' ? 'error' : drc.status === 'blocked' ? 'blocked' : 'unknown',
+    evidence: [
+      evidence('pcb.drc', `DRC 状态 ${drc.status || 'unknown'}，总数 ${drcTotal === null ? '未知' : drcTotal}，规则组 ${(drc.groups || []).length} 个。`, {
+        state: drc.state,
+        totalCount: drcTotal,
+        groups: drc.groups || [],
+        violations: (drc.violations || []).slice(0, 20)
+      })
+    ],
+    suggestion: drc.status === 'passed'
+      ? '实时 DRC 通过。'
+      : '修复或重新采集 DRC 结果；接口不可用或返回不完整时不得判定通过。',
+    metrics: { totalCount: drcTotal }
+  }));
+
+  rules.push(makeRule({
+    id: 'pcb_ratlines',
+    category: 'PCB 布线与信号完整性',
+    group: '扩展检查',
+    name: '飞线与连接完成度',
+    actionType: '自动检测',
+    severity: 'error',
+    status: ratlines.status === 'passed'
+      ? 'pass'
+      : ratlines.status === 'failed'
+        ? 'error'
+        : ratlines.status === 'blocked'
+          ? 'blocked'
+          : ratlines.completed !== true
+            ? 'unknown'
+            : ratlines.total === 0
+              ? 'pass'
+              : 'error',
+    evidence: [
+      evidence('pcb.ratlines', `飞线分页读取 completed=${ratlines.completed === true}，总数 ${ratlines.total ?? '未知'}，已读取 ${ratlines.itemCount || 0} 条。`, {
+        completed: ratlines.completed === true,
+        total: ratlines.total,
+        itemCount: ratlines.itemCount,
+        error: ratlines.error || null
+      })
+    ],
+    suggestion: ratlines.completed && ratlines.total === 0
+      ? '飞线完整读取且为 0。'
+      : '补齐布线或完整分页读取飞线；分页未完成时不能判定连接完成。',
+    metrics: { completed: ratlines.completed === true, total: ratlines.total, itemCount: ratlines.itemCount }
+  }));
+
+  const dfmAvailable = dfm.available === true;
+  rules.push(makeRule({
+    id: 'pcb_dfm',
+    category: '制造与复核',
+    group: '扩展检查',
+    name: 'DFM 可制造性实时检查',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: dfm.status === 'passed'
+      ? 'pass'
+      : dfm.status === 'failed' ? 'error' : dfm.status === 'blocked' ? 'blocked' : 'unknown',
+    evidence: [
+      evidence('pcb.dfm', `DFM available=${dfmAvailable}，status=${dfm.status || 'unknown'}，reason=${dfm.reason || '无'}，buildType=${dfm.buildType || '未知'}。`, {
+        available: dfmAvailable,
+        reason: dfm.reason,
+        buildType: dfm.buildType,
+        checked: dfm.checked === true,
+        error: dfm.error || null
+      })
+    ],
+    suggestion: dfm.status === 'blocked'
+      ? `DFM 能力当前被阻塞（${dfm.reason || '原因未知'}）；未调用 checkDfm，报告不得写成“通过”。`
+      : dfm.status === 'passed'
+        ? 'DFM 实时检查通过。'
+        : '在可用的 DFM 环境中重新执行检查。',
+    metrics: { available: dfmAvailable, reason: dfm.reason, buildType: dfm.buildType }
+  }));
+
+  const netComparison = compareNetlists(netlist, pcbNetlist);
+  const pcbBomRefs = bomDesignatorSet(pcbBom);
+  rules.push(makeRule({
+    id: 'pcb_bom_consistency',
+    category: '制造与复核',
+    group: '扩展检查',
+    name: '原理图、PCB、BOM 与网表一致性',
+    actionType: '自动检测',
+    severity: 'error',
+    status: !netlist.ok || !pcbNetlist.ok || !pcbBom.ok || !bom.ok
+      ? 'unknown'
+      : netComparison.equal && pcbBomRefs.size === schBomRefs.size
+        ? 'pass'
+        : 'warning',
+    evidence: [
+      evidence('schematic+pcb.bom+netlist', `原理图网表与 PCB 网表结构相等=${netComparison.equal}；PCB BOM 位号 ${pcbBomRefs.size} 个，原理图 BOM 位号 ${schBomRefs.size} 个。`, {
+        netComparison: {
+          equal: netComparison.equal,
+          missingInPcb: netComparison.missingInPcb,
+          extraInPcb: netComparison.extraInPcb,
+          differingNets: netComparison.differingNets.slice(0, 30)
+        },
+        schematicBomDesignatorCount: schBomRefs.size,
+        pcbBomDesignatorCount: pcbBomRefs.size
+      })
+    ],
+    suggestion: netComparison.equal && pcbBomRefs.size === schBomRefs.size
+      ? '实时导出结果一致。'
+      : '以原理图为准同步 PCB 与 BOM，并重新导出网表复核。',
+    metrics: {
+      netlistsEqual: netComparison.equal,
+      missingInPcb: netComparison.missingInPcb.length,
+      extraInPcb: netComparison.extraInPcb.length,
+      differingNetCount: netComparison.differingNets.length
+    }
+  }));
+
+  rules.push(makeRule({
+    id: 'pcb_manufacture_data',
+    category: '制造与复核',
+    group: '扩展检查',
+    name: '完整制造数据导出与复核',
+    actionType: '需工程判断',
+    severity: 'warning',
+    status: 'manual',
+    evidence: [
+      evidence('pcb.manufacture', `当前实时快照成功解析 BOM=${pcbBom.ok === true}、网表=${pcbNetlist.ok === true}、DRC=${drc.status || 'unknown'}；未导出 Gerber、钻孔、坐标与钢网文件的完整清单。`, {
+        bomOk: pcbBom.ok === true,
+        netlistOk: pcbNetlist.ok === true,
+        drcStatus: drc.status || 'unknown'
+      })
+    ],
+    suggestion: '生产前导出 Gerber、钻孔、BOM、坐标/POS、装配图与钢网资料，并在板厂预览中人工复核；现有证据不足，不能判定制造包完整。',
+    metrics: { bomOk: pcbBom.ok === true, netlistOk: pcbNetlist.ok === true }
+  }));
+
+  const counts = {};
+  for (const rule of rules) counts[rule.status] = (counts[rule.status] || 0) + 1;
+  const actionCounts = {};
+  for (const rule of rules) actionCounts[rule.actionType] = (actionCounts[rule.actionType] || 0) + 1;
+  return {
+    schema: AUDIT_SCHEMA,
+    generatedAt: jlc.localIso(),
+    snapshotMeta: {
+      label: snapshot.meta && snapshot.meta.label || null,
+      capturedAt: snapshot.meta && snapshot.meta.capturedAt || null,
+      projectName: snapshot.meta && snapshot.meta.project && snapshot.meta.project.name || null
+    },
+    summary: {
+      total: rules.length,
+      statusCounts: counts,
+      actionTypeCounts: actionCounts,
+      hasFailure: rules.some((rule) => rule.status === 'error'),
+      hasBlockedEvidence: rules.some((rule) => rule.status === 'blocked' || rule.status === 'unknown')
+    },
+    rules
+  };
+}
+
+function main() {
+  const parsed = jlc.parseArgs(process.argv.slice(2));
+  const input = parsed.args[0];
+  if (!input) {
+    process.stderr.write('用法: node scripts/audit.js <snapshot.json> [--out <audit.json>]\n');
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const snapshot = jlc.readJson(path.resolve(input));
+    const result = auditSnapshot(snapshot);
+    const out = parsed.flags.out
+      ? jlc.writeJson(parsed.flags.out, result)
+      : path.join(jlc.runDir(snapshot.meta && snapshot.meta.project && snapshot.meta.project.name || 'project'), 'audit.json');
+    if (!parsed.flags.out) jlc.writeJson(out, result);
+    process.stdout.write(`${JSON.stringify({ ok: true, out, summary: result.summary }, null, 2)}\n`);
+  } catch (error) {
+    jlc.exitWithError('审计实时快照失败', error);
+  }
+}
+
+if (require.main === module) main();
+
+module.exports = {
+  AUDIT_SCHEMA,
+  VALID_STATUSES,
+  ACTION_TYPES,
+  auditSnapshot,
+  compareNetlists,
+  normalizeBomRows,
+  analyzeBends
+};
