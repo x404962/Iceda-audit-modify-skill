@@ -612,6 +612,30 @@ function renderKnownResidualRiskSection(d, push) {
     if (planSilkResiduals.length) {
       push(`- 安全上限内无法整组分离的结构化残余（${planSilkResiduals.length} 组，dense-layout-residual）：${planSilkResiduals.map((item) => inline((item.evidence && item.evidence.designator) || item.target)).join('、')}；每组含最佳逃逸向量与候选证据，可由大模型选择 \`pcb.swap_footprint\`（当前 CLI 无 API、需人工客户端操作）、人工布局，或显式授权更大偏移后重跑。`);
     }
+    const stampMoves = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+      .filter((item) => item && item.type === 'sch.modify_string');
+    if (stampMoves.length) {
+      const rbItems = d.readback && Array.isArray(d.readback.items) ? d.readback.items : [];
+      push(`- 技能戳文本自愈（黑字压框修复）：${stampMoves.map((item) => {
+        const from = item.placement && item.placement.from;
+        const to = item.params || {};
+        const rb = rbItems.find((r) => r && r.actionId === item.id);
+        const persistNote = rb && rb.ok === false
+          ? '；⚠️ 新会话回读未确认持久化（当前 EDA 原理图文本写入通道可能不落盘）：可在 EDA 客户端手动把该 JLC-EDA-LIVE 戳文本拖离框边或删除，不影响设计/DRC'
+          : '；回读已确认迁移与新文案';
+        return `${code(item.params && item.params.primitiveId)} 计划由 (${from ? from.x : '?'},${from ? from.y : '?'}) 迁至 (${to.x},${to.y})，内容刷新为本次实时 ERC/审计计数${persistNote}`;
+      }).join('；')}；戳文本为技能元数据，迁移不触碰用户设计内容。`);
+    }
+    const relayoutActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+      .filter((item) => item && (item.type === 'pcb.auto_relayout' || item.type === 'pcb.apply_layout_plan'));
+    if (relayoutActions.length) {
+      push(`- PCB 全局重布局兜底：${relayoutActions.map((item) => code(item.type)).join('、')}；执行 clearRouting→批量/原生布局→autoRouting→官方 DRC=0 硬门禁，DRC 非零自动回滚全部坐标。注意原生 \`autoLayout\` 为无参数盲排，可能移动 J1/J2/SW1 等机械锚点；优先使用大模型基于 \`layout-manifest.json\` 产出的 \`pcb-layout-plan/v1\`（锚点固定、按模块对齐）。`);
+    }
+    const relayoutEscalation = (d.plan && Array.isArray(d.plan.skipped) ? d.plan.skipped : [])
+      .find((item) => item && item.target === 'pcb.auto_relayout');
+    if (relayoutEscalation) {
+      push(`- 全局重布局升级提示：${inline(relayoutEscalation.reason || '')}`);
+    }
     const candidates = Array.isArray(silkData.modelActionCandidates) ? silkData.modelActionCandidates : [];
     if (candidates.length) {
       const decision = candidates[0] && candidates[0].automatedDecision || {};

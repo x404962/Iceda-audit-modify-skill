@@ -2,7 +2,7 @@
 
 所有实时读取和修改都通过 `scripts/run.js` 调用本机嘉立创 EDA CLI。修改计划只能由当前实时快照生成，或由外部提供并通过同一基线校验；禁止预填属性键、图元 ID、文档 UUID 或坐标。
 
-## 允许的动作（基础十类 + 自主化三类）
+## 允许的动作（基础十类 + 自主化/重布局扩展）
 
 | 动作类型 | 作用 | 核心约束 |
 | --- | --- | --- |
@@ -19,8 +19,15 @@
 | `pcb.move_component`（自主化 2026-12-29，当晚重构） | 按器件分组的最小逃逸移动，使内建丝印/焊盘脱离相交 | **PCB 坐标单位为 mil**（板框 2200×1300mil、线宽阈值 10/8mil；`maxOffsetMm=2.0` 换算 `maxOffsetUnits≈78.74mil`，禁止再把 mm 数值直接与 mil 坐标比较）。受控（`controlled:true`）；参数绑定 `baselineX/baselineY/coordinateUnit:'mil'/maxOffsetUnits/maxOffsetMm/maxRotationDelta:0`；`validatePlan` 校验目标器件存在、基线等于实时坐标、位移 ≤ 上限、目标点在板框内。规划器把 `modelActionCandidates` 按**碰撞边去重分组**（同一对器件只指定一个移动方：连接器/接插件不动、小器件优先；同器件全部碰撞对合并为单一 `computeComponentEscape` 位移，仅当该位移在 2mm 上限与板边界内**整组解开**时才可出动作）；受 CLI 桥单次 invoke≈360s 预算约束，**默认每轮只发放优先级最高的 1 个移动**（`--silk-moves-per-run 0..40` 或 `JLC_SILK_MOVES_PER_RUN` 调整；apply 超时按 360s+240s/移动自适应、封顶 1800s），其余可行组写入 `silk-residual-deferred-next-run`，由调用方基于新快照重跑续做；无法整组安全分离的组输出 `silk-residual-dense-layout` 结构化残余（含 `bestEscape` 最佳向量与候选证据），由调用的大模型决策 `swap_footprint`/人工/显式授权更大偏移。apply 事务链路 clearRouting→move→autoRouting→官方 DRC→失败回滚；该动作失败隔离（记 `isolatedFailure`，不阻断后续器件），偏移校验基准为实时 `beforeState.X/Y` |
 | `pcb.modify_silk`（自主化 2026-12-29） | 裁剪/移动封装内建丝印图元 | 受控；绑定 `silkPrimitiveId/componentId`、`clipBox/baselineBox`；**实测限制**：内建丝印为封装库子记录（`componentId:<id>` 格式），`pcb_PrimitiveAttribute.modify` 对 builtin silk 不生效；apply 执行时若 modify 返回 undefined 或回读不匹配，自动降级为 `pcb.move_component`（偏移器件使丝印脱离障碍），不再保留残余 |
 | `pcb.swap_footprint`（自主化 2026-12-29） | 更换器件封装（如 C0805→C0603、DIP-8→SOIC-8） | **未实现**：嘉立创 EDA CLI 无换封装 API，apply-plan.js 无执行分支；白名单登记仅为占位，调用方不得据此生成实际动作；如需换封装须人工在 EDA 客户端操作 |
+| `sch.move_component`（2026-12-30 修正） | 原理图器件原点移动/100mil 网格吸附 | **默认不生成**，仅 `--sch-grid-align`/`JLC_SCH_GRID_ALIGN=1` 启用。执行端 `__safeSchMoveComponent` 必须连线保持：随引脚重合的导线顶点联动（`sch_PrimitiveWire.modify({line})`）、锚定属性跟随，再 `sch_PrimitiveComponent.modify`；失败按描述符回滚。禁止再单独 modify 器件（实测撕断导线：网表 26→25、ERC 2→7、PCB Netlist Error） |
+| `sch.modify_string`（2026-12-30） | 迁移/刷新既有原理图文本（技能戳自愈） | 受控；目标必须是基线中存在且内容匹配 `/JLC[\s_-]*EDA[\s_-]*LIVE/i` 的技能自身戳文本，**禁止修改用户文本**；`sch_PrimitiveText.modify(id,{x,y,content,rotation})`；目标框须在页面内且不与框边/标题栏/其他文本冲突（plan+validatePlan 双校验） |
+| `sch.apply_layout`（2026-12-30） | 大模型原理图布局计划批量连线保持移动 | 受控；`moves=[{primitiveId,x,y,rotation?}]`（原理图坐标 1 单位=10mil），ID/页面边界由 validatePlan 校验；执行端逐器件走 `__safeSchMoveComponent`，任一失败按已执行描述符逆序整批回滚 |
+| `pcb.auto_relayout`（2026-12-30） | 原生 PCB 全局自动布局兜底 | 受控；`engine:'native'`，执行 `clearRouting('all')`→`eda.pcb_Document.autoLayout()`→`autoRouting()`→`pcb_Drc.checkDetailed()`，DRC 非 0 回滚全部器件坐标并重布线。**已知局限**：autoLayout 无参数、会移动/旋转 J1/J2/SW1 等机械锚点，实测丝印碰撞 35→68（DRC=0），不保证美观；默认 `--pcb-relayout auto` 不触发，仅显式 `native` 或大模型计划触发 |
+| `pcb.apply_layout_plan`（2026-12-30） | 大模型 PCB 布局计划批量落位 | 受控；`moves=[{primitiveId|designator,x,y,rotation?}]`（mil，1..60 个）+`fixedDesignators`；validatePlan 校验 ID 可解析、点在板框内、不重复；执行优先 `beginCommandGroup/commit/rollbackCommandGroup`（v4.1.93），不支持时手动保存全部基线坐标，DRC 门禁失败逐器件回滚+重布线 |
 
 计划动作还必须包含来源规则 ID、原因和预期变化。`scripts/plan.js` 的字段白名单、数值类型、层与尺寸校验不得绕过。
+
+布局计划文件（大模型“布局思考”回灌）：PCB 用 `--pcb-layout-plan <jlc-eda-live/pcb-layout-plan/v1.json>`（`{schema, fixedDesignators:[], placements:[{designator|primitiveId,x,y,rotation?}]}`，mil）；原理图用 `--sch-layout-plan <jlc-eda-live/sch-layout-plan/v1.json>`（坐标单位=10mil）。PCB 清单输入由 modify 阶段产物 `layout-manifest.json`（`jlc-eda-live/layout-manifest/v1`）提供：板框、器件/焊盘/网络、`suggestedFixed` 机械锚点与丝印碰撞分组。
 
 受控修复选项 `--repair-existing-frames` 额外允许 `sch.remove_rectangle`（不在普通十类动作白名单内，仅当 `plan.meta.repairExistingFrames===true` 且动作为 `controlled:true`）：只能删除从本目录/显式历史计划与回执中证明由本 Skill 旧版本创建、页面/图元 ID/几何/样式与当前基线一致且未被修改的旧模块框；必须先完成备份，再执行前置复核、删除动作独立回读与强制新会话回读；任何不匹配一律拒绝删除。默认流程不删除任何既有/用户矩形。
 

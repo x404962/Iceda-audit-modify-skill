@@ -2835,6 +2835,78 @@ async function __preflightAction(action) {
     };
   }
 
+  if (action.type === 'sch.modify_string') {
+    // 2026-12-30：技能戳文本迁移/刷新前置复核。
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('sch.modify_string 仅允许 controlled=true 动作');
+    }
+    const page = __findSchematicPage(p);
+    if (!page) throw new Error('实时工程中不存在目标原理图页面: ' + __text(p.schematicName) + '/' + __text(p.pageName));
+    const textId = __text(p.primitiveId);
+    if (!textId) throw new Error('sch.modify_string 缺少 primitiveId');
+    const nx = __finite(p.x);
+    const ny = __finite(p.y);
+    if (nx === null || ny === null || !__text(p.content)) throw new Error('sch.modify_string 缺少目标 x/y/content');
+    await __openDocument(page.uuid);
+    const texts = await __getAll(() => eda.sch_PrimitiveText.getAll(), 3);
+    const current = (Array.isArray(texts) ? texts : [])
+      .map((item) => __state(item))
+      .find((item) => __text(item.PrimitiveId) === textId);
+    if (!current) throw new Error('目标原理图文本在实时页面中不存在: ' + textId);
+    if (!/JLC[\s_-]*EDA[\s_-]*LIVE/i.test(__text(current.Content))) {
+      throw new Error('sch.modify_string 仅允许修改技能自身版本戳文本: ' + textId);
+    }
+    return { ok: true, evidence: { liveProjectId: __liveProjectId, pageUuid: page.uuid, target: current, targetX: nx, targetY: ny } };
+  }
+
+  if (action.type === 'sch.apply_layout') {
+    // 2026-12-30：原理图连线保持式批量布局前置复核。
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('sch.apply_layout 仅允许 controlled=true 动作');
+    }
+    const page = __findSchematicPage(p);
+    if (!page) throw new Error('实时工程中不存在目标原理图页面: ' + __text(p.schematicName) + '/' + __text(p.pageName));
+    const moves = Array.isArray(p.moves) ? p.moves : [];
+    if (!moves.length) throw new Error('sch.apply_layout moves 不能为空');
+    await __openDocument(page.uuid);
+    const schObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+    const liveIds = new Set((Array.isArray(schObjects) ? schObjects : []).map((item) => __text(__state(item).PrimitiveId)));
+    for (const move of moves) {
+      const id = __text(move && move.primitiveId);
+      if (!id || !liveIds.has(id)) throw new Error('sch.apply_layout 器件在实时页面不存在: ' + id);
+      if (__finite(move.x) === null || __finite(move.y) === null) throw new Error('sch.apply_layout 移动缺少合法 x/y: ' + id);
+    }
+    return { ok: true, evidence: { liveProjectId: __liveProjectId, pageUuid: page.uuid, moveCount: moves.length } };
+  }
+
+  if (action.type === 'pcb.auto_relayout' || action.type === 'pcb.apply_layout_plan') {
+    // 2026-12-30：PCB 全局重布局前置复核（原生盲排或大模型布局计划）。
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error(action.type + ' 仅允许 controlled=true 动作');
+    }
+    await __openDocument(__pcbInfo.uuid);
+    const liveBounds = await __liveBoardBounds();
+    if (!liveBounds) throw new Error('实时 PCB 缺少有效板框');
+    if (action.type === 'pcb.apply_layout_plan') {
+      const moves = Array.isArray(p.moves) ? p.moves : [];
+      if (!moves.length || moves.length > 60) throw new Error('pcb.apply_layout_plan moves 数量必须在 1..60');
+      const comps = await __getAll(() => eda.pcb_PrimitiveComponent.getAll(), 3);
+      const byId = new Map((Array.isArray(comps) ? comps : []).map((c) => [__text(__state(c).PrimitiveId), __state(c)]));
+      const byDesignator = new Map((Array.isArray(comps) ? comps : []).map((c) => [__text(__state(c).Designator), __state(c)]));
+      for (const move of moves) {
+        const current = (move.primitiveId && byId.get(__text(move.primitiveId)))
+          || (move.designator && byDesignator.get(__text(move.designator)));
+        if (!current) throw new Error('布局计划器件在实时 PCB 不存在: ' + __text(move.primitiveId || move.designator));
+        const nx = __finite(move.x);
+        const ny = __finite(move.y);
+        if (nx === null || ny === null || !__pointInside(nx, ny, liveBounds)) {
+          throw new Error('布局计划目标点越出实时板框: ' + __text(move.primitiveId || move.designator));
+        }
+      }
+    }
+    return { ok: true, evidence: { liveProjectId: __liveProjectId, pcbUuid: __pcbInfo.uuid, boardBounds: liveBounds, engine: p.engine || 'plan' } };
+  }
+
   throw new Error('不支持的实时动作: ' + action.type);
 }
 
@@ -2862,6 +2934,124 @@ function __schematicReadbackState(states, id, expected) {
   if (!__near(state.Y, expected.y)) mismatch.push('Y');
   if (expected.rotation !== undefined && !__near(state.Rotation, expected.rotation)) mismatch.push('Rotation');
   return { ok: mismatch.length === 0, mismatch, state };
+}
+
+// 2026-12-30：连线保持式原理图器件移动。
+// 实测 sch_PrimitiveComponent.modify 只移动器件原点，附着导线端点/网络标签不跟随，
+// 2026-12-29 曾导致网表 26→25、ERC 2→7、PCB DRC Netlist Error 1。
+// 本助手同步：①与器件引脚旧坐标重合的导线顶点（端点随引脚拉伸）；②锚定在这些顶点上的属性；
+// 最后移动器件本体，并返回完整回滚描述符。
+async function __safeSchMoveComponent(componentId, nx, ny, rotation) {
+  const comps = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+  const before = (Array.isArray(comps) ? comps : [])
+    .map((item) => __state(item))
+    .find((item) => __text(item.PrimitiveId) === __text(componentId));
+  if (!before) throw new Error('__safeSchMoveComponent 器件不存在: ' + componentId);
+  const ox = __finite(before.X);
+  const oy = __finite(before.Y);
+  const dx = __finite(nx) - ox;
+  const dy = __finite(ny) - oy;
+  const rollback = { componentId: __text(componentId), from: { x: ox, y: oy, rotation: __finite(before.Rotation) }, wires: [], attrs: [] };
+  const rotationDelta = (rotation === undefined || rotation === null) ? 0 : Math.abs((__finite(before.Rotation) || 0) - rotation);
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && rotationDelta < 1e-6) {
+    return { before, after: before, dx: 0, dy: 0, movedWires: 0, movedAttrs: 0, rollback };
+  }
+  const pinPoints = new Set();
+  let pins = [];
+  try {
+    pins = await __getAll(() => eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(componentId), 3);
+  } catch (pinError) { pins = []; }
+  for (const pin of Array.isArray(pins) ? pins : []) {
+    const st = __state(pin);
+    const px = __finite(st.X);
+    const py = __finite(st.Y);
+    if (px !== null && py !== null) pinPoints.add(px.toFixed(2) + ',' + py.toFixed(2));
+  }
+  const pointKey = (x, y) => __finite(x).toFixed(2) + ',' + __finite(y).toFixed(2);
+  const isPinPoint = (x, y) => pinPoints.has(pointKey(x, y));
+  const touchedWireIds = new Set();
+  const movedOrigins = new Set();
+  const wires = await __getAll(() => eda.sch_PrimitiveWire.getAll(), 3);
+  for (const wire of Array.isArray(wires) ? wires : []) {
+    const st = __state(wire);
+    const line = Array.isArray(st.Line) ? st.Line : null;
+    if (!line || !line.length) continue;
+    const flat = (line.length && Array.isArray(line[0]))
+      ? line.reduce((acc, seg) => acc.concat(seg), [])
+      : line.slice();
+    let changed = false;
+    const next = flat.slice();
+    for (let i = 0; i + 1 < next.length; i += 2) {
+      if (isPinPoint(next[i], next[i + 1])) {
+        const wireId = __text(st.PrimitiveId);
+        if (!touchedWireIds.has(wireId)) {
+          rollback.wires.push({ id: wireId, line: flat.slice() });
+          touchedWireIds.add(wireId);
+        }
+        movedOrigins.add(pointKey(next[i], next[i + 1]));
+        next[i] = __round(__finite(next[i]) + dx, 3);
+        next[i + 1] = __round(__finite(next[i + 1]) + dy, 3);
+        changed = true;
+      }
+    }
+    if (changed) {
+      await eda.sch_PrimitiveWire.modify(__text(st.PrimitiveId), { line: next });
+      await __sleep(60);
+    }
+  }
+  if (movedOrigins.size) {
+    try {
+      const attrs = await __getAll(() => eda.sch_PrimitiveAttribute.getAll(), 3);
+      for (const attr of Array.isArray(attrs) ? attrs : []) {
+        const st = __state(attr);
+        const ax = __finite(st.X);
+        const ay = __finite(st.Y);
+        if (ax === null || ay === null) continue;
+        if (movedOrigins.has(pointKey(ax, ay))) {
+          rollback.attrs.push({ id: __text(st.PrimitiveId), x: ax, y: ay });
+          try {
+            await eda.sch_PrimitiveAttribute.modify(__text(st.PrimitiveId), {
+              x: __round(ax + dx, 3),
+              y: __round(ay + dy, 3)
+            });
+          } catch (attrError) { /* 标签联动失败不阻断主移动 */ }
+        }
+      }
+    } catch (attrCollectError) { /* 属性通道不可用时忽略 */ }
+  }
+  const props = { x: nx, y: ny };
+  if (rotation !== undefined && rotation !== null) props.rotation = rotation;
+  const modified = await eda.sch_PrimitiveComponent.modify(componentId, props);
+  if (!modified) throw new Error('SCH_PrimitiveComponent.modify 返回 undefined: ' + componentId);
+  await __sleep(250);
+  return {
+    before,
+    after: __state(modified),
+    dx,
+    dy,
+    movedWires: rollback.wires.length,
+    movedAttrs: rollback.attrs.length,
+    rollback
+  };
+}
+
+async function __rollbackSafeSchMove(descriptor) {
+  if (!descriptor) return;
+  for (const wire of descriptor.wires || []) {
+    try { await eda.sch_PrimitiveWire.modify(wire.id, { line: wire.line }); } catch (wireError) { /* 尽力回滚 */ }
+  }
+  for (const attr of descriptor.attrs || []) {
+    try { await eda.sch_PrimitiveAttribute.modify(attr.id, { x: attr.x, y: attr.y }); } catch (attrError) { /* 尽力回滚 */ }
+  }
+  const from = descriptor.from || {};
+  try {
+    await eda.sch_PrimitiveComponent.modify(descriptor.componentId, {
+      x: from.x,
+      y: from.y,
+      rotation: from.rotation
+    });
+  } catch (compError) { /* 尽力回滚 */ }
+  await __sleep(200);
 }
 
 async function __executeAction(action, precheck) {
@@ -3396,42 +3586,221 @@ async function __executeAction(action, precheck) {
         throw new Error('新增原理图矩形独立回读不匹配: ' + getMismatch.join(', '));
       }
     } else if (action.type === 'sch.move_component') {
-      // 自主化（2026-12-29）：原理图器件网格对齐——移器件原点到对齐位置。
-      // 注意必须用 sch_PrimitiveComponent 通道读写（旧实现误用 __readPcbState 读 PCB 器件）。
+      // 2026-12-30：原理图器件移动改为连线保持式（器件+附着导线端点+锚定属性联动）。
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
       await __openDocument(page.uuid);
-      const schBeforeObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
-      const before = (Array.isArray(schBeforeObjects) ? schBeforeObjects : [])
-        .map((item) => __state(item))
-        .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
-      if (!before) throw new Error('待移动原理图器件在实时页面中不存在: ' + p.primitiveId);
-      const props = { x: p.x, y: p.y, rotation: p.rotation };
-      const modifyResult = await eda.sch_PrimitiveComponent.modify(p.primitiveId, props);
-      if (!modifyResult) throw new Error('SCH_PrimitiveComponent.modify (move_component) 返回 undefined');
+      const moved = await __safeSchMoveComponent(p.primitiveId, p.x, p.y, p.rotation);
       result.mutated = true;
       result.modifiedScopes = ['schematic'];
       result.returnValue = {
         primitiveId: p.primitiveId,
-        object: __state(modifyResult),
-        offset: { dx: p.x - (__finite(before.X) || 0), dy: p.y - (__finite(before.Y) || 0) }
+        offset: { dx: moved.dx, dy: moved.dy },
+        movedWires: moved.movedWires,
+        movedAttrs: moved.movedAttrs
       };
-      await __sleep(250);
+      result.after = moved.after;
+      const mismatch = [];
+      if (!moved.after) {
+        mismatch.push('primitive-missing-after-move');
+      } else {
+        if (!__near(moved.after.X, p.x, 0.01)) mismatch.push('X');
+        if (!__near(moved.after.Y, p.y, 0.01)) mismatch.push('Y');
+      }
+      result.readbackValid = mismatch.length === 0;
+      if (!result.readbackValid) {
+        await __rollbackSafeSchMove(moved.rollback);
+        throw new Error('原理图器件移位置回读不匹配（已回滚连线/属性/器件）: ' + mismatch.join(', '));
+      }
+    } else if (action.type === 'sch.modify_string') {
+      // 2026-12-30：技能戳文本迁移/刷新（仅允许 JLC-EDA-LIVE 技能文本，preflight 已校验）。
+      const page = __findSchematicPage(p);
+      if (!page) throw new Error('实时工程中不存在目标原理图页面');
       await __openDocument(page.uuid);
-      const schAfterObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
-      const after = (Array.isArray(schAfterObjects) ? schAfterObjects : [])
-        .map((item) => __state(item))
+      const modifyResult = await eda.sch_PrimitiveText.modify(p.primitiveId, {
+        x: p.x,
+        y: p.y,
+        content: p.content,
+        rotation: __finite(p.rotation) === null ? 0 : p.rotation
+      });
+      if (!modifyResult) throw new Error('SCH_PrimitiveText.modify 返回 undefined: ' + p.primitiveId);
+      result.mutated = true;
+      result.modifiedScopes = ['schematic'];
+      result.returnValue = { primitiveId: p.primitiveId, object: __state(modifyResult) };
+      await __sleep(250);
+      const texts = await __getAll(() => eda.sch_PrimitiveText.getAll(), 3);
+      const after = (Array.isArray(texts) ? texts : []).map((item) => __state(item))
         .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
       result.after = after;
       const mismatch = [];
       if (!after) {
-        mismatch.push('primitive-missing-after-move');
+        mismatch.push('text-missing-after-modify');
       } else {
         if (!__near(after.X, p.x, 0.01)) mismatch.push('X');
         if (!__near(after.Y, p.y, 0.01)) mismatch.push('Y');
+        if (__text(after.Content) !== __text(p.content)) mismatch.push('Content');
       }
       result.readbackValid = mismatch.length === 0;
-      if (!result.readbackValid) throw new Error('原理图器件移位置回读不匹配: ' + mismatch.join(', '));
+      if (!result.readbackValid) throw new Error('原理图戳文本回读不匹配: ' + mismatch.join(', '));
+    } else if (action.type === 'sch.apply_layout') {
+      // 2026-12-30：原理图连线保持式批量布局；任一器件失败则整批回滚。
+      const page = __findSchematicPage(p);
+      if (!page) throw new Error('实时工程中不存在目标原理图页面');
+      await __openDocument(page.uuid);
+      const moves = Array.isArray(p.moves) ? p.moves : [];
+      const descriptors = [];
+      const done = [];
+      try {
+        for (const move of moves) {
+          const moved = await __safeSchMoveComponent(move.primitiveId, move.x, move.y, move.rotation);
+          descriptors.push(moved.rollback);
+          done.push({ primitiveId: move.primitiveId, dx: moved.dx, dy: moved.dy, movedWires: moved.movedWires });
+        }
+      } catch (batchError) {
+        for (const descriptor of descriptors.reverse()) {
+          await __rollbackSafeSchMove(descriptor);
+        }
+        throw new Error('sch.apply_layout 批量移动失败，已整批回滚: ' + __errorText(batchError));
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['schematic'];
+      result.returnValue = { moveCount: done.length, moves: done };
+      result.after = { moveCount: done.length };
+      result.readbackValid = done.length === moves.length;
+    } else if (action.type === 'pcb.auto_relayout') {
+      // 2026-12-30：PCB 全局自动重布局（原生 autoLayout + 整板重布线 + DRC=0 硬门禁 + 失败回滚）。
+      await __openDocument(__pcbInfo.uuid);
+      const compsBefore = await __getAll(() => eda.pcb_PrimitiveComponent.getAll(), 3);
+      const baselinePositions = (Array.isArray(compsBefore) ? compsBefore : []).map((c) => {
+        const st = __state(c);
+        return { id: __text(st.PrimitiveId), x: __finite(st.X), y: __finite(st.Y), rotation: __finite(st.Rotation), layer: __finite(st.Layer) };
+      }).filter((c) => c.id && c.x !== null && c.y !== null);
+      let layoutResult = null;
+      let routeResult = null;
+      let drc = null;
+      try {
+        try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+        await __sleep(1500);
+        layoutResult = await eda.pcb_Document.autoLayout();
+        await __sleep(2000);
+        if (p.reroute !== false) {
+          routeResult = await eda.pcb_Document.autoRouting();
+          await __sleep(4000);
+        }
+        drc = await eda.pcb_Drc.checkDetailed();
+        const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
+        const drcFailed = drc && __text(drc.state) === 'failed';
+        if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
+          throw new Error('全局重布局后 DRC 违规 ' + drcTotal + ' 个（state=' + __text(drc && drc.state) + '），执行回滚');
+        }
+      } catch (gateError) {
+        // 回滚全部器件坐标并重布线恢复连通。
+        for (const pos of baselinePositions) {
+          try { await eda.pcb_PrimitiveComponent.modify(pos.id, { x: pos.x, y: pos.y, rotation: pos.rotation, layer: pos.layer }); } catch (rbError) { /* 尽力 */ }
+        }
+        await __sleep(1000);
+        try { await eda.pcb_Document.clearRouting('all'); } catch (e2) { /* ignore */ }
+        await __sleep(800);
+        try { await eda.pcb_Document.autoRouting(); } catch (e3) { /* ignore */ }
+        await __sleep(2000);
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.rolledBack = true;
+        result.returnValue = { layout: layoutResult, route: routeResult, drc: drc && { state: drc.state, totalCount: drc.totalCount }, baselineCount: baselinePositions.length };
+        throw gateError;
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = {
+        engine: 'native',
+        layout: layoutResult ? { success: layoutResult.success, totalComponentsCount: layoutResult.totalComponentsCount, successComponentsCount: layoutResult.successComponentsCount, failedComponents: layoutResult.failedComponents, duration: layoutResult.duration } : null,
+        route: routeResult ? { success: routeResult.success, totalNetsCount: routeResult.totalNetsCount, successNetsCount: routeResult.successNetsCount, failedNets: routeResult.failedNets, duration: routeResult.duration } : null,
+        drc: drc ? { state: drc.state, totalCount: drc.totalCount } : null,
+        componentCount: baselinePositions.length
+      };
+      result.after = result.returnValue;
+      result.readbackValid = Boolean(layoutResult && layoutResult.success !== false);
+    } else if (action.type === 'pcb.apply_layout_plan') {
+      // 2026-12-30：大模型布局计划批量落位 + 整板重布线 + DRC=0 硬门禁；优先命令组原子回滚，否则手动回滚坐标。
+      await __openDocument(__pcbInfo.uuid);
+      const moves = Array.isArray(p.moves) ? p.moves : [];
+      const compsNow = await __getAll(() => eda.pcb_PrimitiveComponent.getAll(), 3);
+      const byId = new Map((Array.isArray(compsNow) ? compsNow : []).map((c) => [__text(__state(c).PrimitiveId), __state(c)]));
+      const byDesignator = new Map((Array.isArray(compsNow) ? compsNow : []).map((c) => [__text(__state(c).Designator), __state(c)]));
+      const resolved = [];
+      const baselinePositions = [];
+      for (const move of moves) {
+        const current = (move.primitiveId && byId.get(__text(move.primitiveId)))
+          || (move.designator && byDesignator.get(__text(move.designator)));
+        if (!current) throw new Error('布局计划器件在实时 PCB 不存在: ' + __text(move.primitiveId || move.designator));
+        const id = __text(current.PrimitiveId);
+        baselinePositions.push({ id, x: __finite(current.X), y: __finite(current.Y), rotation: __finite(current.Rotation), layer: __finite(current.Layer) });
+        const target = { x: move.x, y: move.y };
+        if (move.rotation !== undefined && move.rotation !== null) target.rotation = move.rotation;
+        if (move.layer !== undefined) target.layer = move.layer;
+        resolved.push({ id, target });
+      }
+      let groupId = null;
+      try {
+        if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
+          const group = await eda.pcb_Document.beginCommandGroup('jlc-pcb-layout-plan');
+          groupId = group && group.groupId ? group.groupId : null;
+        }
+      } catch (groupError) { groupId = null; }
+      let routeResult = null;
+      let drc = null;
+      try {
+        try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+        await __sleep(1200);
+        for (const item of resolved) {
+          await eda.pcb_PrimitiveComponent.modify(item.id, item.target);
+          await __sleep(80);
+        }
+        await __sleep(1000);
+        if (p.reroute !== false) {
+          routeResult = await eda.pcb_Document.autoRouting();
+          await __sleep(4000);
+        }
+        drc = await eda.pcb_Drc.checkDetailed();
+        const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
+        const drcFailed = drc && __text(drc.state) === 'failed';
+        if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
+          throw new Error('布局计划执行后 DRC 违规 ' + drcTotal + ' 个，回滚布局');
+        }
+        if (groupId) {
+          try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (commitError) { /* 提交失败不影响已落盘语义 */ }
+        }
+      } catch (gateError) {
+        let groupRolledBack = false;
+        if (groupId) {
+          try { groupRolledBack = await eda.pcb_Document.rollbackCommandGroup(groupId); } catch (rbgError) { groupRolledBack = false; }
+        }
+        if (!groupRolledBack) {
+          for (const pos of baselinePositions) {
+            try { await eda.pcb_PrimitiveComponent.modify(pos.id, { x: pos.x, y: pos.y, rotation: pos.rotation, layer: pos.layer }); } catch (rbError) { /* 尽力 */ }
+          }
+          await __sleep(800);
+          try { await eda.pcb_Document.clearRouting('all'); } catch (e2) { /* ignore */ }
+          await __sleep(600);
+          try { await eda.pcb_Document.autoRouting(); } catch (e3) { /* ignore */ }
+          await __sleep(2000);
+        }
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.rolledBack = true;
+        result.returnValue = { moveCount: resolved.length, groupRolledBack, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+        throw gateError;
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = {
+        moveCount: resolved.length,
+        route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
+        drc: drc ? { state: drc.state, totalCount: drc.totalCount } : null,
+        commandGroup: groupId ? 'committed' : 'unavailable'
+      };
+      result.after = result.returnValue;
+      result.readbackValid = true;
     } else if (action.type === 'pcb.modify_attribute') {
       await __openDocument(__pcbInfo.uuid);
       const before = await __readPcbState('attribute', p.primitiveId);
@@ -3972,11 +4341,15 @@ function applyPlan(options) {
   let invocationError = null;
   try {
     // 超时预算：默认 360s 覆盖框/文本等轻动作；每个 pcb.move_component 含 clearRouting+autoRouting+DRC 重事务，
-    // 按 240s/个追加，硬上限 1800s（30 分钟）。可用 o.timeout 显式覆盖。
+    // 按 240s/个追加；pcb.auto_relayout / pcb.apply_layout_plan 含一次完整 autoLayout(≈60s)+autoRouting(≈370s)+DRC，
+    // 按 900s/个追加；硬上限 1800s（30 分钟）。可用 o.timeout 显式覆盖。
     const heavyMoveCount = Array.isArray(plan.actions)
       ? plan.actions.filter((a) => a && a.type === 'pcb.move_component').length
       : 0;
-    const adaptiveTimeout = Math.min(1800000, 360000 + heavyMoveCount * 240000);
+    const relayoutCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && (a.type === 'pcb.auto_relayout' || a.type === 'pcb.apply_layout_plan')).length
+      : 0;
+    const adaptiveTimeout = Math.min(1800000, 360000 + heavyMoveCount * 240000 + relayoutCount * 900000);
     jlc.withProjectSession(o.cliInfo, o.projectInfo, (context) => {
       sessionContext = context;
       raw = jlc.invoke(o.cliInfo, context.sessionId, LIVE_APPLIER, {

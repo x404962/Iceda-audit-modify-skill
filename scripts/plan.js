@@ -22,8 +22,14 @@ const ALLOWED_ACTIONS = new Set([
   'pcb.move_component',
   'pcb.modify_silk',
   'pcb.swap_footprint',
-  // 自主化（2026-12-29）：原理图器件网格对齐。
-  'sch.move_component'
+  // 自主化（2026-12-29）：原理图器件网格对齐（默认关闭，显式 --sch-grid-align 启用；执行端连线联动）。
+  'sch.move_component',
+  // 2026-12-30：技能戳文本自愈（移位+刷新）、原理图连线保持式批量布局。
+  'sch.modify_string',
+  'sch.apply_layout',
+  // 2026-12-30：PCB 全局重布局兜底（原生 autoLayout 或大模型布局计划），DRC=0 硬门禁+失败回滚。
+  'pcb.auto_relayout',
+  'pcb.apply_layout_plan'
 ]);
 
 const ALLOWED_PARAM_FIELDS = Object.freeze({
@@ -47,6 +53,22 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   'sch.move_component': new Set([
     'projectId', 'schematicName', 'pageName', 'primitiveId',
     'x', 'y', 'rotation'
+  ]),
+  // 2026-12-30：既有原理图文本（技能戳）移位/刷新。
+  'sch.modify_string': new Set([
+    'projectId', 'schematicName', 'pageName', 'primitiveId',
+    'x', 'y', 'content', 'rotation', 'controlled'
+  ]),
+  // 2026-12-30：原理图连线保持式批量布局；moves=[{primitiveId,x,y,rotation?}]。
+  'sch.apply_layout': new Set([
+    'projectId', 'schematicName', 'pageName', 'moves', 'controlled'
+  ]),
+  // 2026-12-30：PCB 全局重布局兜底动作参数。
+  'pcb.auto_relayout': new Set([
+    'engine', 'reroute', 'drcGate', 'maxDrcViolations', 'controlled'
+  ]),
+  'pcb.apply_layout_plan': new Set([
+    'moves', 'fixedDesignators', 'reroute', 'drcGate', 'maxDrcViolations', 'controlled'
   ]),
   'pcb.create_string': new Set([
     'layer', 'x', 'y', 'text', 'fontFamily', 'fontSize', 'lineWidth',
@@ -2447,7 +2469,13 @@ function schematicFrameConflicts(box, module, context) {
       reason: context.titleBlock.status === 'blocked' ? 'title-block-geometry-blocked' : 'title-block-geometry-unresolved'
     });
   } else if (context.titleBlock && context.titleBlock.status === 'ready'
-    && context.titleBlock.obstacle && schematicRectsOverlap(box, context.titleBlock.obstacle.box)) {
+    && context.titleBlock.obstacle && schematicRectsOverlap({
+      // 生成矩形线宽会在核心框外扩约 0.5 单位；按渲染后 BBox 与标题栏比较，避免贴边即重叠。
+      minX: box.minX - 0.5,
+      minY: box.minY - 0.5,
+      maxX: box.maxX + 0.5,
+      maxY: box.maxY + 0.5
+    }, context.titleBlock.obstacle.box)) {
     conflicts.push({
       kind: '标题栏',
       id: 'title-block',
@@ -3321,7 +3349,12 @@ function buildSchematicRectangles(context) {
       // 坐标口径：原理图 EDA 坐标 1 单位 = 10mil = 0.254mm（A4 横向标定页 1170x825 单位 = 297x210mm），
       // 因此 100mil 网格 = 10 个坐标单位；move_component 的 x/y 是器件原点，必须对原点吸附，不能用 BBox 左下角。
       const SCHEMATIC_COMPONENT_GRID_UNITS = 10;
-      for (const part of module.ownedParts) {
+      // 2026-12-29 实测：仅 sch_PrimitiveComponent.modify 移动器件不会同步移动附着导线，曾导致网表 26→25、
+      // ERC 2→7 警告、PCB DRC Netlist Error。2026-12-30 起执行端改为“器件+附着导线端点+锚定属性”
+      // 连线保持式联动（apply-plan.js __safeSchMoveComponent）；但网格吸附价值低且属高风险写操作，
+      // 默认仍不生成 sch.move_component，仅当显式 --sch-grid-align（options.schGridAlign=true）时启用。
+      const ENABLE_SCHEMATIC_GRID_MOVE = options.schGridAlign === true;
+      if (ENABLE_SCHEMATIC_GRID_MOVE) for (const part of module.ownedParts) {
         if (!part || !part.id || !part.box) continue;
         const originX = finiteNumber(part.part && part.part.X) !== null
           ? finiteNumber(part.part && part.part.X)
@@ -3503,6 +3536,317 @@ function existingPcbMarker(snapshot) {
   return strings.find((item) => normalizeMarker(
     item.Text !== undefined ? item.Text : item.Content
   ).includes('JLC-EDA-LIVE')) || null;
+}
+
+// ===== 2026-12-30：技能戳文本自愈（“黑字压框”根因修复）=====
+// 旧版本技能把摘要戳写成原理图自由文本（如 “JLC-EDA-LIVE V1.2 | 2026-12-27 | 基线 1错误…”），
+// 新版本模块框按内容包围体重建后，框边恰好穿过该戳文本（实测戳 BBox Y[190,198] 与新框边 Y=194 相交）。
+// 戳文本属于技能元数据：规划器把它从“模块内容归属”中豁免，但必须对“框边几何冲突”负责——
+// 检测到相交即生成 sch.modify_string，把戳迁移到最近的空白页脚槽位并刷新为本次真实计数。
+function buildCanonicalStampContent(snapshot, audit, now) {
+  const d = now instanceof Date ? now : new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dateText = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const ercCounts = (snapshot && snapshot.schematic && snapshot.schematic.erc && snapshot.schematic.erc.counts) || {};
+  const statusCounts = (audit && audit.summary && audit.summary.statusCounts) || {};
+  const ercError = finiteNumber(ercCounts.error) || 0;
+  const ercWarn = finiteNumber(ercCounts.warn) || 0;
+  const warnCount = finiteNumber(statusCounts.warning) || 0;
+  const blockedCount = finiteNumber(statusCounts.blocked) || 0;
+  return `JLC-EDA-LIVE V2.0 | ${dateText} | ERC ${ercError}错误/${ercWarn}警告 | 审计 ${warnCount}警告/${blockedCount}阻塞 | 详见修改报告`;
+}
+
+function stampMeasuredBox(item) {
+  const explicit = common.normalizeBox(item && item.BBox);
+  if (explicit) return explicit;
+  const x = finiteNumber(item && item.X);
+  const y = finiteNumber(item && item.Y);
+  if (x === null || y === null) return null;
+  return { minX: x, minY: y, maxX: x + 230, maxY: y + 8, width: 230, height: 8 };
+}
+
+function stampTargetFrame(item, content, x, y) {
+  const base = stampMeasuredBox(item);
+  const nx = finiteNumber(x);
+  const ny = finiteNumber(y);
+  if (!base || nx === null || ny === null) return null;
+  const oldLen = Math.max(8, String((item && item.Content) || '').length);
+  const newLen = Math.max(8, String(content || (item && item.Content) || '').length);
+  const ratio = Math.min(1.8, Math.max(0.7, newLen / oldLen));
+  const width = Math.max(20, (base.maxX - base.minX) * ratio);
+  const height = Math.max(6, base.maxY - base.minY);
+  return { minX: nx, minY: ny, maxX: nx + width, maxY: ny + height, width, height };
+}
+
+function stampObstacleList(page, extraRectangles) {
+  const list = [];
+  for (const r of (page && page.rectangles) || []) {
+    const box = rectangleFrame(r);
+    if (box) list.push({ kind: '既有矩形', id: common.text(r.PrimitiveId), box });
+  }
+  for (const r of extraRectangles || []) {
+    if (r && r.box) list.push({ kind: '计划矩形', id: r.id || null, box: r.box });
+  }
+  const titleInfo = schematicTitleBlockInfo(page);
+  if (titleInfo && titleInfo.status === 'ready' && titleInfo.obstacle && titleInfo.obstacle.box) {
+    list.push({ kind: '标题栏', id: 'title-block', box: titleInfo.obstacle.box });
+  }
+  for (const t of (page && page.texts) || []) {
+    if (isSkillAnnotationText(t.Content)) continue;
+    const box = schematicObservedTextFrame(t, 'Content', 14, 0);
+    if (box) list.push({ kind: '文本', id: common.text(t.PrimitiveId), box });
+  }
+  return list;
+}
+
+function stampEdgeConflict(stampBox, obstacles) {
+  if (!stampBox) return false;
+  return (obstacles || []).some((o) => {
+    if (!o || !o.box || o.kind === '文本') return false;
+    if (!schematicRectsOverlap(stampBox, o.box)) return false;
+    // 完全落在障碍内部（留 0.5 单位容差）属于“框内文本”，不是边线穿越。
+    const shrunk = {
+      minX: o.box.minX + 0.5, minY: o.box.minY + 0.5,
+      maxX: o.box.maxX - 0.5, maxY: o.box.maxY - 0.5
+    };
+    return !common.rectInside(stampBox, shrunk);
+  });
+}
+
+function findStampRelocationSlot(page, item, content, obstacles) {
+  const seedX = finiteNumber(item && item.X);
+  const seedY = finiteNumber(item && item.Y);
+  const geometry = page && page.geometry;
+  if (seedX === null || seedY === null || !geometry) return null;
+  const seedFrame = stampTargetFrame(item, content, seedX, seedY);
+  const width = seedFrame ? seedFrame.width : 230;
+  const height = seedFrame ? seedFrame.height : 8;
+  const step = 5;
+  const maxRadius = 220;
+  let best = null;
+  let bestScore = Infinity;
+  for (let dy = -maxRadius; dy <= maxRadius; dy += step) {
+    for (let dx = -maxRadius; dx <= maxRadius; dx += step) {
+      const x = seedX + dx;
+      const y = seedY + dy;
+      const box = { minX: x, minY: y, maxX: x + width, maxY: y + height, width, height };
+      if (!common.rectInside(box, geometry)) continue;
+      const hit = (obstacles || []).some((o) => o.box && schematicRectsOverlap(box, expandBox(o.box, 1)));
+      if (hit) continue;
+      // 评分：位移最小；优先向页脚方向（Y 减小，即视觉下方）避让框边，其次上方。
+      const distance = Math.hypot(dx, dy);
+      const verticalBias = dy < 0 ? 0 : dy > 0 ? 8 : 4;
+      const score = distance + verticalBias + Math.abs(dx) * 0.05;
+      if (score < bestScore) {
+        bestScore = score;
+        best = { x: common.round(x, 2), y: common.round(y, 2), box };
+      }
+    }
+  }
+  return best;
+}
+
+function buildStampReconcileActions(context) {
+  const snapshot = context && context.snapshot;
+  const audit = context && context.audit;
+  const page = context && context.page;
+  if (!page) return { actions: [], skipped: [] };
+  const stamps = (page.texts || []).filter((t) => isSkillAnnotationText(t.Content));
+  if (!stamps.length) return { actions: [], skipped: [] };
+  const content = buildCanonicalStampContent(snapshot, audit, context.now);
+  const baseObstacles = stampObstacleList(page, context.extraRectangles || []);
+  const movedBoxes = [];
+  const actions = [];
+  const skipped = [];
+  stamps.forEach((stamp) => {
+    const measured = stampMeasuredBox(stamp);
+    const obstacles = baseObstacles.concat(movedBoxes.map((box) => ({ kind: '已调整戳文本', id: null, box })));
+    if (!stampEdgeConflict(measured, obstacles)) {
+      skipped.push({
+        target: 'sch.modify_string',
+        reason: '技能戳文本与模块框边/标题栏无几何冲突，保持原位。',
+        evidence: { primitiveId: stamp.PrimitiveId, x: stamp.X, y: stamp.Y }
+      });
+      return;
+    }
+    const slot = findStampRelocationSlot(page, stamp, content, obstacles);
+    if (!slot) {
+      skipped.push({
+        target: 'sch.modify_string',
+        reason: '检测到技能戳文本与框线相交，但页面内未找到安全移位槽位；保留现场并在报告列示。',
+        evidence: { primitiveId: stamp.PrimitiveId, x: stamp.X, y: stamp.Y }
+      });
+      return;
+    }
+    movedBoxes.push(slot.box);
+    actions.push({
+      type: 'sch.modify_string',
+      controlled: true,
+      target: {
+        schematicName: page.schematicName,
+        pageName: page.name,
+        primitiveId: stamp.PrimitiveId
+      },
+      params: {
+        projectId: snapshot.meta.project.projectId,
+        schematicName: page.schematicName,
+        pageName: page.name,
+        primitiveId: stamp.PrimitiveId,
+        x: slot.x,
+        y: slot.y,
+        content,
+        rotation: finiteNumber(stamp.Rotation) || 0,
+        controlled: true
+      },
+      reason: `技能版本戳文本（${String(stamp.Content || '').slice(0, 42)}…）与模块框边/标题栏几何相交（框线穿过文字的“黑字压框”）；戳文本为技能元数据，自动迁移到邻近空白槽位并刷新为本次实时 ERC/审计计数。`,
+      expectedChange: `戳文本 ${stamp.PrimitiveId} 从 (${stamp.X},${stamp.Y}) 迁至 (${slot.x},${slot.y})，迁移后不与任何框边/标题栏/其他文本相交，内容刷新为本次运行摘要。`,
+      sourceRuleIds: ['sch_modular_zone', 'sch_title_info'],
+      placement: {
+        from: { x: stamp.X, y: stamp.Y, box: measured },
+        to: { x: slot.x, y: slot.y, box: slot.box },
+        strategy: 'nearest-free-footer-slot'
+      }
+    });
+  });
+  return { actions, skipped };
+}
+
+// ===== 2026-12-30：PCB 全局重布局兜底（原生 autoLayout / 大模型布局计划）=====
+function buildPcbRelayoutAction(context) {
+  const mode = common.text(context && context.pcbRelayoutMode || 'auto').toLowerCase();
+  const layoutPlan = context && context.pcbLayoutPlan;
+  const pcb = context && context.pcb;
+  const snapshot = context && context.snapshot;
+  if (mode === 'off' && !layoutPlan) return { action: null, skipped: [] };
+  const base = {
+    controlled: true,
+    sourceRuleIds: ['pcb_silk_no_overlap', 'pcb_drc'],
+    target: { scope: 'pcb' }
+  };
+  if (layoutPlan && Array.isArray(layoutPlan.placements) && layoutPlan.placements.length) {
+    const moves = layoutPlan.placements.map((item) => {
+      const move = {
+        primitiveId: common.text(item.primitiveId) || null,
+        designator: common.text(item.designator) || null,
+        x: finiteNumber(item.x),
+        y: finiteNumber(item.y)
+      };
+      const rotation = finiteNumber(item.rotation);
+      if (rotation !== null) move.rotation = rotation;
+      return move;
+    }).filter((m) => m.x !== null && m.y !== null && (m.primitiveId || m.designator));
+    return {
+      action: Object.assign({}, base, {
+        type: 'pcb.apply_layout_plan',
+        params: {
+          moves,
+          fixedDesignators: Array.isArray(layoutPlan.fixedDesignators) ? layoutPlan.fixedDesignators.map(common.text) : [],
+          reroute: layoutPlan.reroute !== false,
+          drcGate: true,
+          maxDrcViolations: 0,
+          controlled: true
+        },
+        reason: '局部逃逸无法消除全部丝印/布局残余时，由调用技能的大模型基于实时布局清单提交整板布局坐标；技能侧校验板框/ID/位移后批量执行 clearRouting→批量移动→autoRouting→DRC 硬门禁，DRC 非零自动回滚。',
+        expectedChange: `按大模型布局计划批量移动 ${moves.length} 个器件并整板重布线，DRC=0，丝印碰撞显著下降或清零；失败自动回滚全部位置。`
+      }),
+      skipped: []
+    };
+  }
+  if (mode === 'native') {
+    return {
+      action: Object.assign({}, base, {
+        type: 'pcb.auto_relayout',
+        params: { engine: 'native', reroute: true, drcGate: true, maxDrcViolations: 0, controlled: true },
+        reason: '用户/调用方显式要求 PCB 全局自动重新布局：调用嘉立创 EDA 原生 pcb_Document.autoLayout 重排全部器件，随后整板自动布线并以官方 DRC=0 为硬门禁；失败自动回滚到布局前器件坐标并重布线恢复连通。',
+        expectedChange: '原生自动布局完成全部可布局器件，autoRouting 连通全部网络，DRC 违规 0；若门禁失败则回滚，工程恢复到运行前布局。'
+      }),
+      skipped: []
+    };
+  }
+  // auto（默认安全策略）：脚本不自动执行会搬动全部器件（含连接器/开关等机械锚点）的原生盲排。
+  // 实测 pcb_Document.autoLayout 会把 J1/J2/SW1 等锚点一并移到板中央并旋转（2026-12-30 沙箱证据），
+  // 虽可做到 DRC=0，但可能破坏结构接口与美观。此处只输出结构化升级提示，由调用技能的大模型读取
+  // layout-manifest 后提交 --pcb-layout-plan（pcb.apply_layout_plan，锚点固定+DRC 门禁+回滚）；
+  // 无大模型在场且用户显式授权时可用 --pcb-relayout native 启用原生盲排。
+  const metrics = context && context.silkMetrics;
+  const residual = metrics ? finiteNumber(metrics.builtinLayoutResidualCount) : null;
+  const localMoveCount = finiteNumber(context && context.localMoveCount) || 0;
+  if (mode === 'auto' && localMoveCount === 0 && residual > 0) {
+    return {
+      action: null,
+      skipped: [{
+        target: 'pcb.auto_relayout',
+        reason: `局部逃逸本轮无可用移动且仍有 ${residual} 处内建丝印/布局残余；已生成 layout-manifest。安全升级路径：调用技能的大模型基于清单提交 jlc-eda-live/pcb-layout-plan/v1 布局计划（--pcb-layout-plan，固定连接器/开关等机械锚点，整组对齐），或在显式授权后使用 --pcb-relayout native 调用原生自动布局；两条路径均执行 clearRouting→移动→autoRouting→DRC=0 硬门禁，失败自动回滚。`,
+        evidence: { residual, policy: 'llm-plan-first-native-on-explicit-authorization' }
+      }]
+    };
+  }
+  return { action: null, skipped: [] };
+}
+
+function buildSchLayoutAction(context) {
+  const plan = context && context.schLayoutPlan;
+  const page = context && context.page;
+  const snapshot = context && context.snapshot;
+  if (!plan || !Array.isArray(plan.placements) || !plan.placements.length || !page) return null;
+  const moves = plan.placements.map((item) => {
+    const move = {
+      primitiveId: common.text(item.primitiveId) || null,
+      designator: common.text(item.designator) || null,
+      x: finiteNumber(item.x),
+      y: finiteNumber(item.y)
+    };
+    const rotation = finiteNumber(item.rotation);
+    if (rotation !== null) move.rotation = rotation;
+    return move;
+  }).filter((m) => m.primitiveId && m.x !== null && m.y !== null);
+  if (!moves.length) return null;
+  return {
+    type: 'sch.apply_layout',
+    controlled: true,
+    target: { schematicName: page.schematicName, pageName: page.name },
+    params: {
+      projectId: snapshot.meta.project.projectId,
+      schematicName: page.schematicName,
+      pageName: page.name,
+      moves,
+      controlled: true
+    },
+    reason: '调用技能的大模型在常规网格对齐无法满足可读性时提交原理图布局计划；执行端对每个器件做“器件+附着导线端点+锚定属性”的连线保持式联动，避免 sch.PrimitiveComponent.modify 单独移动撕断导线（2026-12-29 实测 26→25 网、ERC 2→7 警告、PCB DRC Netlist Error）。',
+    expectedChange: `连线保持式移动 ${moves.length} 个原理图器件，网表网络数与 ERC 违规数不增加；异常时整批回滚。`,
+    sourceRuleIds: ['sch_layout_readable', 'sch_erc']
+  };
+}
+
+// 大模型布局计划文件 schema：jlc-eda-live/pcb-layout-plan/v1 与 /sch-layout-plan/v1。
+// 仅做文件级结构规范化；与实时快照相关的 ID/板框/页面校验由 validatePlan 完成。
+function normalizeLayoutPlanFile(json, kind) {
+  const errors = [];
+  if (!json || typeof json !== 'object') return { plan: null, errors: ['布局计划文件必须为 JSON 对象'] };
+  const expectedSchema = kind === 'sch'
+    ? 'jlc-eda-live/sch-layout-plan/v1'
+    : 'jlc-eda-live/pcb-layout-plan/v1';
+  if (common.text(json.schema) !== expectedSchema) {
+    errors.push(`schema 必须为 ${expectedSchema}`);
+  }
+  const placements = Array.isArray(json.placements) ? json.placements : [];
+  if (!placements.length) errors.push('placements 必须为非空数组');
+  placements.forEach((item, i) => {
+    if (!item || typeof item !== 'object') { errors.push(`placements[${i}] 必须为对象`); return; }
+    if (!common.text(item.primitiveId) && !common.text(item.designator)) {
+      errors.push(`placements[${i}] 需要 primitiveId 或 designator`);
+    }
+    if (!isStrictFinite(item.x) || !isStrictFinite(item.y)) {
+      errors.push(`placements[${i}] 的 x/y 必须为有限 number（PCB 单位 mil；原理图单位=10mil）`);
+    }
+    if (item.rotation !== undefined && !isStrictFinite(item.rotation)) {
+      errors.push(`placements[${i}].rotation 必须为有限 number`);
+    }
+  });
+  if (kind === 'pcb' && json.fixedDesignators !== undefined && !Array.isArray(json.fixedDesignators)) {
+    errors.push('fixedDesignators 必须为字符串数组');
+  }
+  return { plan: errors.length ? null : json, errors };
 }
 
 function buildSchematicAction(context) {
@@ -4198,7 +4542,8 @@ function buildPlan(options) {
     ruleIds,
     options: {
       repairExistingFrames,
-      trustedFrames
+      trustedFrames,
+      schGridAlign: o.schGridAlign === true
     }
   });
   actions.push(...rectangleResult.actions);
@@ -4216,6 +4561,21 @@ function buildPlan(options) {
       label: '计划新增矩形',
       box: action.placement.actualFrame
     }));
+
+  // 2026-12-30：技能戳文本压框自愈（迁移遗留 JLC-EDA-LIVE 摘要文本并刷新计数）。
+  const stampReconcile = buildStampReconcileActions({
+    snapshot,
+    audit,
+    page,
+    now,
+    extraRectangles: rectangleObstacles
+  });
+  actions.push(...stampReconcile.actions);
+  skipped.push(...stampReconcile.skipped);
+
+  // 2026-12-30：大模型原理图布局计划（连线保持式批量移动），仅在显式提供时生成。
+  const schLayoutAction = buildSchLayoutAction({ snapshot, page, schLayoutPlan: o.schLayoutPlan });
+  if (schLayoutAction) actions.push(schLayoutAction);
 
   const schematic = buildSchematicAction({
     snapshot,
@@ -4263,6 +4623,20 @@ function buildPlan(options) {
   });
   actions.push(...silkResidual.actions);
   skipped.push(...silkResidual.skipped);
+
+  // 2026-12-30：局部逃逸受限/用户显式要求时，升级 PCB 全局重布局（原生 autoLayout 或大模型布局计划）。
+  const silkRule = ruleMap.get('pcb_silk_no_overlap');
+  const silkMetrics = silkRule && silkRule.metrics || null;
+  const relayout = buildPcbRelayoutAction({
+    pcbRelayoutMode: o.pcbRelayoutMode,
+    pcbLayoutPlan: o.pcbLayoutPlan,
+    snapshot,
+    pcb,
+    silkMetrics,
+    localMoveCount: silkResidual.actions.filter((a) => a && a.type === 'pcb.move_component').length
+  });
+  if (relayout.action) actions.push(relayout.action);
+  skipped.push(...relayout.skipped);
 
   actions.forEach((action, index) => {
     action.id = `ACT-${String(index + 1).padStart(3, '0')}`;
@@ -4486,6 +4860,19 @@ function validatePlan(plan, snapshot) {
       .filter((item) => item && item.Key === 'Designator'),
     strings: Array.from(virtualStrings.values())
   });
+  // 2026-12-30：预扫描戳文本自愈动作，供 sch.add_rectangle 判定“同一计划内戳已迁离框边”。
+  const stampMoves = new Map();
+  for (const preAction of plan.actions || []) {
+    if (!preAction || preAction.type !== 'sch.modify_string') continue;
+    const pp = preAction.params || {};
+    if (!common.text(pp.primitiveId)) continue;
+    const prePage = pageByNames(snapshot, pp.schematicName, pp.pageName);
+    const stampItem = prePage && (prePage.texts || []).find((t) => common.text(t.PrimitiveId) === common.text(pp.primitiveId));
+    if (!stampItem) continue;
+    stampMoves.set(common.text(pp.primitiveId), {
+      x: pp.x, y: pp.y, content: common.text(pp.content) || common.text(stampItem.Content)
+    });
+  }
   for (let index = 0; index < plan.actions.length; index += 1) {
     const action = plan.actions[index] || {};
     const prefix = `动作[${index}]`;
@@ -4612,6 +4999,24 @@ function validatePlan(plan, snapshot) {
           const noteCollision = nonTitleTexts.find((text) => (
             schematicRectsOverlap(frame, text.box) && !common.rectInside(text.box, frame)
           ));
+          // 技能戳文本（2026-12-30 黑字压框修复）：同计划存在 sch.modify_string 迁移时按迁移后框判定；
+          // 否则框边穿越戳文本（戳未完整落在框内）即拒绝，强制规划器先生成戳自愈动作。
+          const stampEdgeCollision = (page.texts || [])
+            .filter((item) => isSkillAnnotationText(item && item.Content))
+            .map((item) => {
+              const id = common.text(item.PrimitiveId);
+              const moved = stampMoves.get(id);
+              const box = moved
+                ? stampTargetFrame(item, moved.content, moved.x, moved.y)
+                : stampMeasuredBox(item);
+              return { id, box };
+            })
+            .find((entry) => entry.box
+              && schematicRectsOverlap(frame, entry.box)
+              && !common.rectInside(entry.box, {
+                minX: frame.minX + 0.5, minY: frame.minY + 0.5,
+                maxX: frame.maxX - 0.5, maxY: frame.maxY - 0.5
+              }));
           const titleBlockInfo = schematicTitleBlockInfo(page);
           const titleBlockConflict = titleBlockBlocks(titleBlockInfo.status)
             ? { kind: '标题栏', id: 'title-block', label: titleBlockInfo.status === 'blocked' ? '标题栏几何已阻塞，需人工确认' : '标题栏几何不可用，需人工确认' }
@@ -4641,6 +5046,8 @@ function validatePlan(plan, snapshot) {
             errors.push(`${prefix} 矩形与有效闭合多边形 ${polygonCollision.PrimitiveId || ''} 相交`);
           } else if (noteCollision) {
             errors.push(`${prefix} 矩形边界穿过其他文本 ${noteCollision.id || ''}`);
+          } else if (stampEdgeCollision) {
+            errors.push(`${prefix} 矩形边线穿过技能戳文本 ${stampEdgeCollision.id || ''}；需同计划包含 sch.modify_string 将戳迁移到无冲突槽位`);
           } else {
             const key = pageKey(page);
             const current = virtualRectangles.get(key) || [];
@@ -5316,6 +5723,104 @@ function validatePlan(plan, snapshot) {
           errors.push(`${prefix} 走线端点超出板框`);
         }
       }
+    } else if (action.type === 'sch.modify_string') {
+      // 技能戳文本移位/刷新：必须命中基线中的既有技能文本，目标框不得压框边/标题栏/其他文本。
+      if (common.text(params.projectId) !== snapshotProjectId) {
+        errors.push(`${prefix}.params.projectId 必须等于基线实时 projectId`);
+      }
+      for (const key of ['schematicName', 'pageName', 'primitiveId', 'content']) {
+        if (typeof params[key] !== 'string' || !common.text(params[key])) {
+          errors.push(`${prefix}.params.${key} 必须为非空 string`);
+        }
+      }
+      const page = pageByNames(snapshot, params.schematicName, params.pageName);
+      const stampItem = page && (page.texts || []).find((t) => common.text(t.PrimitiveId) === common.text(params.primitiveId));
+      if (!page) {
+        errors.push(`${prefix} 目标原理图页面不存在`);
+      } else if (!stampItem) {
+        errors.push(`${prefix} 目标文本 primitiveId 不存在于基线页面`);
+      } else if (!isSkillAnnotationText(stampItem.Content)) {
+        errors.push(`${prefix} sch.modify_string 仅允许迁移技能自身版本戳文本，禁止修改用户文本`);
+      } else {
+        const xyOk = ['x', 'y'].every((key) => requireStrictNumber(errors, `${prefix}.params.${key}`, params[key]));
+        requireStrictNumber(errors, `${prefix}.params.rotation`, params.rotation);
+        if (params.controlled !== true) errors.push(`${prefix} sch.modify_string 必须 controlled=true`);
+        if (xyOk && page.geometry) {
+          const targetFrame = stampTargetFrame(stampItem, params.content, params.x, params.y);
+          if (!targetFrame || !common.rectInside(targetFrame, page.geometry)) {
+            errors.push(`${prefix} 戳文本目标框超出页面边界`);
+          } else {
+            const obstacles = stampObstacleList(page, (virtualRectangles.get(pageKey(page)) || []).map((v) => ({
+              id: v.id, box: v.box
+            })));
+            const collision = obstacles.find((o) => o.box && schematicRectsOverlap(targetFrame, expandBox(o.box, 0.5)));
+            if (collision) {
+              errors.push(`${prefix} 戳文本目标位置与${collision.kind} ${collision.id || ''} 冲突`);
+            }
+          }
+        }
+      }
+    } else if (action.type === 'sch.apply_layout') {
+      if (common.text(params.projectId) !== snapshotProjectId) {
+        errors.push(`${prefix}.params.projectId 必须等于基线实时 projectId`);
+      }
+      const page = pageByNames(snapshot, params.schematicName, params.pageName);
+      if (!page) errors.push(`${prefix} 目标原理图页面不存在`);
+      if (params.controlled !== true) errors.push(`${prefix} sch.apply_layout 必须 controlled=true`);
+      const moves = Array.isArray(params.moves) ? params.moves : [];
+      if (!moves.length) errors.push(`${prefix}.params.moves 必须为非空数组`);
+      const seenSch = new Set();
+      for (const [mi, move] of moves.entries()) {
+        const label = `${prefix}.moves[${mi}]`;
+        const id = common.text(move && move.primitiveId);
+        if (!id) { errors.push(`${label}.primitiveId 必须为非空 string`); continue; }
+        if (seenSch.has(id)) errors.push(`${label} 器件在同一布局计划中重复`);
+        seenSch.add(id);
+        const comp = (page && page.parts || []).find((c) => common.text(c.PrimitiveId) === id);
+        if (page && !comp) errors.push(`${label} primitiveId 不存在于基线原理图器件集合: ${id}`);
+        const xOk = requireStrictNumber(errors, `${label}.x`, move.x);
+        const yOk = requireStrictNumber(errors, `${label}.y`, move.y);
+        if (move.rotation !== null && move.rotation !== undefined) requireStrictNumber(errors, `${label}.rotation`, move.rotation);
+        if (page && page.geometry && xOk && yOk && !common.pointInside(move.x, move.y, page.geometry)) {
+          errors.push(`${label} 器件原点目标点超出页面边界`);
+        }
+      }
+    } else if (action.type === 'pcb.auto_relayout') {
+      if (params.controlled !== true) errors.push(`${prefix} pcb.auto_relayout 必须 controlled=true`);
+      if (common.text(params.engine) !== 'native') errors.push(`${prefix}.params.engine 当前仅支持 native`);
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'reroute');
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
+      if (hasOwn(params, 'maxDrcViolations')) {
+        requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+    } else if (action.type === 'pcb.apply_layout_plan') {
+      if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框`);
+      if (params.controlled !== true) errors.push(`${prefix} pcb.apply_layout_plan 必须 controlled=true`);
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'reroute');
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
+      if (hasOwn(params, 'maxDrcViolations')) {
+        requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+      const moves = Array.isArray(params.moves) ? params.moves : [];
+      if (!moves.length || moves.length > 60) errors.push(`${prefix}.params.moves 长度必须在 1..60`);
+      const seenPcb = new Set();
+      const compById = new Map((snapshot.pcb && snapshot.pcb.components || []).map((c) => [common.text(c.PrimitiveId), c]));
+      const compByDesignator = new Map((snapshot.pcb && snapshot.pcb.components || []).map((c) => [common.text(c.Designator), c]));
+      for (const [mi, move] of moves.entries()) {
+        const label = `${prefix}.moves[${mi}]`;
+        let comp = move.primitiveId ? compById.get(common.text(move.primitiveId)) : null;
+        if (!comp && move.designator) comp = compByDesignator.get(common.text(move.designator));
+        if (!comp) { errors.push(`${label} 无法按 primitiveId/designator 解析到基线 PCB 器件`); continue; }
+        const id = common.text(comp.PrimitiveId);
+        if (seenPcb.has(id)) errors.push(`${label} 器件在同一布局计划中重复`);
+        seenPcb.add(id);
+        const xOk = requireStrictNumber(errors, `${label}.x`, move.x);
+        const yOk = requireStrictNumber(errors, `${label}.y`, move.y);
+        if (move.rotation !== null && move.rotation !== undefined) requireStrictNumber(errors, `${label}.rotation`, move.rotation);
+        if (bounds && xOk && yOk && !common.pointInside(move.x, move.y, bounds)) {
+          errors.push(`${label} 器件目标点超出板边界`);
+        }
+      }
     }
   }
   return errors;
@@ -5386,6 +5891,11 @@ module.exports = {
   schematicRectsOverlap,
   loadTrustedSchematicFrames,
   matchTrustedFrameRecord,
+  buildStampReconcileActions,
+  buildCanonicalStampContent,
+  buildPcbRelayoutAction,
+  buildSchLayoutAction,
+  normalizeLayoutPlanFile,
   buildPlan,
   validatePlan
 };

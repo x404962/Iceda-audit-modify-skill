@@ -872,6 +872,188 @@ test('铺铜判定：真实工程四通道确认 absent/high；采集失败变�
   assert.strictEqual(rule2.status, 'unknown');
 });
 
+// ---------- 2026-12-30：戳文本自愈 / 全局重布局 / 布局计划 ----------
+
+function minimalSchSnapshot(pageExtra) {
+  const page = Object.assign({
+    name: 'P1',
+    uuid: 'page-uuid-1',
+    schematicName: 'Schematic1',
+    geometry: { minX: 0, minY: 0, maxX: 1170, maxY: 825, width: 1170, height: 825 },
+    texts: [],
+    rectangles: [],
+    parts: [],
+    components: []
+  }, pageExtra || {});
+  return {
+    schema: 'jlc-eda-live/snapshot/1',
+    meta: { project: { projectId: 'pid-test-1' } },
+    schematic: { pages: [page], texts: page.texts },
+    pcb: { boardBounds: { minX: 0, minY: 0, maxX: 2200, maxY: 1300 } }
+  };
+}
+
+function actionEnvelope(type, params, extra) {
+  return Object.assign({
+    id: 'ACT-001',
+    type,
+    controlled: true,
+    sourceRuleIds: ['sch_modular_zone'],
+    reason: 'unit-test reason',
+    expectedChange: 'unit-test expected change',
+    params
+  }, extra || {});
+}
+
+test('戳自愈：压框技能戳生成 sch.modify_string 迁至框外且 validatePlan 零错误', () => {
+  const planLib = require('../scripts/plan.js');
+  const stamp = {
+    PrimitiveId: 'stamp-1', X: 170, Y: 190, Rotation: 0, Content: 'JLC-EDA-LIVE V1.2 | 2026-12-27 | 基线 1错误 9警告',
+    BBox: { minX: 170, minY: 190, maxX: 401, maxY: 198 }
+  };
+  const frame = {
+    PrimitiveId: 'frame-1',
+    BBox: { minX: 53.5, minY: 193.5, maxX: 599.5, maxY: 408.5 }
+  };
+  const snapshot = minimalSchSnapshot({ texts: [stamp], rectangles: [frame] });
+  const built = planLib.buildStampReconcileActions({
+    snapshot, audit: { summary: { statusCounts: { warning: 9, blocked: 1 } } },
+    page: snapshot.schematic.pages[0], now: new Date('2026-12-29T12:00:00Z')
+  });
+  assert.strictEqual(built.actions.length, 1, '应生成 1 个戳迁移动作');
+  const action = built.actions[0];
+  assert.strictEqual(action.type, 'sch.modify_string');
+  assert.strictEqual(action.params.primitiveId, 'stamp-1');
+  assert.ok(action.params.y < 193.5, '目标 Y 必须在框边（193.5）之外（下方）');
+  assert.ok(action.params.x >= 0 && action.params.x + 200 <= 1170, '目标 X 仍在页面内');
+  assert.ok(/JLC-EDA-LIVE V2\.0/.test(action.params.content), '内容刷新为 V2.0 真实计数戳');
+  action.id = 'ACT-001'; // buildPlan 会在汇总后统一分配 ACT-NNN
+  const plan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [action] };
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, [], 'validatePlan 错误: ' + errors.join('；'));
+});
+
+test('戳自愈：与框无冲突的技能戳保持原位（仅 skip，不生成动作）', () => {
+  const planLib = require('../scripts/plan.js');
+  const stamp = {
+    PrimitiveId: 'stamp-2', X: 60, Y: 700, Rotation: 0, Content: 'JLC-EDA-LIVE V2.0 | 2026-12-29 | ERC 0错误/2警告',
+    BBox: { minX: 60, minY: 700, maxX: 300, maxY: 708 }
+  };
+  const frame = { PrimitiveId: 'frame-2', BBox: { minX: 400, minY: 300, maxX: 700, maxY: 600 } };
+  const snapshot = minimalSchSnapshot({ texts: [stamp], rectangles: [frame] });
+  const built = planLib.buildStampReconcileActions({
+    snapshot, audit: { summary: { statusCounts: {} } }, page: snapshot.schematic.pages[0]
+  });
+  assert.strictEqual(built.actions.length, 0);
+  assert.ok(built.skipped.length >= 1);
+});
+
+test('戳自愈：sch.modify_string 禁止迁移非技能用户文本（validatePlan 拒绝）', () => {
+  const planLib = require('../scripts/plan.js');
+  const userText = {
+    PrimitiveId: 'user-text-1', X: 100, Y: 100, Content: '说明：J2 接锂电池',
+    BBox: { minX: 100, minY: 100, maxX: 260, maxY: 108 }
+  };
+  const snapshot = minimalSchSnapshot({ texts: [userText] });
+  const action = actionEnvelope('sch.modify_string', {
+    projectId: 'pid-test-1', schematicName: 'Schematic1', pageName: 'P1',
+    primitiveId: 'user-text-1', x: 120, y: 120, content: '被篡改', rotation: 0, controlled: true
+  });
+  const plan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [action] };
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.ok(errors.some((e) => /仅允许迁移技能自身版本戳/.test(e)), '必须拒绝修改用户文本: ' + errors.join('；'));
+});
+
+test('全局重布局：auto 默认不原生盲排（仅升级提示），native/计划显式产出动作', () => {
+  const planLib = require('../scripts/plan.js');
+  const auto = planLib.buildPcbRelayoutAction({
+    pcbRelayoutMode: 'auto', localMoveCount: 0,
+    silkMetrics: { builtinLayoutResidualCount: 35, collisionGroups: [] }
+  });
+  assert.strictEqual(auto.action, null);
+  assert.strictEqual(auto.skipped[0].target, 'pcb.auto_relayout');
+  const busy = planLib.buildPcbRelayoutAction({
+    pcbRelayoutMode: 'auto', localMoveCount: 1, silkMetrics: { builtinLayoutResidualCount: 35 }
+  });
+  assert.strictEqual(busy.action, null);
+  assert.strictEqual(busy.skipped.length, 0);
+  const native = planLib.buildPcbRelayoutAction({ pcbRelayoutMode: 'native' });
+  assert.strictEqual(native.action.type, 'pcb.auto_relayout');
+  assert.strictEqual(native.action.params.engine, 'native');
+  const planned = planLib.buildPcbRelayoutAction({
+    pcbRelayoutMode: 'auto',
+    pcbLayoutPlan: { schema: 'jlc-eda-live/pcb-layout-plan/v1', placements: [{ designator: 'C1', x: 1067, y: 850 }] }
+  });
+  assert.strictEqual(planned.action.type, 'pcb.apply_layout_plan');
+  assert.strictEqual(planned.action.params.moves.length, 1);
+});
+
+test('全局重布局：validatePlan 校验 pcb.apply_layout_plan 板框/ID/重复/controlled', () => {
+  const planLib = require('../scripts/plan.js');
+  const snapshot = minimalSchSnapshot();
+  snapshot.pcb.components = [{ PrimitiveId: 'c1', Designator: 'C1', X: 1120, Y: 850 }];
+  const okAction = actionEnvelope('pcb.apply_layout_plan', {
+    moves: [{ primitiveId: 'c1', x: 1067, y: 850 }],
+    fixedDesignators: ['J1'], reroute: true, drcGate: true, maxDrcViolations: 0, controlled: true
+  });
+  let errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [okAction] }, snapshot);
+  assert.deepStrictEqual(errors, [], '合法布局计划应通过: ' + errors.join('；'));
+  const outAction = actionEnvelope('pcb.apply_layout_plan', {
+    moves: [{ primitiveId: 'c1', x: 99999, y: 850 }], controlled: true
+  });
+  errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [outAction] }, snapshot);
+  assert.ok(errors.some((e) => /超出板边界/.test(e)));
+  const unknownAction = actionEnvelope('pcb.apply_layout_plan', {
+    moves: [{ designator: 'NOPE', x: 100, y: 100 }], controlled: true
+  });
+  errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [unknownAction] }, snapshot);
+  assert.ok(errors.some((e) => /无法按/.test(e)));
+  const uncontrolled = actionEnvelope('pcb.auto_relayout', {
+    engine: 'native', reroute: true, drcGate: true, maxDrcViolations: 0
+  }, { controlled: false });
+  errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [uncontrolled] }, snapshot);
+  assert.ok(errors.some((e) => /controlled=true/.test(e)));
+});
+
+test('布局计划文件：normalizeLayoutPlanFile 结构校验', () => {
+  const planLib = require('../scripts/plan.js');
+  const good = planLib.normalizeLayoutPlanFile({
+    schema: 'jlc-eda-live/pcb-layout-plan/v1',
+    placements: [{ designator: 'C1', x: 1, y: 2, rotation: 0 }]
+  }, 'pcb');
+  assert.strictEqual(good.errors.length, 0);
+  assert.ok(good.plan);
+  const badSchema = planLib.normalizeLayoutPlanFile({ schema: 'wrong', placements: [{ x: 1, y: 2, primitiveId: 'a' }] }, 'pcb');
+  assert.ok(badSchema.errors.some((e) => /schema/.test(e)));
+  const empty = planLib.normalizeLayoutPlanFile({ schema: 'jlc-eda-live/sch-layout-plan/v1', placements: [] }, 'sch');
+  assert.ok(empty.errors.some((e) => /非空数组/.test(e)));
+  const missingXY = planLib.normalizeLayoutPlanFile({
+    schema: 'jlc-eda-live/sch-layout-plan/v1',
+    placements: [{ primitiveId: 'a' }]
+  }, 'sch');
+  assert.ok(missingXY.errors.some((e) => /x\/y/.test(e)));
+});
+
+test('原理图布局：sch.apply_layout 校验 moves 器件存在与页面边界', () => {
+  const planLib = require('../scripts/plan.js');
+  const snapshot = minimalSchSnapshot({
+    parts: [{ PrimitiveId: 'sch-c1', Designator: 'C1' }],
+    components: [{ PrimitiveId: 'sch-c1', Designator: 'C1' }]
+  });
+  const good = actionEnvelope('sch.apply_layout', {
+    projectId: 'pid-test-1', schematicName: 'Schematic1', pageName: 'P1',
+    moves: [{ primitiveId: 'sch-c1', x: 370, y: 380 }], controlled: true
+  });
+  let errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [good] }, snapshot);
+  assert.deepStrictEqual(errors, [], '合法 sch 布局应通过: ' + errors.join('；'));
+  const bad = actionEnvelope('sch.apply_layout', {
+    projectId: 'pid-test-1', schematicName: 'Schematic1', pageName: 'P1',
+    moves: [{ primitiveId: 'missing', x: 370, y: 380 }], controlled: true
+  });
+  errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [bad] }, snapshot);
+  assert.ok(errors.some((e) => /不存在于基线原理图器件/.test(e)));
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);
