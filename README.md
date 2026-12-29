@@ -1,5 +1,7 @@
 # 嘉立创 EDA 实时巡检与修改 AI Skill（jlc-eda-live）
 
+[![Tests](https://github.com/x404962/Iceda-audit-modify-skill/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/x404962/Iceda-audit-modify-skill/actions/workflows/test.yml)
+
 基于嘉立创 EDA 专业版本机 CLI，实时读取、审计并修改 `.eprj3` 工程的原理图与 PCB，输出带完整证据链的 Markdown 报告。
 
 #嘉立创EDA AI生态热身赛
