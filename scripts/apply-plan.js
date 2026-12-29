@@ -3022,8 +3022,13 @@ async function __executeAction(action, precheck) {
       const beforeState = await __readPcbState('component', p.primitiveId);
       result.before = beforeState;
       if (baselineX !== null && baselineY !== null) {
-        const dx = __finite(p.x) - baselineX;
-        const dy = __finite(p.y) - baselineY;
+        // 自主化（2026-12-29）：偏移校验基准改用实时位置 beforeState.X/Y。
+        // 前序成功 move_component 已改变板上几何，静态 baselineX/Y 不再反映当前位置；
+        // 用 beforeState 算偏移，确保校验的是真实移动距离而非计划与旧快照的差值。
+        const realX = (beforeState && beforeState.X !== undefined && beforeState.X !== null) ? beforeState.X : baselineX;
+        const realY = (beforeState && beforeState.Y !== undefined && beforeState.Y !== null) ? beforeState.Y : baselineY;
+        const dx = __finite(p.x) - realX;
+        const dy = __finite(p.y) - realY;
         const offsetDist = Math.hypot(dx, dy);
         if (offsetDist > maxOffset + 0.001) {
           throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + 'mm 超过上限 ' + maxOffset + 'mm: ' + p.primitiveId);
@@ -3581,7 +3586,18 @@ try {
     }
     if (!executed.readbackValid || executed.error) {
       executed.failureStage = executed.failureStage || 'execute';
-      actionFailure = '动作 ' + action.id + ' 执行或回读失败: ' + (executed.error || '回读不一致');
+      // 自主化（2026-12-29）：move_component 失败隔离。
+      // move_component 分支内置 try/catch + 自动回滚（恢复 baseline + clearRouting + autoRouting），
+      // 失败时板上几何已恢复干净，不影响后续动作的静态基线。
+      // 因此 move_component 失败不置 actionFailure，继续执行后续动作；
+      // 其他动作类型失败仍置 actionFailure 阻断后续（板上状态可能不一致）。
+      const isMoveComponent = action.type === 'pcb.move_component' || (executed.degradedFrom === 'pcb.modify_silk');
+      if (!isMoveComponent) {
+        actionFailure = '动作 ' + action.id + ' 执行或回读失败: ' + (executed.error || '回读不一致');
+      } else {
+        // move_component 失败仅记录，不阻断后续；result 已含 error 字段。
+        executed.isolatedFailure = true;
+      }
     }
   }
 
