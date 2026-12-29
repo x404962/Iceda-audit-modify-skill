@@ -12,9 +12,11 @@
   - `inspect`：只读巡检 + 审计报告（不改动工程文件）
   - `modify`：备份 → 实时快照 → 白名单修改计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
   - `apply`：校验外部计划与实时基线一致后执行
-- **十三类受限动作**：`sch.add_text`、`sch.add_rectangle`、`sch.remove_rectangle`（受控修复）、`sch.update_component_attribute`、`sch.move_component`（器件网格对齐）、`pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`、`pcb.move_component`（丝印碰撞移器件）、`pcb.modify_silk`、`pcb.swap_footprint`；不猜测属性键、图元 ID 或坐标。
-- **丝印碰撞自动修复**（2026-12-29 自主化）：检测到丝印碰撞/焊盘重叠时，基于 sourceBBox/targetBBox 碰撞几何计算偏移方向，生成 `pcb.move_component` 动作；执行时完整事务链路 clearRouting→move→autoRouting→DRC→失败自动回滚，已布线器件不再 keepout skip。
-- **原理图模块框自动布局**（2026-12-29 自主化）：padding 递减找无冲突尺寸→冲突时 8 方向平移避让→同列左对齐→垂直间距均匀化→模块内器件自动对齐 100mil 网格。
+- **十五类受限动作**：`sch.add_text`、`sch.add_rectangle`、`sch.remove_rectangle`（受控修复）、`sch.update_component_attribute`、`sch.move_component`（器件原点吸附 100mil 网格）、`pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`、`pcb.move_component`（丝印碰撞分组逃逸移动）、`pcb.modify_silk`（内建丝印不生效时自动降级 move_component）、`pcb.swap_footprint`（**占位未实现**：CLI 无换封装 API，禁止生成实际动作）；不猜测属性键、图元 ID 或坐标。
+- **丝印碰撞自动修复**（2026-12-29 晚定稿）：36 条结构化候选（35 内建丝印碰撞 + 1 焊盘重叠）按**碰撞边去重分组**——同一对器件只移动一方（连接器不动、小器件优先），每组求单一最小逃逸位移（**PCB 坐标单位 mil**，上限 2mm≈78.74mil，须在板内且整组可解），每器件至多 1 个 `pcb.move_component`；执行走完整事务 clearRouting→move→autoRouting→官方 DRC→失败自动回滚，且 move_component 失败隔离不阻断后续器件；无法在安全上限内整组分离的密集组输出 `dense-layout-residual` 结构化残余与最佳逃逸向量，供大模型决策授权更大偏移/换封装/接受制造裁剪残余。
+- **画框-标题栏重叠自动调框**（2026-12-29 晚新增）：识别“角部空重叠”（重叠条带内无真实图元，常由旧版技能戳文本与网络标签估算字宽跨角合成），自动豁免技能版本戳的内容归属与障碍判定、网络标签改用实时实测 BBox；仍冲突时 `schematicAdjustFrameEdges` 只把侵入边收缩到障碍边界+间隙（记录每条边 from/to），硬前提是全部真实内容仍在框内；会切到内容则放弃并转 8 方向平移，均失败才保留 `module-frame-conflict` 残余。
+- **铺铜四通道判定**（2026-12-29 晚新增）：融合 `pours/poured/fills/regions` 实时采集与 `collectionStatus` 置信度，输出 `present/absent/unknown` 三态；仅四通道成功且确认空时才报告“确认无铺铜”，采集不完整一律 `unknown`，杜绝把“采不到”误报成“没有覆铜”。
+- **原理图模块框自动布局**（2026-12-29 自主化）：技能戳豁免+标签实测 BBox→padding 递减找无冲突尺寸→角部空重叠单边自动收缩→冲突时 8 方向平移避让→同列左对齐→垂直间距均匀化→模块内器件原点对齐 100mil 网格（原理图 1 坐标单位=10mil，网格=10 单位）。
 - **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读（逐项核对动作与字段）、CLI 会话残留审计、结构化产物与 `result.json`；报告如实记录失败阶段与未取得项，DFM 等结果保留原始 `status` / `available` / `reason` 字段。
 - **安全边界**：修改前强制创建工程级备份（工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`）；任一动作、保存、回读、指纹或会话审计失败即停止后续修改并以非零退出码结束；仅关闭本 Skill 自建会话；支持 `--cli <lceda-pro.exe>` 显式指定 CLI，参数兼容 `--key value` 与 `--key=value`。
 
@@ -42,7 +44,7 @@ jlc-eda-live/
 │   ├── old-frame-provenance.js   # 旧框来源闭环校验
 │   └── project-integrity.js      # 项目完整性校验
 └── test/
-    ├── test-title-block-geometry.cjs  # 标题栏几何测试套件（42 项）
+    ├── test-title-block-geometry.cjs  # 回归测试套件（50 项：标题栏/丝印口径/自动调框/mil 逃逸/铺铜判定）
     └── fixtures/                 # 测试用 esch2 工程快照
 ```
 

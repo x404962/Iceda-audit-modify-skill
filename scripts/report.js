@@ -347,10 +347,20 @@ function renderModuleLayoutSection(d, push) {
   } else {
     push('- 未识别到模块结果，模块布局未完成。');
   }
+  const frameActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+    .filter((item) => item && item.type === 'sch.add_rectangle');
+  const adjustedFrames = frameActions.filter((item) => item.placement && item.placement.frameAdjustment);
+  if (adjustedFrames.length) {
+    push(`- 标题栏/障碍角部自动调框（${adjustedFrames.length} 个模块）：${adjustedFrames.map((item) => {
+      const adj = item.placement.frameAdjustment;
+      const edges = (adj.adjustments || []).map((edge) => `${edge.edge}:${commonRound(edge.from)}→${commonRound(edge.to)}`).join('，');
+      return `${inline(item.placement.title || (item.target && item.target.titlePrimitiveId) || '未命名模块')}（${edges}）`;
+    }).join('；')}。仅收缩侵入固定障碍的框边到障碍边界+间隙，模块全部真实内容仍完整在框内，无内容裁剪。`);
+  }
   const frameConflicts = (d.plan && Array.isArray(d.plan.skipped) ? d.plan.skipped : [])
     .filter((item) => item && item.target === 'sch.add_rectangle' && item.evidence && item.evidence.issueType === 'module-frame-conflict');
   if (frameConflicts.length) {
-    push(`- 残余模块框几何冲突（${frameConflicts.length} 个，自动不生成框）：${frameConflicts.map((item) => inline(item.evidence.title || '未命名模块')).join('、')}；其内容包围盒与标题栏避让区角部真实重叠（如 DW01A 内容最低点 y=186~191 对比标题栏上沿 y=193），矩形无法无冲突包围，自动保留为已知残余并在此报告，不阻塞其他模块框。`);
+    push(`- 残余模块框几何冲突（${frameConflicts.length} 个，自动不生成框）：${frameConflicts.map((item) => inline(item.evidence.title || '未命名模块')).join('、')}；其完整内容包围盒与标题栏避让区/其他固定障碍真实重叠，且自动收缩任一框边都会切到真实内容、8 方向平移无空位，保留为已知残余并在此报告，不阻塞其他模块框；可由调用的大模型依据证据决定微调标签/说明文本位置或显式标题栏参数后重跑。`);
   }
   push('');
   push('### 标题栏几何与避让状态', '');
@@ -588,26 +598,41 @@ function renderKnownResidualRiskSection(d, push) {
   push('## 已知残余风险与 DRC 口径', '');
   if (silkRule) {
     push(`- 丝印（\`pcb_silk_no_overlap\` 状态 ${code(silkRule.status)}）：\`silkAutoFixableCount\`=${show(auto)}，\`silkBuiltinResidualCount\`=${show(residual)}（silk-builtin-geometry ${show(geo)} / silk-builtin-pad ${show(pad)} / silk-builtin-via ${show(via)}），\`padPadRiskCount\`=${show(padPad)}，\`connectorOverhangCount\`=${show(overhang)}，\`builtinSilkOutsideBoardCount\`=${show(outside)}，\`manualReviewCount\`=${show(manualReview)}。`);
-    push(`- 丝印口径：真实碰撞总数 ${show(total)} ＝ 自动可修复位号/板级项 ${show(auto)} ＋ 封装内建布局遗留项 ${show(residual)}（碰撞对去重）。封装内建丝印与焊盘/轮廓碰撞属于真实遗留问题，保留为 \`warning/manual\`；不得通过移动位号、删除封装图形、修改阈值或分类名伪装修复，自动动作数对残余项保持为 0。`);
+    push(`- 丝印口径：真实碰撞总数 ${show(total)} ＝ 自动可修复位号/板级项 ${show(auto)} ＋ 封装内建布局遗留项 ${show(residual)}（碰撞对去重）。封装内建丝印与焊盘/轮廓碰撞为真实几何相交，禁止通过移动位号、删除封装图形、修改阈值或分类名伪装修复；自动处置走“按器件分组的最小逃逸移动 + 官方 DRC 硬门禁 + 失败回滚”，无法在 2mm 安全上限内整组分离的密集布局残余保留为结构化项。`);
     if (padPad !== undefined && padPad !== null && padPad !== 0) {
-      push(`- 焊盘-焊盘重叠 ${padPad} 对：独立电气/制造风险人工项，需人工移动器件/调整布局或更换封装，不由丝印避让算法处理。`);
+      push(`- 焊盘-焊盘重叠 ${padPad} 对：与丝印残余同一分组逃逸链路处理（移动其中较小/非连接器件，DRC 失败回滚）；若安全上限内无法分离则保留结构化残余并建议更换封装/人工布局。`);
+    }
+    const planSilkMoves = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+      .filter((item) => item && item.type === 'pcb.move_component');
+    const planSilkResiduals = (d.plan && Array.isArray(d.plan.skipped) ? d.plan.skipped : [])
+      .filter((item) => item && /^silk-residual/.test(item.target || ''));
+    if (planSilkMoves.length) {
+      push(`- 本次自动修复计划：生成 ${planSilkMoves.length} 个 \`pcb.move_component\` 分组动作（每器件 1 个，PCB 单位 mil，上限 2mm≈78.74mil）：${planSilkMoves.map((item) => `${inline(item.target && item.target.designator || item.params && item.params.primitiveId)}→(${item.params.x},${item.params.y}) ${item.placement && item.placement.offsetDistanceMm !== undefined ? item.placement.offsetDistanceMm + 'mm' : ''}`).join('；')}；执行链路 clearRouting→move→autoRouting→DRC，失败自动回滚且单器件失败隔离。`);
+    }
+    if (planSilkResiduals.length) {
+      push(`- 安全上限内无法整组分离的结构化残余（${planSilkResiduals.length} 组，dense-layout-residual）：${planSilkResiduals.map((item) => inline((item.evidence && item.evidence.designator) || item.target)).join('、')}；每组含最佳逃逸向量与候选证据，可由大模型选择 \`pcb.swap_footprint\`（当前 CLI 无 API、需人工客户端操作）、人工布局，或显式授权更大偏移后重跑。`);
     }
     const candidates = Array.isArray(silkData.modelActionCandidates) ? silkData.modelActionCandidates : [];
     if (candidates.length) {
       const decision = candidates[0] && candidates[0].automatedDecision || {};
-      push(`- 自动判定结论（丝印/焊盘候选）：decision=${code(decision.decision || '未取得')}，executableAutomatically=${decision.executableAutomatically === true ? 'true' : 'false'}；依据：${inline(decision.basis || silkData.modelDecisionNote || '未提供')}`);
+      push(`- 自动判定结论（丝印/焊盘候选）：decision=${code(decision.decision || '未取得')}，executableAutomatically=${decision.executableAutomatically === true ? 'true' : 'false'}；链路：${inline(decision.pipeline || silkData.modelDecisionNote || '未提供')}`);
       const routed = candidates
         .map((item) => ((Array.isArray(item.routingEvidence) ? item.routingEvidence : [item.routingEvidence]).filter((r) => r && r.connectedTrackCount > 0)))
         .flat();
       const uniqueRouted = [...new Map(routed.map((r) => [r.designator, r])).values()];
       if (uniqueRouted.length) {
-        push(`- 连通性证据：${uniqueRouted.map((r) => `${r.designator} ${r.connectedTrackCount} 条铜轨（${(r.nets || []).join('/')}）`).join('；')}；移动器件/更换封装将破坏已布线连通性，故保留为已知残余。`);
+        push(`- 连通性证据：${uniqueRouted.map((r) => `${r.designator} ${r.connectedTrackCount} 条铜轨（${(r.nets || []).join('/')}）`).join('；')}；移动后的走线连通由 apply 事务 clearRouting→autoRouting 重建并以官方 DRC 零违规为门禁。`);
       }
     }
   } else {
     push(`- 丝印残余项：${missing('pcb_silk_no_overlap 审计结果', null)}。`);
   }
   push(`- 官方 DRC：state=${code(show(drcState))}，官方 DRC 违规数=${show(drcTotal)}；Clearance Error 组=${show(clearanceCount)}（来自实时 \`pcb.drc\`）。`);
+  const islandRule = ruleById(d.afterAudit, 'pcb_remove_island') || ruleById(d.beforeAudit, 'pcb_remove_island');
+  const pourMetrics = islandRule && islandRule.metrics || {};
+  if (pourMetrics.copperPourStatus) {
+    push(`- 铺铜判定（pours/poured/fills/regions 四通道实时采集 + collectionStatus 置信度）：status=${code(pourMetrics.copperPourStatus)}，confidence=${code(pourMetrics.copperPourConfidence || '未取得')}；覆铜定义 ${show(pourMetrics.pourCount)}、覆铜成品 ${show(pourMetrics.pouredCount)}、填充 ${show(pourMetrics.fillCount)}、实心区域 ${show(pourMetrics.regionCount)}；status=absent/high 才可报告“确认无铺铜”，unknown 表示采集不完整、禁止断言。`);
+  }
   push('- 精确铜距：上一版独立焊盘形状级复核报告最小铜间距为 `6.02 mil`（VBUS / J2.1 焊盘，来源：旧版独立复核报告）；本 Skill 只读取实时官方 DRC，不重新执行焊盘形状级铜距重算，也不重提旧 D001 包围盒近似误报。若验收需要最新精确铜距，应由独立人工/工具复核并更新记录。');
   push('');
 }

@@ -83,8 +83,8 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   // 每个动作绑定稳定 primitiveId、基线几何与允许范围，仍走隔离副本碰撞检测+回读+指纹安全网。
   'pcb.move_component': new Set([
     'primitiveId', 'layer', 'x', 'y', 'rotation',
-    'baselineX', 'baselineY', 'maxOffsetMm', 'maxRotationDelta',
-    'keepoutProtection', 'controlled'
+    'baselineX', 'baselineY', 'coordinateUnit', 'maxOffsetMm', 'maxOffsetUnits',
+    'maxRotationDelta', 'keepoutProtection', 'controlled'
   ]),
   'pcb.modify_silk': new Set([
     'primitiveId', 'silkPrimitiveId', 'componentId', 'layer',
@@ -1735,6 +1735,21 @@ function buildSchematicModules(page, formalTitles, nonTitleTexts) {
         ownedPinKeys.add(schematicWireKey(x, y));
       }
     }
+    // 网络标签实测几何：快照 attributes 中网络标签以 Key=Name/Value=<网名> 挂在导线 ParentPrimitiveId 下，
+    // 其 BBox 来自实时 getPrimitivesBBox，比按字号估算的 “端点 ±9 + 字宽” 更准（旋转/对齐/短网名均适用）。
+    // 实测案例：DW01A 模块 D12 标签估算 maxX=605.2，实测 BBox maxX=592.8；VCC/BAT+ 标签估算 minY=191，实测 minY=200。
+    const attrsByParent = new Map();
+    for (const attr of (page && page.attributes) || []) {
+      const pid = common.text(attr && attr.ParentPrimitiveId);
+      const box = attr && attr.BBox ? common.normalizeBox(attr.BBox) : null;
+      if (!pid || !box) continue;
+      if (!attrsByParent.has(pid)) attrsByParent.set(pid, []);
+      attrsByParent.get(pid).push({
+        value: common.text(attr.Value),
+        key: common.text(attr.Key),
+        box
+      });
+    }
     const seenLabelKeys = new Set();
     for (const wire of wires) {
       items.push({
@@ -1752,16 +1767,28 @@ function buildSchematicModules(page, formalTitles, nonTitleTexts) {
         if (seenLabelKeys.has(key)) continue;
         seenLabelKeys.add(key);
         const labelWidth = estimateTextWidth(wire.net, 14);
+        const estimatedBox = {
+          minX: x,
+          minY: y - 9,
+          maxX: x + labelWidth,
+          maxY: y + 9
+        };
+        let labelBox = estimatedBox;
+        let geometrySource = 'estimated-endpoint';
+        const wireAttrs = attrsByParent.get(wire.id) || [];
+        const measured = wireAttrs.find((attr) => attr.value === wire.net && attr.box)
+          || wireAttrs.find((attr) => attr.key === 'Name' && attr.value && attr.box);
+        if (measured && measured.box) {
+          // 外扩 1 个坐标单位保留视觉边距，与框 padding 口径一致。
+          labelBox = expandBox(measured.box, 1);
+          geometrySource = 'measured-attribute-bbox';
+        }
         items.push({
           kind: '网络标签',
           id: `${wire.id}:label`,
           label: wire.net,
-          box: {
-            minX: x,
-            minY: y - 9,
-            maxX: x + labelWidth,
-            maxY: y + 9
-          }
+          box: labelBox,
+          geometrySource
         });
       }
     }
@@ -1770,7 +1797,10 @@ function buildSchematicModules(page, formalTitles, nonTitleTexts) {
     if (!module.contentBox) module.invalidReason = '模块内容缺少可信几何';
   }
   // 5) 邻近模块内容的其他说明文本（距离 ≤12 单位）并入最近模块内容框，避免框边穿过文本。
-  const noteTexts = (nonTitleTexts || []).filter((text) => text && text.box && text.id);
+  // 技能自身版本戳（JLC-EDA-LIVE ...）是元数据而非模块内容，排除在归属之外。
+  const noteTexts = (nonTitleTexts || []).filter((text) => (
+    text && text.box && text.id && !isSkillAnnotationText(text.content)
+  ));
   const noteOwner = new Map();
   for (const note of noteTexts) {
     let best = null;
@@ -1906,6 +1936,14 @@ function schematicFrameContainsBox(frame, box) {
       || common.rectInside(expandBox(box, SCHEMATIC_GEOMETRY_TOLERANCE), frame.box);
   }
   return rectInsideTolerance(box, frame.box, SCHEMATIC_GEOMETRY_TOLERANCE);
+}
+
+// 技能自身写入原理图/PCB 的版本说明文本（如 “JLC-EDA-LIVE V1.2 | 2026-12-27 | ...”）。
+// 这类标注属于技能元数据，不是用户设计内容：不参与模块内容包围盒归属，也不作为框边冲突障碍，
+// 避免版本戳落在模块角部时把内容包围盒撑进标题栏避让区（2026-12-29 DW01A 模块实测案例）。
+const SKILL_ANNOTATION_PATTERN = /JLC[\s_-]*EDA[\s_-]*LIVE/i;
+function isSkillAnnotationText(content) {
+  return SKILL_ANNOTATION_PATTERN.test(common.text(content));
 }
 
 function schematicTextInputs(page) {
@@ -2476,6 +2514,81 @@ function schematicShiftFrameToFreeSpace(box, conflicts, context, module) {
   return null;
 }
 
+// 自主化（2026-12-29）：画框与标题栏（或其他固定障碍）角部重叠后的自动尺寸调整。
+// 策略：只把侵入障碍的那条边收缩到障碍边界 + 间隙（必要时组合相邻两边），
+// 前提是模块的全部真实内容（标题/器件/导线/网络标签/说明文本）仍完整落在调整后框内，
+// 且调整后的框通过既有全部冲突检测（页面/其他模块/既有矩形/文本/已放框）。
+// 若收缩任何边都会切掉真实内容，则放弃（返回 null）交由平移/残余流程，绝不静默裁剪内容。
+// 典型场景：统一 padding 把框边撑进标题栏角部，而侵入条带内只有 padding、没有任何图元。
+const FRAME_OBSTACLE_EDGE_GAP = 1;
+function schematicAdjustFrameEdges(box, module, context, conflicts) {
+  if (!box || !module || !context || !Array.isArray(conflicts) || !conflicts.length) return null;
+  const obstacleBoxes = [];
+  for (const conflict of conflicts) {
+    if (conflict && conflict.kind === '标题栏' && conflict.box) obstacleBoxes.push(conflict.box);
+  }
+  if (!obstacleBoxes.length) return null;
+  const geom = context.geometry || null;
+  const candidates = [];
+  const tryCandidate = (next, adjustments) => {
+    if (!next) return;
+    if (next.maxX - next.minX < SCHEMATIC_MODULE_MIN_WIDTH) return;
+    if (next.maxY - next.minY < SCHEMATIC_MODULE_MIN_HEIGHT) return;
+    if (geom && !common.rectInside(next, geom)) return;
+    for (const item of Array.isArray(module.items) ? module.items : []) {
+      if (item && item.box && !rectInsideTolerance(item.box, next, SCHEMATIC_GEOMETRY_TOLERANCE)) return;
+    }
+    const restConflicts = schematicFrameConflicts(next, module, context);
+    if (restConflicts.length) return;
+    const movement = adjustments.reduce((sum, adj) => sum + Math.abs(adj.to - adj.from), 0);
+    candidates.push({ box: next, adjustments, movement: common.round(movement, 3) });
+  };
+  for (const obstacle of obstacleBoxes) {
+    const gap = FRAME_OBSTACLE_EDGE_GAP;
+    // 底边（minY）侵入：上移到障碍上沿之外。
+    if (box.minY < obstacle.maxY + gap && box.maxY > obstacle.minY) {
+      const to = obstacle.maxY + gap;
+      tryCandidate(Object.assign({}, box, { minY: to }), [
+        { edge: 'minY', from: box.minY, to, obstacle: '标题栏' }
+      ]);
+    }
+    // 顶边（maxY）侵入：下移到障碍下沿之外。
+    if (box.maxY > obstacle.minY - gap && box.minY < obstacle.maxY) {
+      const to = obstacle.minY - gap;
+      tryCandidate(Object.assign({}, box, { maxY: to }), [
+        { edge: 'maxY', from: box.maxY, to, obstacle: '标题栏' }
+      ]);
+    }
+    // 左边（minX）侵入：右移到障碍右沿之外。
+    if (box.minX < obstacle.maxX + gap && box.maxX > obstacle.minX) {
+      const to = obstacle.maxX + gap;
+      tryCandidate(Object.assign({}, box, { minX: to }), [
+        { edge: 'minX', from: box.minX, to, obstacle: '标题栏' }
+      ]);
+    }
+    // 右边（maxX）侵入：左移到障碍左沿之外。
+    if (box.maxX > obstacle.minX - gap && box.minX < obstacle.maxX) {
+      const to = obstacle.minX - gap;
+      tryCandidate(Object.assign({}, box, { maxX: to }), [
+        { edge: 'maxX', from: box.maxX, to, obstacle: '标题栏' }
+      ]);
+    }
+    // 右下角组合：底边 + 右边同时收缩（联合外接矩形角部重叠的常见情形）。
+    if (box.minY < obstacle.maxY + gap && box.maxX > obstacle.minX - gap
+      && box.maxY > obstacle.minY && box.minX < obstacle.maxX) {
+      const toY = obstacle.maxY + gap;
+      const toX = obstacle.minX - gap;
+      tryCandidate(Object.assign({}, box, { minY: toY, maxX: toX }), [
+        { edge: 'minY', from: box.minY, to: toY, obstacle: '标题栏' },
+        { edge: 'maxX', from: box.maxX, to: toX, obstacle: '标题栏' }
+      ]);
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((left, right) => left.movement - right.movement);
+  return candidates[0];
+}
+
 function schematicBoxGap(left, right) {
   if (!left || !right) return null;
   const gapX = Math.max(0, Math.max(left.minX, right.minX) - Math.min(left.maxX, right.maxX));
@@ -2880,7 +2993,8 @@ function buildSchematicRectangles(context) {
       modules,
       existingRectangles,
       validPolygons,
-      nonTitleTexts: pageNonTitleTexts,
+      // 技能自身版本戳文本不作为框边冲突障碍（其归属排除见 buildSchematicModules 第 5 步）。
+      nonTitleTexts: pageNonTitleTexts.filter((text) => !isSkillAnnotationText(text && text.content)),
       placedBoxes: []
     };
     let chosenPadding = null;
@@ -2907,26 +3021,31 @@ function buildSchematicRectangles(context) {
         break;
       }
     }
+    const adjustmentByModule = new Map();
     if (chosenPadding === null) {
       chosenPadding = 1;
       for (const module of placeable) {
         const box = schematicModuleFrameBox(module.contentBox, chosenPadding);
-        const conflicts = schematicFrameConflicts(box, module, Object.assign({}, baseContext, {
+        const effectiveContext = Object.assign({}, baseContext, {
           placedBoxes: [...frameByModule.entries()].map(([id, placedBox]) => {
             const owner = placeable.find((item) => item.id === id) || {};
             return { id, label: owner.content || null, box: placedBox };
           })
-        }));
+        });
+        const conflicts = schematicFrameConflicts(box, module, effectiveContext);
         if (conflicts.length) {
-          // 自主化（2026-12-29）：padding 全失败时，尝试平移模块框到空位（右移/下移/对角线），而非直接 skip。
+          // 自主化（2026-12-29）：优先自动调整框尺寸——把侵入标题栏等固定障碍的边收缩到障碍边界，
+          // 前提是模块全部真实内容仍在框内（空重叠条带场景），合理利用页面空间且不覆盖标题栏。
+          const adjusted = schematicAdjustFrameEdges(box, module, effectiveContext, conflicts);
+          if (adjusted && adjusted.box) {
+            frameByModule.set(module.id, adjusted.box);
+            adjustmentByModule.set(module.id, adjusted);
+            continue;
+          }
+          // 收缩边会切到真实内容时，再尝试整体平移模块框到空位（8 方向），而非直接 skip。
           const shiftedBox = schematicShiftFrameToFreeSpace(box, conflicts, baseContext, module);
           if (shiftedBox) {
-            const shiftConflicts = schematicFrameConflicts(shiftedBox, module, Object.assign({}, baseContext, {
-              placedBoxes: [...frameByModule.entries()].map(([id, placedBox]) => {
-                const owner = placeable.find((item) => item.id === id) || {};
-                return { id, label: owner.content || null, box: placedBox };
-              })
-            }));
+            const shiftConflicts = schematicFrameConflicts(shiftedBox, module, effectiveContext);
             if (!shiftConflicts.length) {
               frameByModule.set(module.id, shiftedBox);
               continue;
@@ -3123,6 +3242,14 @@ function buildSchematicRectangles(context) {
         titleBox: module.titleBox,
         contentBox: module.contentBox,
         actualFrame: selectedBox,
+        frameAdjustment: adjustmentByModule.get(module.id)
+          ? {
+            strategy: 'asymmetric-edge-snap',
+            adjustments: adjustmentByModule.get(module.id).adjustments,
+            movement: adjustmentByModule.get(module.id).movement,
+            note: '统一 padding 框与标题栏角部空重叠；仅收缩侵入边到障碍边界+间隙，全部真实内容仍在框内。'
+          }
+          : null,
         ownedParts: module.ownedParts.map((part) => ({
           designator: part.designator,
           primitiveId: part.id,
@@ -3190,16 +3317,30 @@ function buildSchematicRectangles(context) {
         sourceRuleIds: ruleIds.filter((id) => id === 'sch_modular_zone'),
         expectedChange: `在原理图 ${page.schematicName}/${page.name} 创建覆盖模块“${module.content}”及所属内容的分区框（${module.ownedParts.map((part) => part.designator).join('、')}）。`
       });
-      // 自主化（2026-12-29）：器件网格对齐——模块内器件自动对齐到 100mil 网格，减少视觉杂乱。
+      // 自主化（2026-12-29）：器件网格对齐——模块内器件原点自动吸附到 100mil 网格，减少视觉杂乱。
+      // 坐标口径：原理图 EDA 坐标 1 单位 = 10mil = 0.254mm（A4 横向标定页 1170x825 单位 = 297x210mm），
+      // 因此 100mil 网格 = 10 个坐标单位；move_component 的 x/y 是器件原点，必须对原点吸附，不能用 BBox 左下角。
+      const SCHEMATIC_COMPONENT_GRID_UNITS = 10;
       for (const part of module.ownedParts) {
         if (!part || !part.id || !part.box) continue;
-        const gridSize = 100;
-        const alignedX = Math.round(part.box.minX / gridSize) * gridSize;
-        const alignedY = Math.round(part.box.minY / gridSize) * gridSize;
-        const dx = alignedX - part.box.minX;
-        const dy = alignedY - part.box.minY;
-        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-        const newBox = { minX: alignedX, minY: alignedY, maxX: alignedX + (part.box.maxX - part.box.minX), maxY: alignedY + (part.box.maxY - part.box.minY) };
+        const originX = finiteNumber(part.part && part.part.X) !== null
+          ? finiteNumber(part.part && part.part.X)
+          : finiteNumber(part.cx);
+        const originY = finiteNumber(part.part && part.part.Y) !== null
+          ? finiteNumber(part.part && part.part.Y)
+          : finiteNumber(part.cy);
+        if (originX === null || originY === null) continue;
+        const alignedX = Math.round(originX / SCHEMATIC_COMPONENT_GRID_UNITS) * SCHEMATIC_COMPONENT_GRID_UNITS;
+        const alignedY = Math.round(originY / SCHEMATIC_COMPONENT_GRID_UNITS) * SCHEMATIC_COMPONENT_GRID_UNITS;
+        const dx = alignedX - originX;
+        const dy = alignedY - originY;
+        if (Math.hypot(dx, dy) < 0.5) continue;
+        const newBox = {
+          minX: part.box.minX + dx,
+          minY: part.box.minY + dy,
+          maxX: part.box.maxX + dx,
+          maxY: part.box.maxY + dy
+        };
         if (!common.rectInside(newBox, selectedBox)) continue;
         actions.push({
           type: 'sch.move_component',
@@ -3218,9 +3359,9 @@ function buildSchematicRectangles(context) {
             y: common.round(alignedY, 2),
             rotation: 0
           },
-          reason: `器件 ${part.designator} 对齐到 100mil 网格（偏移 dx=${common.round(dx, 2)}mil, dy=${common.round(dy, 2)}mil）。`,
+          reason: `器件 ${part.designator} 原点对齐到 100mil 网格（10 坐标单位；偏移 dx=${common.round(dx * 10, 2)}mil, dy=${common.round(dy * 10, 2)}mil）。`,
           sourceRuleIds: ruleIds.filter((id) => id === 'sch_modular_zone'),
-          expectedChange: `原理图 ${page.schematicName}/${page.name} 器件 ${part.designator} 从 (${common.round(part.box.minX, 2)}, ${common.round(part.box.minY, 2)}) 移到 (${common.round(alignedX, 2)}, ${common.round(alignedY, 2)})。`
+          expectedChange: `原理图 ${page.schematicName}/${page.name} 器件 ${part.designator} 原点从 (${common.round(originX, 2)}, ${common.round(originY, 2)}) 移到 (${common.round(alignedX, 2)}, ${common.round(alignedY, 2)})。`
         });
       }
       const result = resultFor(module);
@@ -3668,270 +3809,353 @@ function buildPcbAction(context) {
   };
 }
 
-// 自主化（2026-12-29）：从 audit 的 silkCollisionMetrics.modelActionCandidates 生成受控动作。
-// 脚本自主为每条候选选定最稳妥动作族（不再硬归人工）：
-//  - silk-builtin-geometry（26）：优先 pcb.modify_silk（裁剪/移动内建丝印图元）；无法安全裁剪降级 pcb.move_component。
-//  - silk-builtin-pad（9）：优先 pcb.move_component（微调器件偏移使内建丝印脱离相邻焊盘）；超限降级 pcb.modify_silk。
-//  - pad-pad-overlap（1）：pcb.move_component 微调一方器件偏移使焊盘分离。
-// 每个动作绑 primitiveId/基线几何/允许范围 maxOffsetMm=2.0/controlled=true；已布线器件由 apply 事务链路（clearRouting→autoRouting→DRC→rollback）自动处理，无需 keepout skip。
-// 单次上限 SILK_RESIDUAL_ACTION_LIMIT；无法在安全约束下解决的候选降级保留 residual（无 Pads 信息的器件）。
+// 自主化（2026-12-29 重构）：从 audit 的 silkCollisionMetrics.modelActionCandidates 生成受控动作。
+// 单位口径：PCB 快照坐标/BBox 均为 mil（板框 2200x1300mil；线宽阈值 10/8mil；C0805 丝印长约 61mil）。
+// 旧实现把 MAX_SILK_OFFSET_MM=2.0 直接当坐标单位钳制，实际最多移动 2mil（≈0.05mm），不可能解开
+// 10~200mil 的丝印相交；且同一器件的数十条候选重复生成 move_component，触发多次整板重布线。
+// 新链路：
+//  1) 候选按“移动器件”分组（连接器等大尺寸对方优先作为不动方，改移相邻小器件）；
+//  2) computeComponentEscape 为每组求单一最小逃逸位移，仅当该位移在上限内解开该组全部碰撞才出动作；
+//  3) 每个器件最多 1 个 pcb.move_component；apply 侧执行 clearRouting→move→autoRouting→DRC→失败回滚，
+//     且 move_component 失败隔离不阻断后续动作；
+//  4) 无安全逃逸的组输出结构化残余（最佳向量/未解数/候选证据），由调用的大模型决策
+//     pcb.swap_footprint、人工布局或显式授权更大偏移后重跑——全程无需人工逐项审批。
 const SILK_RESIDUAL_ACTION_LIMIT = 40;
 const MAX_SILK_OFFSET_MM = 2.0;
+const PCB_MIL_PER_MM = 39.37007874015748;
+const MAX_SILK_OFFSET_UNITS = MAX_SILK_OFFSET_MM * PCB_MIL_PER_MM; // ≈78.74mil
+const SILK_PUSH_CLEARANCE_UNITS = 2; // 分离后附加间隙（mil）
 
 function componentById(pcb, componentId) {
   const comps = Array.isArray(pcb && pcb.components) ? pcb.components : [];
   return comps.find((c) => common.text(c && c.PrimitiveId) === common.text(componentId)) || null;
 }
 
-// 计算一个安全的器件偏移方向：使器件沿某方向移动，内建丝印 BBox 脱离目标焊盘/几何。
-// 返回 {dx,dy}（mm）或 null（无法在偏移上限内分离）。
-function safeComponentOffset(component, sourceBBox, targetBBox, bounds) {
-  const cx = finiteNumber(component.X);
-  const cy = finiteNumber(component.Y);
-  if (cx === null || cy === null) return null;
-  if (!sourceBBox || !targetBBox) return null;
-  // 求 sourceBBox 与 targetBBox 的重叠中心，按重叠量方向推开。
-  const overlapMinX = Math.max(sourceBBox.minX, targetBBox.minX);
-  const overlapMinY = Math.max(sourceBBox.minY, targetBBox.minY);
-  const overlapMaxX = Math.min(sourceBBox.maxX, targetBBox.maxX);
-  const overlapMaxY = Math.min(sourceBBox.maxY, targetBBox.maxY);
-  const overlapW = overlapMaxX - overlapMinX;
-  const overlapH = overlapMaxY - overlapMinY;
-  if (overlapW <= 0 && overlapH <= 0) return null;
-  // 沿重叠较小的轴推开，推开量 = 重叠量 + 1mm 安全间距。
-  let dx = 0;
-  let dy = 0;
-  const push = Math.max(overlapW, overlapH) + 1.0;
-  if (overlapW >= overlapH) {
-    // 水平推开：取器件相对重叠中心的方向。
-    const dirX = (cx - (overlapMinX + overlapMaxX) / 2) >= 0 ? 1 : -1;
-    dx = dirX * push;
-  } else {
-    const dirY = (cy - (overlapMinY + overlapMaxY) / 2) >= 0 ? 1 : -1;
-    dy = dirY * push;
-  }
-  // 偏移上限约束。
-  const dist = Math.hypot(dx, dy);
-  if (dist > MAX_SILK_OFFSET_MM) {
-    const scale = MAX_SILK_OFFSET_MM / dist;
-    dx *= scale;
-    dy *= scale;
-  }
-  // 板边界约束：移动后器件中心仍须在板内。
-  if (bounds) {
-    const nx = cx + dx;
-    const ny = cy + dy;
-    if (nx < bounds.minX || nx > bounds.maxX || ny < bounds.minY || ny > bounds.maxY) {
-      return null;
+// 连接器/接插件/USB 等大尺寸或结构件作为碰撞对方时优先不动，改移其相邻的小器件。
+function isConnectorFootprint(component) {
+  const footprint = component && component.Footprint && common.text(component.Footprint.name) || '';
+  return /CONN|PH-?\d|HDR|HEADER|TERMINAL|USB|TYPE-?C|JACK|SOCKET|DB-|DIP-?41/i.test(footprint);
+}
+
+// 焊盘全局 ID = 组件 PrimitiveId + 组件 Pads[].primitiveId（本地 eN 后缀）。
+function buildPadOwnerMap(pcb) {
+  const map = new Map();
+  for (const comp of Array.isArray(pcb && pcb.components) ? pcb.components : []) {
+    const compId = common.text(comp && comp.PrimitiveId);
+    if (!compId || !Array.isArray(comp.Pads)) continue;
+    for (const pad of comp.Pads) {
+      const localId = common.text(pad && (pad.primitiveId || pad.PrimitiveId || pad.id));
+      if (localId) map.set(compId + localId, comp);
     }
   }
-  dx = common.round(dx, 2);
-  dy = common.round(dy, 2);
-  if (Math.hypot(dx, dy) < 0.01) return null;
-  return { dx, dy, targetX: common.round(cx + dx, 2), targetY: common.round(cy + dy, 2), distance: common.round(Math.hypot(dx, dy), 2) };
+  return map;
+}
+
+function resolveCandidateOtherComponent(candidate, pcb, padOwner) {
+  if (!candidate) return null;
+  if (candidate.targetComponent && candidate.targetComponent.componentId) {
+    return componentById(pcb, candidate.targetComponent.componentId);
+  }
+  const targetId = common.text(candidate.targetId);
+  if (!targetId) return null;
+  if (targetId.indexOf(':') >= 0) {
+    return componentById(pcb, targetId.split(':')[0]);
+  }
+  if (candidate.targetType === 'pad') {
+    if (padOwner.has(targetId)) return padOwner.get(targetId);
+    return componentById(pcb, targetId.replace(/e\d+$/i, ''));
+  }
+  return componentById(pcb, targetId);
+}
+
+// 为一个移动器件的全部碰撞对计算统一逃逸位移。
+// pairs: [{sourceBBox, targetBBox}]，source 为移动方的丝印/焊盘盒（同一平移向量作用于整个器件）。
+// 依次评估 ±x/±y 四个方向：某方向需要的位移 = 该方向上最远的“整体越过对方”距离；
+// 仅统计垂直轴确有重叠、且需求不超过 MAX_SILK_OFFSET_UNITS 的碰撞对。
+// 优选：全部解开 > 解开对数更多 > 位移更小；板边界外的方向直接淘汰。
+function computeComponentEscape(component, pairs, bounds) {
+  const cx = finiteNumber(component && component.X);
+  const cy = finiteNumber(component && component.Y);
+  if (cx === null || cy === null || !Array.isArray(pairs) || !pairs.length) return null;
+  let best = null;
+  const consider = (axis, sign) => {
+    let need = 0;
+    let resolvable = 0;
+    let unresolved = 0;
+    for (const pair of pairs) {
+      const source = pair && pair.sourceBBox;
+      const target = pair && pair.targetBBox;
+      if (!source || !target) { unresolved += 1; continue; }
+      let req = 0;
+      if (axis === 'x') {
+        if (source.maxY <= target.minY || source.minY >= target.maxY) continue;
+        // +x：移动方左缘越过目标右缘；-x：移动方右缘退到目标左缘之前。
+        req = sign > 0
+          ? target.maxX - source.minX + SILK_PUSH_CLEARANCE_UNITS
+          : source.maxX - target.minX + SILK_PUSH_CLEARANCE_UNITS;
+      } else {
+        if (source.maxX <= target.minX || source.minX >= target.maxX) continue;
+        req = sign > 0
+          ? target.maxY - source.minY + SILK_PUSH_CLEARANCE_UNITS
+          : source.maxY - target.minY + SILK_PUSH_CLEARANCE_UNITS;
+      }
+      if (req <= 0) continue;
+      if (req <= MAX_SILK_OFFSET_UNITS) {
+        need = Math.max(need, req);
+        resolvable += 1;
+      } else {
+        unresolved += 1;
+      }
+    }
+    if (resolvable === 0 || need <= 0) return;
+    const dx = axis === 'x' ? common.round(sign * need, 2) : 0;
+    const dy = axis === 'y' ? common.round(sign * need, 2) : 0;
+    const distanceUnits = Math.hypot(dx, dy);
+    if (distanceUnits > MAX_SILK_OFFSET_UNITS + 0.01) return;
+    if (bounds) {
+      const nextX = cx + dx;
+      const nextY = cy + dy;
+      if (nextX < bounds.minX || nextX > bounds.maxX || nextY < bounds.minY || nextY > bounds.maxY) return;
+    }
+    const candidate = {
+      dx,
+      dy,
+      targetX: common.round(cx + dx, 2),
+      targetY: common.round(cy + dy, 2),
+      distanceUnits: common.round(distanceUnits, 2),
+      distanceMm: common.round(distanceUnits / PCB_MIL_PER_MM, 3),
+      resolvable,
+      unresolved,
+      totalPairs: pairs.length,
+      fullyResolved: unresolved === 0
+    };
+    if (!best
+      || (candidate.fullyResolved && !best.fullyResolved)
+      || (candidate.fullyResolved === best.fullyResolved && candidate.resolvable > best.resolvable)
+      || (candidate.fullyResolved === best.fullyResolved
+        && candidate.resolvable === best.resolvable
+        && candidate.distanceUnits < best.distanceUnits)) {
+      best = candidate;
+    }
+  };
+  consider('x', 1);
+  consider('x', -1);
+  consider('y', 1);
+  consider('y', -1);
+  return best;
 }
 
 function buildSilkResidualActions(context) {
-  const { snapshot, audit, pcb, bounds, ruleIds } = context;
+  const { audit, pcb, bounds, ruleIds } = context;
+  // 单轮计划发放的丝印移动动作数：默认 1（CLI 桥单次 invoke≈360s 预算下，每个移动都是重事务），
+  // 调用方可经 run.js --silk-moves-per-run / JLC_SILK_MOVES_PER_RUN 调整（硬上限 SILK_RESIDUAL_ACTION_LIMIT）。
+  const perRunRaw = Number.parseInt(context && context.maxSilkMovesPerRun, 10);
+  const perRunLimit = Number.isFinite(perRunRaw)
+    ? Math.min(SILK_RESIDUAL_ACTION_LIMIT, Math.max(0, perRunRaw))
+    : 1;
   const actions = [];
   const skipped = [];
-  // 从 audit 取 silkCollisionMetrics.modelActionCandidates。
   const rule = (Array.isArray(audit && audit.rules) ? audit.rules : []).find((r) => r.id === 'pcb_silk_no_overlap');
   const evidence = rule && Array.isArray(rule.evidence) ? rule.evidence[0] : null;
   const metrics = evidence && evidence.data ? evidence.data : null;
   const candidates = metrics && Array.isArray(metrics.modelActionCandidates) ? metrics.modelActionCandidates : [];
   if (!candidates.length) return { actions, skipped };
 
-  // 自主化（2026-12-29）：废除"一律保留残余"硬编码 return。
-  // 所有候选（丝印残余/焊盘重叠）统一走 pcb.move_component 事务链路：
-  // apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback，
-  // 已布线器件由事务自动清线重连，DRC 失败自动回滚，无需 keepout skip。
-  // 仅"非可修改器件"（无 Pads 信息）保留为已知残余，由模型后续决策。
-  let used = 0;
-  for (const candidate of candidates) {
-    if (used >= SILK_RESIDUAL_ACTION_LIMIT) {
-      skipped.push({
-        target: 'silk-residual-auto-action',
-        reason: `达到单次丝印残余自动动作上限 ${SILK_RESIDUAL_ACTION_LIMIT}，其余候选保留为已知残余。`,
-        evidence: { remainingCount: candidates.length - used, kind: candidate.kind }
-      });
-      break;
+  const padOwner = buildPadOwnerMap(pcb);
+  // 碰撞边去重：同一对器件的碰撞只指定一个移动方，避免双方各生成一个 move_component 相互干扰。
+  const edgeMover = new Map();
+  const mobilityRank = (comp) => {
+    if (!comp) return 2;
+    if (isConnectorFootprint(comp)) return 3;
+    const padCount = Array.isArray(comp.Pads) ? comp.Pads.length : 0;
+    if (padCount >= 6 || /^U|^Q|^IC/i.test(common.text(comp.Designator))) return 2;
+    return 1; // R/C/L/LED 等小器件优先移动
+  };
+  const assignEdgeMover = (sourceComp, otherComp, sourceId, otherId) => {
+    const a = common.text(sourceId);
+    const b = common.text(otherId);
+    if (!a || !b || a === b) return a;
+    const key = [a, b].sort().join('|');
+    if (edgeMover.has(key)) return edgeMover.get(key);
+    let mover = a;
+    if (sourceComp && otherComp) {
+      const sourceConnector = isConnectorFootprint(sourceComp);
+      const otherConnector = isConnectorFootprint(otherComp);
+      if (sourceConnector && !otherConnector) mover = b;
+      else if (!sourceConnector && otherConnector) mover = a;
+      else mover = mobilityRank(sourceComp) <= mobilityRank(otherComp) ? a : b;
     }
+    edgeMover.set(key, mover);
+    return mover;
+  };
+  // moverId -> { component, pairs:[{sourceBBox,targetBBox}], kinds:Set, candidates:[] }
+  const groups = new Map();
+  const ensureGroup = (moverId) => {
+    if (!groups.has(moverId)) {
+      groups.set(moverId, {
+        component: componentById(pcb, moverId),
+        pairs: [],
+        kinds: new Set(),
+        candidates: []
+      });
+    }
+    return groups.get(moverId);
+  };
+
+  for (const candidate of candidates) {
+    let moverId = null;
+    let pair = null;
     if (candidate.kind === 'silk-builtin-residual') {
-      const compId = candidate.sourceComponent && candidate.sourceComponent.componentId;
-      const component = componentById(pcb, compId);
-      if (!component) {
-        skipped.push({ target: 'pcb.modify_silk', reason: '候选所属器件在基线组件表中不存在，保留残余。', evidence: candidate });
-        continue;
-      }
-      const isPadType = candidate.category === 'silk-builtin-pad';
-      // 自主化（2026-12-29）：apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback 完整事务，
-      // 已布线器件不再需要 keepout skip——clearRouting 清旧走线后 move 器件，autoRouting 自动重连，DRC 验证失败自动回滚。
-      // 仅保留"非可修改器件"的 skip（如无 Pads 信息的器件）。
-      const hasPads = Array.isArray(component.Pads) && component.Pads.length > 0;
-      if (!hasPads) {
-        skipped.push({
-          target: 'silk-residual-kept-residual',
-          reason: `器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 无焊盘信息，无法执行 move_component，保留为已知残余。`,
-          evidence: {
-            kind: candidate.kind,
-            category: candidate.category,
-            sourceId: candidate.sourceId,
-            designator: component.Designator,
-            footprint: component.Footprint && component.Footprint.name
-          }
-        });
-        continue;
-      }
-      const offset = safeComponentOffset(component, candidate.sourceBBox, candidate.targetBBox, bounds);
-      // silk-builtin-pad 优先 move_component；geometry 优先 modify_silk（这里两者均尝试偏移，
-      // 因 modify_silk 需内建丝印图元可裁剪的 CLI 支持，先以 move_component 为落地通道）。
-      if (offset) {
-        used += 1;
-        actions.push({
-          type: 'pcb.move_component',
-          target: {
-            primitiveId: component.PrimitiveId,
-            designator: common.text(component.Designator) || null,
-            footprint: component.Footprint && component.Footprint.name || null,
-            sourceCandidateKind: candidate.kind,
-            sourceCategory: candidate.category,
-            controlled: true
-          },
-          params: {
-            primitiveId: component.PrimitiveId,
-            layer: component.Layer,
-            x: offset.targetX,
-            y: offset.targetY,
-            rotation: component.Rotation,
-            baselineX: finiteNumber(component.X),
-            baselineY: finiteNumber(component.Y),
-            maxOffsetMm: MAX_SILK_OFFSET_MM,
-            maxRotationDelta: 0,
-            keepoutProtection: true,
-            controlled: true
-          },
-          placement: {
-            offsetX: offset.dx,
-            offsetY: offset.dy,
-            offsetDistanceMm: offset.distance,
-            sourceBBox: candidate.sourceBBox,
-            targetBBox: candidate.targetBBox,
-            coordinate: candidate.coordinate,
-            boardBounds: bounds,
-            strategy: isPadType
-              ? '微调器件偏移使内建丝印脱离相邻焊盘（上限 2.0mm，旋转不变；已布线器件由 apply 事务自动清线重连，DRC 失败回滚）'
-              : '微调器件偏移使内建丝印几何脱离目标障碍（上限 2.0mm，旋转不变；已布线器件由 apply 事务自动清线重连，DRC 失败回滚）'
-          },
-          reason: `内建丝印残余（${candidate.category}）：器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 由模型选定 move_component 动作，偏移 ${offset.distance}mm 解除 ${candidate.sourceBBox && '丝印图元'}与目标的相交。`,
-          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
-          expectedChange: `将器件 ${component.Designator} 从 (${component.X},${component.Y}) 移至 (${offset.targetX},${offset.targetY})。`
-        });
+      const sourceId = candidate.sourceComponent && candidate.sourceComponent.componentId;
+      const sourceComp = componentById(pcb, sourceId);
+      const otherComp = resolveCandidateOtherComponent(candidate, pcb, padOwner);
+      const otherId = otherComp && otherComp.PrimitiveId
+        || (candidate.targetType === 'pad' ? null : String(candidate.targetId || '').split(':')[0]);
+      moverId = assignEdgeMover(sourceComp, otherComp, sourceId, otherId);
+      // 移动方被改派为对方时，碰撞几何对同步翻转。
+      if (moverId === common.text(sourceId)) {
+        pair = { sourceBBox: candidate.sourceBBox, targetBBox: candidate.targetBBox };
       } else {
-        // 偏移不可行（越界或重叠过大）：降级为 modify_silk 裁剪丝印图元。
-        used += 1;
-        actions.push({
-          type: 'pcb.modify_silk',
-          target: {
-            primitiveId: component.PrimitiveId,
-            silkPrimitiveId: candidate.sourceId,
-            sourceCandidateKind: candidate.kind,
-            sourceCategory: candidate.category,
-            controlled: true
-          },
-          params: {
-            primitiveId: component.PrimitiveId,
-            silkPrimitiveId: candidate.sourceId,
-            componentId: compId,
-            layer: 3,
-            action: 'clip',
-            clipBox: candidate.targetBBox || candidate.sourceBBox,
-            baselineBox: candidate.sourceBBox,
-            keepoutProtection: true,
-            controlled: true
-          },
-          placement: {
-            sourceBBox: candidate.sourceBBox,
-            targetBBox: candidate.targetBBox,
-            coordinate: candidate.coordinate,
-            strategy: '偏移越界/超限，降级裁剪内建丝印图元（silkPrimitiveId）以消除相交'
-          },
-          reason: `内建丝印残余（${candidate.category}）：器件 ${component.Designator} 偏移不可行，降级裁剪丝印图元 ${candidate.sourceId}。`,
-          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
-          expectedChange: `裁剪器件 ${component.Designator} 的内建丝印图元 ${candidate.sourceId}。`
-        });
+        pair = { sourceBBox: candidate.targetBBox, targetBBox: candidate.sourceBBox };
       }
     } else if (candidate.kind === 'pad-pad-overlap') {
-      // 选 leftComponent 作为移动方。
       const leftId = candidate.leftComponent && candidate.leftComponent.componentId;
-      const component = componentById(pcb, leftId);
-      if (!component) {
-        skipped.push({ target: 'pcb.move_component', reason: '焊盘重叠左方器件不存在，保留残余。', evidence: candidate });
-        continue;
-      }
-      // 自主化（2026-12-29）：apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback 完整事务，
-      // 已布线器件不再需要 keepout skip——clearRouting 清旧走线后 move 器件，autoRouting 自动重连，DRC 验证失败自动回滚。
-      // 仅保留"非可修改器件"的 skip（如无 Pads 信息的器件）。
-      const hasPads = Array.isArray(component.Pads) && component.Pads.length > 0;
-      if (!hasPads) {
-        skipped.push({
-          target: 'silk-residual-kept-residual',
-          reason: `器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 无焊盘信息，无法执行 move_component，保留为已知残余。`,
-          evidence: {
-            kind: candidate.kind,
-            category: candidate.category,
-            leftId: candidate.leftComponent && candidate.leftComponent.componentId,
-            rightId: candidate.rightComponent && candidate.rightComponent.componentId,
-            designator: component.Designator,
-            footprint: component.Footprint && component.Footprint.name
-          }
-        });
-        continue;
-      }
-      const offset = safeComponentOffset(component, candidate.leftBBox, candidate.rightBBox, bounds);
-      if (offset) {
-        used += 1;
-        actions.push({
-          type: 'pcb.move_component',
-          target: {
-            primitiveId: component.PrimitiveId,
-            designator: common.text(component.Designator) || null,
-            footprint: component.Footprint && component.Footprint.name || null,
-            sourceCandidateKind: candidate.kind,
-            controlled: true
-          },
-          params: {
-            primitiveId: component.PrimitiveId,
-            layer: component.Layer,
-            x: offset.targetX,
-            y: offset.targetY,
-            rotation: component.Rotation,
-            baselineX: finiteNumber(component.X),
-            baselineY: finiteNumber(component.Y),
-            maxOffsetMm: MAX_SILK_OFFSET_MM,
-            maxRotationDelta: 0,
-            keepoutProtection: true,
-            controlled: true
-          },
-          placement: {
-            offsetX: offset.dx,
-            offsetY: offset.dy,
-            offsetDistanceMm: offset.distance,
-            leftBBox: candidate.leftBBox,
-            rightBBox: candidate.rightBBox,
-            overlapArea: candidate.overlapArea,
-            boardBounds: bounds,
-            strategy: '微调焊盘重叠一方器件偏移（上限 2.0mm）使焊盘分离；已布线器件由 apply 事务自动清线重连，DRC 失败回滚'
-          },
-          reason: `焊盘-焊盘重叠：器件 ${component.Designator} 由模型选定 move_component 动作，偏移 ${offset.distance}mm 使焊盘分离。`,
-          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
-          expectedChange: `将器件 ${component.Designator} 从 (${component.X},${component.Y}) 移至 (${offset.targetX},${offset.targetY}) 以分离焊盘。`
-        });
-      } else {
-        skipped.push({ target: 'pcb.move_component', reason: '焊盘重叠在偏移上限内无法分离，保留残余（建议 pcb.swap_footprint）。', evidence: candidate });
-      }
+      const rightId = candidate.rightComponent && candidate.rightComponent.componentId;
+      const leftComp = componentById(pcb, leftId);
+      const rightComp = componentById(pcb, rightId);
+      moverId = assignEdgeMover(leftComp, rightComp, leftId, rightId);
+      pair = moverId === common.text(leftId)
+        ? { sourceBBox: candidate.leftBBox, targetBBox: candidate.rightBBox }
+        : { sourceBBox: candidate.rightBBox, targetBBox: candidate.leftBBox };
+    } else {
+      skipped.push({
+        target: 'silk-residual-unknown-kind',
+        reason: `未知丝印候选类型 ${candidate.kind || '(empty)'}，保留残余。`,
+        evidence: candidate
+      });
+      continue;
     }
+    const component = componentById(pcb, moverId);
+    if (!component) {
+      skipped.push({ target: 'pcb.move_component', reason: '候选所属器件在基线组件表中不存在，保留残余。', evidence: candidate });
+      continue;
+    }
+    if (!Array.isArray(component.Pads) || component.Pads.length === 0) {
+      skipped.push({
+        target: 'silk-residual-kept-residual',
+        reason: `器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 无焊盘信息，无法执行 move_component，保留为已知残余。`,
+        evidence: {
+          kind: candidate.kind,
+          category: candidate.category,
+          designator: component.Designator,
+          footprint: component.Footprint && component.Footprint.name
+        }
+      });
+      continue;
+    }
+    const group = ensureGroup(moverId);
+    group.pairs.push(pair);
+    group.kinds.add(candidate.kind + (candidate.category ? `:${candidate.category}` : ''));
+    group.candidates.push(candidate);
   }
+
+  // 先评估全部分组，再按“可解对数多、位移小”优先排序，最后按单轮上限发放，
+  // 未发放的可行分组写入 deferred 残余，由调用的大模型重跑续做（每轮基于新快照重新计算）。
+  const decisions = [];
+  for (const [moverId, group] of groups) {
+    const component = group.component || componentById(pcb, moverId);
+    const designator = common.text(component && component.Designator) || moverId;
+    const footprint = component && component.Footprint && component.Footprint.name || null;
+    const escape = computeComponentEscape(component, group.pairs, bounds);
+    decisions.push({ moverId, group, component, designator, footprint, escape });
+  }
+  const feasible = decisions
+    .filter((d) => d.escape && d.escape.fullyResolved)
+    .sort((a, b) => (
+      (b.escape.resolvable - a.escape.resolvable)
+      || (a.escape.distanceUnits - b.escape.distanceUnits)
+    ));
+  const infeasible = decisions.filter((d) => !d.escape || !d.escape.fullyResolved);
+
+  for (const d of infeasible) {
+    skipped.push({
+      target: 'silk-residual-dense-layout',
+      reason: `器件 ${d.designator}(${d.footprint || '未知封装'}) 的 ${d.group.pairs.length} 处丝印/焊盘碰撞，无法在 ${MAX_SILK_OFFSET_MM}mm（${Math.round(MAX_SILK_OFFSET_UNITS * 10) / 10}mil）上限内用单一安全位移全部解开`
+        + `（最佳可行向量：${d.escape ? `${d.escape.distanceMm}mm/${d.escape.distanceUnits}mil，可解 ${d.escape.resolvable}/${d.group.pairs.length} 对` : '无轴向满足板边界与上限'}）；`
+        + '保留为结构化残余，可由调用的大模型选择 pcb.swap_footprint、人工布局，或显式授权更大偏移后重跑。',
+      evidence: {
+        automatedDecision: 'dense-layout-residual',
+        designator: d.designator,
+        footprint: d.footprint,
+        collisionPairCount: d.group.pairs.length,
+        kinds: [...d.group.kinds],
+        bestEscape: d.escape,
+        candidates: d.group.candidates.slice(0, 12)
+      }
+    });
+  }
+
+  feasible.forEach((d, index) => {
+    if (index >= perRunLimit || index >= SILK_RESIDUAL_ACTION_LIMIT) {
+      skipped.push({
+        target: 'silk-residual-deferred-next-run',
+        reason: `器件 ${d.designator}(${d.footprint || '未知封装'}) 分组 ${d.group.pairs.length} 处碰撞已有可行逃逸向量（${d.escape.distanceMm}mm/${d.escape.distanceUnits}mil，可整组解除），但单轮丝印移动上限为 ${perRunLimit} 个；本轮优先处理排序更靠前的分组，剩余分组由调用的大模型在本轮完成后基于新快照重跑续做（或用 --silk-moves-per-run 提高单轮上限）。`,
+        evidence: {
+          automatedDecision: 'deferred-next-run',
+          designator: d.designator,
+          footprint: d.footprint,
+          collisionPairCount: d.group.pairs.length,
+          kinds: [...d.group.kinds],
+          bestEscape: d.escape,
+          priorityRank: index + 1,
+          perRunLimit
+        }
+      });
+      return;
+    }
+    const { component, designator, footprint, escape, group } = d;
+    actions.push({
+      type: 'pcb.move_component',
+      controlled: true,
+      target: {
+        primitiveId: component.PrimitiveId,
+        designator,
+        footprint,
+        sourceCandidateKinds: [...group.kinds],
+        controlled: true
+      },
+      params: {
+        primitiveId: component.PrimitiveId,
+        layer: component.Layer,
+        x: escape.targetX,
+        y: escape.targetY,
+        rotation: component.Rotation,
+        baselineX: finiteNumber(component.X),
+        baselineY: finiteNumber(component.Y),
+        coordinateUnit: 'mil',
+        maxOffsetMm: MAX_SILK_OFFSET_MM,
+        maxOffsetUnits: Math.round(MAX_SILK_OFFSET_UNITS * 100) / 100,
+        maxRotationDelta: 0,
+        keepoutProtection: true,
+        controlled: true
+      },
+      placement: {
+        unit: 'mil',
+        offsetX: escape.dx,
+        offsetY: escape.dy,
+        offsetDistanceUnits: escape.distanceUnits,
+        offsetDistanceMm: escape.distanceMm,
+        resolvedPairCount: escape.resolvable,
+        totalPairCount: escape.totalPairs,
+        boardBounds: bounds || null,
+        runScope: 'single-silk-move-per-run',
+        strategy: '按器件分组合并单一最小逃逸位移；apply 事务 clearRouting→move→autoRouting→DRC→失败回滚，move_component 失败隔离不阻断后续器件'
+      },
+      reason: `丝印/焊盘残余自动修复：器件 ${designator}(${footprint || '未知封装'}) 分组 ${escape.totalPairs} 处碰撞可由位移 (${escape.dx},${escape.dy})mil（${escape.distanceMm}mm）全部解除，生成 1 个受控 move_component；已布线连接由 apply 事务自动清线重连，DRC 失败自动回滚。`,
+      sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
+      expectedChange: `将器件 ${designator} 从 (${common.round(component.X, 2)},${common.round(component.Y, 2)}) 移至 (${escape.targetX},${escape.targetY})（PCB 坐标单位 mil）。`
+    });
+  });
   return { actions, skipped };
 }
 
@@ -4034,7 +4258,8 @@ function buildPlan(options) {
     audit,
     pcb,
     bounds: pcb && pcb.boardBounds,
-    ruleIds
+    ruleIds,
+    maxSilkMovesPerRun: o.maxSilkMovesPerRun
   });
   actions.push(...silkResidual.actions);
   skipped.push(...silkResidual.skipped);
@@ -4275,8 +4500,9 @@ function validatePlan(plan, snapshot) {
     } else if (!ALLOWED_ACTIONS.has(action.type)) {
       errors.push(`${prefix} 类型不在白名单: ${action.type || '空'}`);
       continue;
-    } else if (action.type === 'pcb.move_component' || action.type === 'pcb.modify_silk' || action.type === 'pcb.swap_footprint') {
-      errors.push(`${prefix} ${action.type} 属于候选评审动作族（audit.modelActionCandidates）；经 2026-12-29 判定实验，相关器件已有已布线铜轨且封装内建丝印为封装库子记录，移动器件/裁剪内建丝印/更换封装会破坏连通性或无可靠实时 API，禁止写入自动修改计划，保留为已知残余`);
+    } else if (action.type === 'pcb.swap_footprint') {
+      // 2026-12-29 复核：嘉立创 EDA CLI 无换封装 API，apply-plan.js 无执行分支，白名单仅占位。
+      errors.push(`${prefix} pcb.swap_footprint 为白名单占位动作：CLI 无换封装 API 且 apply-plan.js 无执行分支，禁止生成实际动作；需更换封装时由人工在 EDA 客户端操作`);
       continue;
     }
     if (!Array.isArray(action.sourceRuleIds)
@@ -4353,6 +4579,7 @@ function validatePlan(plan, snapshot) {
             }))
             .filter((entry) => entry.box
               && !entry.content.startsWith('◆')
+              && !isSkillAnnotationText(entry.content)
               && !formalTitles.some((title) => title.id === entry.id));
           const pageModules = buildSchematicModules(page, formalTitles, nonTitleTexts).modules;
           const targetModule = pageModules.find((module) => module.id === targetTitleId) || null;
@@ -4858,6 +5085,43 @@ function validatePlan(plan, snapshot) {
           }
         }
       }
+    } else if (action.type === 'pcb.move_component') {
+      // 丝印/焊盘残余自动修复的受控器件移动：PCB 坐标单位 mil，必须绑定基线、单位、实际上限与板边界。
+      const target = findPrimitive(snapshot.pcb && snapshot.pcb.components, params.primitiveId);
+      if (!target) {
+        errors.push(`${prefix} primitiveId 不存在于基线 PCB 器件集合`);
+      } else {
+        if (params.controlled !== true) errors.push(`${prefix} move_component 必须 controlled=true`);
+        const xOk = requireStrictNumber(errors, `${prefix}.params.x`, params.x);
+        const yOk = requireStrictNumber(errors, `${prefix}.params.y`, params.y);
+        requireStrictNumber(errors, `${prefix}.params.rotation`, params.rotation);
+        requireStrictNumber(errors, `${prefix}.params.baselineX`, params.baselineX);
+        requireStrictNumber(errors, `${prefix}.params.baselineY`, params.baselineY);
+        if (common.text(params.coordinateUnit) !== 'mil') {
+          errors.push(`${prefix}.params.coordinateUnit 必须为 mil（PCB 快照坐标单位）`);
+        }
+        const maxUnits = finiteNumber(params.maxOffsetUnits);
+        if (maxUnits === null || maxUnits <= 0 || maxUnits > 80) {
+          errors.push(`${prefix}.params.maxOffsetUnits 必须为 (0,80] 区间内的 mil 数值（2mm≈78.74mil）`);
+        }
+        if (xOk && yOk) {
+          const baseX = finiteNumber(params.baselineX);
+          const baseY = finiteNumber(params.baselineY);
+          if (baseX !== null && baseY !== null) {
+            if (Math.abs(baseX - finiteNumber(target.X)) > 0.01 || Math.abs(baseY - finiteNumber(target.Y)) > 0.01) {
+              errors.push(`${prefix} baselineX/Y 必须等于基线实时器件坐标（防止基于过期几何生成动作）`);
+            }
+            const distance = Math.hypot(params.x - baseX, params.y - baseY);
+            const cap = maxUnits !== null ? maxUnits : 78.74;
+            if (distance > cap + 0.01) {
+              errors.push(`${prefix} 计划位移 ${common.round(distance, 2)}mil 超过上限 ${common.round(cap, 2)}mil`);
+            }
+            if (bounds && (params.x < bounds.minX || params.x > bounds.maxX || params.y < bounds.minY || params.y > bounds.maxY)) {
+              errors.push(`${prefix} 移动目标点超出板边界`);
+            }
+          }
+        }
+      }
     } else if (action.type === 'pcb.modify_string') {
       if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框`);
       const target = virtualStrings.get(common.text(params.primitiveId)) || null;
@@ -5115,6 +5379,9 @@ module.exports = {
   schematicTitleMetrics,
   schematicFrameConflicts,
   schematicModuleFrameBox,
+  schematicAdjustFrameEdges,
+  isSkillAnnotationText,
+  computeComponentEscape,
   schematicBoxGap,
   schematicRectsOverlap,
   loadTrustedSchematicFrames,

@@ -702,6 +702,164 @@ test('备份缺失：无备份目录时 verifyBackup 返回失败', () => {
   fs.rmSync(projectDir, { recursive: true, force: true });
 });
 
+// ---------- 9. 2026-12-29 晚：空重叠自动调框 / 丝印 mil 分组逃逸 / 铺铜四通道判定 ----------
+
+test('技能戳识别：JLC-EDA-LIVE 版本说明文本判定为技能元数据', () => {
+  const planLib = require('../scripts/plan.js');
+  assert.strictEqual(planLib.isSkillAnnotationText('JLC-EDA-LIVE V1.2 | 2026-12-27 | 基线 1错误 9警告'), true);
+  assert.strictEqual(planLib.isSkillAnnotationText('jlc eda live marker'), true);
+  assert.strictEqual(planLib.isSkillAnnotationText('SW1 为整板电源开关；LED2 红色指示充电中'), false);
+  assert.strictEqual(planLib.isSkillAnnotationText('◆ 锂电池保护 DW01A + FS8205A'), false);
+});
+
+test('画框自动调框：仅收缩侵入标题栏的边，且全部真实内容仍在框内', () => {
+  const planLib = require('../scripts/plan.js');
+  const obstacle = { minX: 460, minY: 13, maxX: 1160, maxY: 193 };
+  const module = {
+    id: 'm1',
+    items: [
+      { box: { minX: 100, minY: 200, maxX: 120, maxY: 215 } },
+      { box: { minX: 580, minY: 251, maxX: 593, maxY: 269 } }
+    ]
+  };
+  const context = {
+    geometry: { minX: 0, minY: 0, maxX: 1170, maxY: 825 },
+    titleBlock: { status: 'ready', obstacle: { box: obstacle } },
+    modules: [], existingRectangles: [], validPolygons: [], nonTitleTexts: [], placedBoxes: []
+  };
+  // padding 把底边撑到 187（侵入标题栏 187-193），但内容最低点为 200：收缩 minY 可行。
+  const box = { minX: 53, minY: 187, maxX: 600, maxY: 409 };
+  const conflicts = planLib.schematicFrameConflicts(box, module, context);
+  assert.ok(conflicts.some((c) => c.kind === '标题栏'), '前置：原框必须与标题栏冲突');
+  const adjusted = planLib.schematicAdjustFrameEdges(box, module, context, conflicts);
+  assert.ok(adjusted, '应给出单边收缩方案');
+  assert.ok(adjusted.box.minY >= 193, '收缩后底边退出标题栏');
+  assert.ok(adjusted.box.minY <= 200, '不得切掉 minY=200 的真实内容');
+  assert.strictEqual(planLib.schematicFrameConflicts(adjusted.box, module, context).length, 0);
+});
+
+test('画框自动调框：任一收缩都会切掉真实内容时拒绝（不静默裁剪）', () => {
+  const planLib = require('../scripts/plan.js');
+  const obstacle = { minX: 460, minY: 13, maxX: 1160, maxY: 193 };
+  const module = {
+    id: 'm2',
+    items: [
+      { box: { minX: 100, minY: 188, maxX: 120, maxY: 215 } }, // 左下角内容伸入条带
+      { box: { minX: 595, minY: 251, maxX: 605, maxY: 269 } } // 右侧内容迫使 maxX>459
+    ]
+  };
+  const context = {
+    geometry: { minX: 0, minY: 0, maxX: 1170, maxY: 825 },
+    titleBlock: { status: 'ready', obstacle: { box: obstacle } },
+    modules: [], existingRectangles: [], validPolygons: [], nonTitleTexts: [], placedBoxes: []
+  };
+  const box = { minX: 53, minY: 187, maxX: 606, maxY: 409 };
+  const conflicts = planLib.schematicFrameConflicts(box, module, context);
+  assert.ok(conflicts.length >= 1);
+  assert.strictEqual(planLib.schematicAdjustFrameEdges(box, module, context, conflicts), null);
+});
+
+test('丝印逃逸 computeComponentEscape：PCB 单位 mil、整组可解且位移 ≤2mm(78.74mil)', () => {
+  const planLib = require('../scripts/plan.js');
+  const component = { PrimitiveId: 'c1', X: 1000, Y: 800, Pads: [{ primitiveId: 'e1' }] };
+  const bounds = { minX: 0, minY: 0, maxX: 2200, maxY: 1300 };
+  const pairs = [{
+    sourceBBox: { minX: 990, minY: 790, maxX: 1050, maxY: 810 },
+    targetBBox: { minX: 1030, minY: 795, maxX: 1200, maxY: 805 }
+  }];
+  const escape = planLib.computeComponentEscape(component, pairs, bounds);
+  assert.ok(escape, '应输出逃逸向量');
+  assert.strictEqual(escape.fullyResolved, true);
+  assert.ok(escape.dx !== 0 || escape.dy !== 0, '必须给出非零位移');
+  assert.ok(escape.distanceUnits <= 78.74 + 0.01);
+  assert.ok(escape.targetX >= bounds.minX && escape.targetX <= bounds.maxX);
+  assert.ok(escape.targetY >= bounds.minY && escape.targetY <= bounds.maxY);
+});
+
+test('丝印逃逸：被四侧大障碍围困时不得给出“整组可解”向量（保留残余而非假移动）', () => {
+  const planLib = require('../scripts/plan.js');
+  const component = { PrimitiveId: 'c2', X: 300, Y: 110, Pads: [{}] };
+  const bounds = { minX: 0, minY: 0, maxX: 2200, maxY: 1300 };
+  const pairs = [
+    { sourceBBox: { minX: 100, minY: 100, maxX: 500, maxY: 120 }, targetBBox: { minX: 490, minY: 100, maxX: 900, maxY: 120 } },
+    { sourceBBox: { minX: 100, minY: 100, maxX: 500, maxY: 120 }, targetBBox: { minX: 50, minY: 100, maxX: 110, maxY: 120 } },
+    { sourceBBox: { minX: 100, minY: 100, maxX: 500, maxY: 120 }, targetBBox: { minX: 100, minY: 110, maxX: 120, maxY: 500 } },
+    { sourceBBox: { minX: 100, minY: 100, maxX: 500, maxY: 120 }, targetBBox: { minX: 100, minY: -300, maxX: 120, maxY: 105 } }
+  ];
+  const trapped = planLib.computeComponentEscape(component, pairs, bounds);
+  // 原始函数允许返回“部分可解”的最佳向量（供残余证据），但绝不能标记为整组可解；
+  // plan 层只对 fullyResolved=true 的分组生成 move_component。
+  assert.ok(trapped === null || trapped.fullyResolved === false);
+});
+
+const USER_RUN_DIR = 'D:\\编程\\tmp\\e2e\\user-555-20261229\\out-modify';
+
+test('真实快照回放：DW01A 模块生成新框、不碰标题栏，且完整计划 validatePlan 零错误', () => {
+  const snapshotFile = path.join(USER_RUN_DIR, 'before-snapshot.json');
+  if (!fs.existsSync(snapshotFile)) return; // 本机证据缺失时跳过（不计失败）
+  const planLib = require('../scripts/plan.js');
+  const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  const audit = JSON.parse(fs.readFileSync(path.join(USER_RUN_DIR, 'before-audit.json'), 'utf8'));
+  const plan = planLib.buildPlan({ snapshot, audit });
+  const dwFrame = plan.actions.find((action) => (
+    action.type === 'sch.add_rectangle'
+    && action.target && action.target.titlePrimitiveId === '6f08e93670264dda'
+  ));
+  assert.ok(dwFrame, 'DW01A 模块必须生成 sch.add_rectangle');
+  // 标题栏障碍 [460,13]-[1160,193]：新框不得与其严格相交（底边 ≥193）。
+  assert.ok(dwFrame.params.y >= 193 - 0.01, `框底边 y=${dwFrame.params.y} 侵入标题栏`);
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, []);
+});
+
+test('真实快照回放：丝印默认每轮仅发 1 个移动（mil/≤2mm/顶层 controlled），其余分组 deferred；提上限可批量', () => {
+  const snapshotFile = path.join(USER_RUN_DIR, 'before-snapshot.json');
+  if (!fs.existsSync(snapshotFile)) return;
+  const planLib = require('../scripts/plan.js');
+  const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  const audit = JSON.parse(fs.readFileSync(path.join(USER_RUN_DIR, 'before-audit.json'), 'utf8'));
+  const plan = planLib.buildPlan({ snapshot, audit });
+  const moves = plan.actions.filter((action) => action.type === 'pcb.move_component');
+  // 默认单轮上限 1：适配 CLI 桥 360s invoke 预算（每移动含整板重布线/DRC 重事务）。
+  assert.strictEqual(moves.length, 1, `默认应只发放优先级最高的 1 个分组移动，实际 ${moves.length}`);
+  const deferred = plan.skipped.filter((item) => item.target === 'silk-residual-deferred-next-run');
+  assert.ok(deferred.length >= 1, '其余可行分组必须写入 deferred 残余供重跑续做');
+  for (const move of moves) {
+    assert.strictEqual(move.params.coordinateUnit, 'mil');
+    assert.ok(move.params.maxOffsetUnits <= 78.75, '上限必须为 2mm 换算的 78.74mil');
+    const distance = Math.hypot(move.params.x - move.params.baselineX, move.params.y - move.params.baselineY);
+    assert.ok(distance <= 78.75 + 0.01, `实际位移 ${distance}mil 超上限`);
+    assert.strictEqual(move.params.controlled, true);
+    assert.strictEqual(move.controlled, true, '动作顶层必须 controlled=true（apply 前置复核门禁）');
+  }
+  assert.ok(!plan.actions.some((action) => action.type === 'pcb.swap_footprint'), 'swap_footprint 无执行分支，不得生成实际动作');
+  // 显式提高单轮上限后，全部可行分组都应获得动作（本工程实测 6 个可行器件分组）。
+  const batchPlan = planLib.buildPlan({ snapshot, audit, maxSilkMovesPerRun: 40 });
+  const batchMoves = batchPlan.actions.filter((action) => action.type === 'pcb.move_component');
+  assert.ok(batchMoves.length >= 6, `上限放开后应生成 ≥6 个分组移动，实际 ${batchMoves.length}`);
+  const moverIds = new Set(batchMoves.map((action) => action.target.primitiveId));
+  assert.strictEqual(moverIds.size, batchMoves.length, '每个器件至多 1 个 move_component');
+});
+
+test('铺铜判定：真实工程四通道确认 absent/high；采集失败变异降级 unknown', () => {
+  const snapshotFile = path.join(USER_RUN_DIR, 'before-snapshot.json');
+  if (!fs.existsSync(snapshotFile)) return;
+  const auditLib = require('../scripts/audit.js');
+  const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  const out = auditLib.auditSnapshot(snapshot);
+  const rule = out.rules.find((item) => item.id === 'pcb_remove_island');
+  assert.ok(rule, '缺少 pcb_remove_island 规则');
+  assert.strictEqual(rule.metrics.copperPourStatus, 'absent');
+  assert.strictEqual(rule.metrics.copperPourConfidence, 'high');
+  assert.strictEqual(rule.status, 'not_applicable');
+  const mutated = JSON.parse(JSON.stringify(snapshot));
+  mutated.pcb.collectionStatus.pours.ok = false;
+  const out2 = auditLib.auditSnapshot(mutated);
+  const rule2 = out2.rules.find((item) => item.id === 'pcb_remove_island');
+  assert.strictEqual(rule2.metrics.copperPourStatus, 'unknown');
+  assert.strictEqual(rule2.status, 'unknown');
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);

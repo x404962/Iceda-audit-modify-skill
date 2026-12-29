@@ -2335,19 +2335,15 @@ function auditSnapshot(snapshot) {
   };
   const automatedSilkDecision = (routingList) => {
     const routed = routingList.filter((item) => item && item.connectedTrackCount > 0);
-    if (routed.length > 0) {
-      return {
-        decision: 'preserve-known-residual',
-        evaluatedBy: 'trae-experiment-20261229',
-        executableAutomatically: false,
-        basis: `判定实验证据：${routed.map((item) => `${item.designator}(${item.connectedTrackCount} 条铜轨:${item.nets.join('/')})`).join('；')} 已有已布线铜轨终止于焊盘；移动器件/更换封装会破坏走线连通性，裁剪封装内建丝印图元会改动封装库一致性，且官方 DRC=0、制造时丝印遇阻焊自动裁剪。自动决策：不生成修改计划，保留为已知残余并由报告自动记录。`
-      };
-    }
     return {
-      decision: 'preserve-known-residual',
-      evaluatedBy: 'trae-experiment-20261229',
-      executableAutomatically: false,
-      basis: '判定实验：当前未建立移动器件/裁剪内建丝印/更换封装的实时执行与连通性安全网，自动决策不生成修改计划，保留为已知残余并由报告自动记录。'
+      decision: 'auto-move-drc-gated',
+      evaluatedBy: 'jlc-eda-live-20261229',
+      executableAutomatically: true,
+      pipeline: 'plan 按器件碰撞边分组并计算单一最小逃逸位移（≤2mm≈78.74mil、板边界内、整组可解）→ 每个器件仅 1 个 pcb.move_component → apply 执行 clearRouting→move→autoRouting→官方 DRC，失败自动回滚且 move_component 失败隔离 → 新强制会话回读与复审；无法在安全上限内整组解开的密集布局组输出 dense-layout-residual 结构化残余，由调用的大模型选择 swap_footprint/人工/显式授权更大偏移。',
+      basis: (routed.length
+        ? `连通性证据：${routed.map((item) => `${item.designator}(${item.connectedTrackCount} 条铜轨:${(item.nets || []).join('/')})`).join('；')} 已有已布线铜轨，由 apply 事务 clearRouting→autoRouting 自动清线重连，并以官方 DRC 零违规为硬门禁、失败回滚；`
+        : '候选器件未取得已布线证据，移动风险更低；')
+        + '封装内建丝印是封装库子记录、无独立裁剪 API，故采用“移动器件使丝印/焊盘脱离相交”路线而非修改丝印；物理上无法在安全上限内分离的组保留为结构化残余并输出证据，不通过改阈值/改分类伪造零碰撞。'
     };
   };
   const buildSilkResidualCandidate = (sample) => {
@@ -2423,7 +2419,7 @@ function auditSnapshot(snapshot) {
     };
   }));
   silkCollisionMetrics.modelActionCandidateCount = silkCollisionMetrics.modelActionCandidates.length;
-  silkCollisionMetrics.modelDecisionNote = '经 2026-12-29 判定实验：相关器件均已有已布线铜轨连接，移动器件/换封装会破坏连通性，封装内建丝印相交由制造自动裁剪且官方 DRC=0；自动决策为保留为已知残余（automatedDecision=preserve-known-residual），不自动生成修改计划。modelActionCandidates 仅作为结构化评审证据保留。';
+  silkCollisionMetrics.modelDecisionNote = '2026-12-29 起自动处置口径：modelActionCandidates 作为 plan.js 分组逃逸规划的结构化输入——同一器件的碰撞对合并为单一最小位移（PCB 坐标单位 mil，上限 2mm≈78.74mil，须整组可解且在板内），每器件生成 1 个 pcb.move_component；apply 以 clearRouting→move→autoRouting→官方 DRC 为事务链路，失败自动回滚并隔离。无法整组安全分离的密集布局/封装库内建丝印遗留输出 dense-layout-residual 残余与最佳逃逸向量，由调用的大模型决策 swap_footprint/人工/授权更大偏移；官方 DRC=0 与制造丝印遇阻焊裁剪仅作为残余风险说明，不再作为“一律不处理”的理由。';
   silkCollisionMetrics.silkCoverage = {
     complete: silkCoverageComplete,
     reason: silkCoverageExplain,
@@ -2618,6 +2614,62 @@ function auditSnapshot(snapshot) {
     metrics: { minPowerWidth, minSignalWidth, narrowPower, narrowSignal }
   }));
 
+  // 铺铜/铜面统一判定（2026-12-29）：融合覆铜定义 pours、覆铜成品 poured、填充 fills、实心区域 regions
+  // 四条实时采集通道及各自 collectionStatus，输出 present/absent/unknown 三态与置信度。
+  // 旧逻辑只看 pcb.pours 且在采集失败时仍输出“当前工程没有覆铜”，会把“采不到”误判成“没有”。
+  const copperPourState = (() => {
+    const statuses = (pcb && pcb.collectionStatus) || {};
+    const channels = [
+      { key: 'pours', label: '覆铜定义', count: Array.isArray(pcb.pours) ? pcb.pours.length : 0, status: statuses.pours || null },
+      { key: 'poured', label: '覆铜成品', count: Array.isArray(pcb.poured) ? pcb.poured.length : 0, status: statuses.poured || null },
+      { key: 'fills', label: '填充区域', count: Array.isArray(pcb.fills) ? pcb.fills.length : 0, status: statuses.fills || null },
+      { key: 'regions', label: '实心区域', count: Array.isArray(pcb.regions) ? pcb.regions.length : 0, status: statuses.regions || null }
+    ];
+    const totalCount = channels.reduce((sum, channel) => sum + channel.count, 0);
+    const failedChannels = channels.filter((channel) => channel.status && channel.status.ok === false).map((channel) => channel.key);
+    const unconfirmedEmpty = channels
+      .filter((channel) => channel.count === 0 && channel.status && channel.status.ok !== false && channel.status.confirmedEmpty !== true)
+      .map((channel) => channel.key);
+    const nets = [...new Set((pcb.pours || []).map((item) => common.text(item && item.Net)).filter(Boolean))];
+    let status;
+    let confidence;
+    if (totalCount > 0) {
+      status = 'present';
+      confidence = failedChannels.length ? 'medium' : 'high';
+    } else if (failedChannels.length || unconfirmedEmpty.length) {
+      status = 'unknown';
+      confidence = 'low';
+    } else {
+      status = 'absent';
+      confidence = 'high';
+    }
+    const summary = status === 'present'
+      ? `实时读取到铜面对象 ${totalCount} 个（覆铜定义 ${channels[0].count}/覆铜成品 ${channels[1].count}/填充 ${channels[2].count}/实心区域 ${channels[3].count}）${nets.length ? `，网络 ${nets.join('/')}` : ''}。`
+      : status === 'absent'
+        ? '覆铜定义/覆铜成品/填充/实心区域 4 条实时采集通道均成功且确认空（pours=poured=fills=regions=0），判定当前工程无铺铜。'
+        : `铺铜采集不完整（失败通道：${failedChannels.join(',') || '无'}；未确认空通道：${unconfirmedEmpty.join(',') || '无'}），不能据此断言有无铺铜。`;
+    return {
+      status,
+      confidence,
+      summary,
+      pourCount: channels[0].count,
+      pouredCount: channels[1].count,
+      fillCount: channels[2].count,
+      regionCount: channels[3].count,
+      totalCount,
+      nets,
+      failedChannels,
+      unconfirmedEmpty,
+      channels: channels.map((channel) => ({
+        key: channel.key,
+        label: channel.label,
+        count: channel.count,
+        ok: channel.status ? channel.status.ok : null,
+        confirmedEmpty: channel.status ? channel.status.confirmedEmpty === true : null
+      }))
+    };
+  })();
+
   const clearanceGroup = (drc.groups || []).find((group) => /clearance/i.test(group.name || ''));
   const clearanceViolations = clearanceGroup
     ? clearanceGroup.count
@@ -2645,12 +2697,19 @@ function auditSnapshot(snapshot) {
       })
     ],
     suggestion: drc.status === 'passed'
-      ? '实时 DRC 未发现间距问题；当前工程没有覆铜，覆铜后必须重新运行 DRC。'
+      ? (copperPourState.status === 'absent'
+        ? '实时 DRC 未发现间距问题；已通过 pours/poured/fills/regions 四通道确认当前工程无铺铜，若后续铺铜必须重新运行 DRC。'
+        : copperPourState.status === 'present'
+          ? `实时 DRC 未发现间距问题；当前工程存在 ${copperPourState.totalCount} 个铜面对象（${copperPourState.nets.join('/') || '未命名网络'}），覆铜/铜面变更后必须重新运行 DRC。`
+          : '实时 DRC 未发现间距问题；但铺铜采集不完整，不能确认是否已有铺铜，建议补采后再下结论；任何铺铜变更后必须重新运行 DRC。')
       : '修复 DRC 间距问题后再生成制造数据。',
     metrics: {
       clearanceCount: clearanceViolations,
       drcTotal: drc.totalCount,
-      officialDrcViolationCount: drc.totalCount === undefined ? null : drc.totalCount
+      officialDrcViolationCount: drc.totalCount === undefined ? null : drc.totalCount,
+      copperPourStatus: copperPourState.status,
+      copperPourConfidence: copperPourState.confidence,
+      copperPour: copperPourState
     }
   }));
 
@@ -2737,19 +2796,39 @@ function auditSnapshot(snapshot) {
     name: '清除孤立铜岛',
     actionType: '自动检测',
     severity: 'info',
-    status: pours.length === 0 ? 'not_applicable' : isolatedPours.length ? 'warning' : 'pass',
+    status: copperPourState.status === 'unknown'
+      ? 'unknown'
+      : copperPourState.status === 'absent'
+        ? 'not_applicable'
+        : isolatedPours.length ? 'warning' : 'pass',
     evidence: [
-      evidence('pcb.pours', `实时读取覆铜 ${pours.length} 个，其中未命名/无网络 ${isolatedPours.length} 个。`, {
-        pourCount: pours.length,
-        isolatedCount: isolatedPours.length
+      evidence('pcb.pours+poured+fills+regions', `${copperPourState.summary} 其中未命名/无网络覆铜定义 ${isolatedPours.length} 个。`, {
+        pourCount: copperPourState.pourCount,
+        pouredCount: copperPourState.pouredCount,
+        fillCount: copperPourState.fillCount,
+        regionCount: copperPourState.regionCount,
+        isolatedCount: isolatedPours.length,
+        copperPourStatus: copperPourState.status,
+        copperPourConfidence: copperPourState.confidence,
+        copperPour: copperPourState
       })
     ],
-    suggestion: pours.length === 0
-      ? '当前工程没有覆铜对象，本规则不适用。'
-      : isolatedPours.length
-        ? '复核孤铜是否仍能清除且不影响热平衡，再删除或改网。'
-        : '未发现无网络覆铜。',
-    metrics: { pourCount: pours.length, isolatedCount: isolatedPours.length }
+    suggestion: copperPourState.status === 'absent'
+      ? '四通道实时确认当前工程没有覆铜/铜面对象，本规则不适用。'
+      : copperPourState.status === 'unknown'
+        ? '铺铜采集不完整，无法判定孤铜；请检查 CLI 采集通道/会话后重跑，不得直接宣称无覆铜。'
+        : isolatedPours.length
+          ? '复核孤铜是否仍能清除且不影响热平衡，再删除或改网。'
+          : '未发现无网络覆铜。',
+    metrics: {
+      pourCount: copperPourState.pourCount,
+      pouredCount: copperPourState.pouredCount,
+      fillCount: copperPourState.fillCount,
+      regionCount: copperPourState.regionCount,
+      isolatedCount: isolatedPours.length,
+      copperPourStatus: copperPourState.status,
+      copperPourConfidence: copperPourState.confidence
+    }
   }));
 
   const layerTraceCounts = {};
@@ -2782,6 +2861,7 @@ function auditSnapshot(snapshot) {
   }));
 
   const gndVias = (pcb.vias || []).filter((via) => /^GND$/i.test(common.text(via.Net)));
+  const gndLineCount = (pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length;
   rules.push(makeRule({
     id: 'pcb_ground_return',
     category: 'PCB 工艺与可靠性',
@@ -2789,18 +2869,35 @@ function auditSnapshot(snapshot) {
     name: '地回流路径与覆铜完整性',
     actionType: '需工程判断',
     severity: 'warning',
-    status: pours.length === 0 ? 'warning' : gndVias.length > 0 ? 'manual' : 'warning',
+    status: copperPourState.status === 'present'
+      ? (gndVias.length > 0 ? 'manual' : 'warning')
+      : copperPourState.status === 'unknown' ? 'unknown' : 'warning',
     evidence: [
-      evidence('pcb.pours+vias', `覆铜 ${pours.length} 个，GND 过孔 ${gndVias.length} 个；GND 走线 ${(pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length} 段。`, {
-        pourCount: pours.length,
+      evidence('pcb.pours+poured+fills+regions+vias', `${copperPourState.summary} GND 过孔 ${gndVias.length} 个；GND 走线 ${gndLineCount} 段。`, {
+        pourCount: copperPourState.pourCount,
+        pouredCount: copperPourState.pouredCount,
+        fillCount: copperPourState.fillCount,
+        regionCount: copperPourState.regionCount,
+        copperPourStatus: copperPourState.status,
+        copperPourConfidence: copperPourState.confidence,
+        copperPour: copperPourState,
         gndViaCount: gndVias.length,
-        gndLineCount: (pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length
+        gndLineCount
       })
     ],
-    suggestion: pours.length === 0
-      ? '当前没有覆铜，地回流依赖布线；请评估是否增加完整 GND 覆铜与缝合过孔，并由工程师确认回流和热焊接影响。'
-      : '检查覆铜连通性、孤岛与缝合过孔；覆铜后的 DRC 必须重新运行。',
-    metrics: { pourCount: pours.length, gndViaCount: gndVias.length }
+    suggestion: copperPourState.status === 'absent'
+      ? '四通道确认当前没有覆铜，地回流依赖布线；请评估是否增加完整 GND 覆铜与缝合过孔，并由工程师确认回流和热焊接影响。'
+      : copperPourState.status === 'unknown'
+        ? '铺铜状态采集不完整，先补采确认是否已有覆铜，再评估地回流路径、孤岛与缝合过孔。'
+        : '检查覆铜连通性、孤岛与缝合过孔；覆铜后的 DRC 必须重新运行。',
+    metrics: {
+      pourCount: copperPourState.pourCount,
+      pouredCount: copperPourState.pouredCount,
+      copperPourStatus: copperPourState.status,
+      copperPourConfidence: copperPourState.confidence,
+      gndViaCount: gndVias.length,
+      gndLineCount
+    }
   }));
 
   const heatCandidates = [];

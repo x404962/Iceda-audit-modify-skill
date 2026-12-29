@@ -2740,7 +2740,14 @@ async function __preflightAction(action) {
     if (!current || current.PrimitiveId === undefined) throw new Error('目标器件在实时工程中不存在: ' + targetId);
     const baselineX = __finite(p.baselineX);
     const baselineY = __finite(p.baselineY);
-    const maxOffset = __finite(p.maxOffsetMm) || 2.0;
+    // 单位口径与执行分支一致：PCB 坐标为 mil，优先使用 maxOffsetUnits。
+    const coordinateUnit = __text(p.coordinateUnit) || 'mil';
+    const MIL_PER_MM_PRE = 39.37007874015748;
+    let maxOffset = __finite(p.maxOffsetUnits);
+    if (maxOffset === null) {
+      const maxOffsetMm = __finite(p.maxOffsetMm) || 2.0;
+      maxOffset = coordinateUnit === 'mil' ? maxOffsetMm * MIL_PER_MM_PRE : maxOffsetMm;
+    }
     // 基线复核：实时器件当前位置须与计划基线一致（未被外部改动）。
     if (baselineX !== null && Math.abs((__finite(current.X) || 0) - baselineX) > 0.02) {
       throw new Error('器件 X 基线已变化: 基线 ' + baselineX + ' 实时 ' + current.X);
@@ -2751,10 +2758,12 @@ async function __preflightAction(action) {
     const nx = __finite(p.x);
     const ny = __finite(p.y);
     if (nx === null || ny === null) throw new Error('pcb.move_component 缺少目标 x/y');
-    // 偏移上限。
-    const offsetDist = Math.hypot(nx - (baselineX === null ? (__finite(current.X) || 0) : baselineX), ny - (baselineY === null ? (__finite(current.Y) || 0) : baselineY));
-    if (offsetDist > maxOffset + 0.001) {
-      throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + 'mm 超过上限 ' + maxOffset + 'mm');
+    // 偏移上限（按实时位置计算，容差随单位）。
+    const realX = __finite(current.X) !== null ? __finite(current.X) : (baselineX === null ? 0 : baselineX);
+    const realY = __finite(current.Y) !== null ? __finite(current.Y) : (baselineY === null ? 0 : baselineY);
+    const offsetDist = Math.hypot(nx - realX, ny - realY);
+    if (offsetDist > maxOffset + (coordinateUnit === 'mil' ? 0.01 : 0.001)) {
+      throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + coordinateUnit + ' 超过上限 ' + maxOffset.toFixed(2) + coordinateUnit);
     }
     // 板内约束。
     if (!__pointInside(nx, ny, liveBounds)) {
@@ -2795,6 +2804,33 @@ async function __preflightAction(action) {
         silkPrimitiveId: silkId,
         target: current,
         action: p.action || 'clip'
+      }
+    };
+  }
+
+  if (action.type === 'sch.move_component') {
+    // 原理图器件原点网格对齐的前置复核：目标页面/器件存在、目标坐标为有限数。
+    const page = __findSchematicPage(p);
+    if (!page) throw new Error('实时工程中不存在目标原理图页面: ' + __text(p.schematicName) + '/' + __text(p.pageName));
+    const schPrimitiveId = __text(p.primitiveId);
+    if (!schPrimitiveId) throw new Error('sch.move_component 缺少 primitiveId');
+    const nxSch = __finite(p.x);
+    const nySch = __finite(p.y);
+    if (nxSch === null || nySch === null) throw new Error('sch.move_component 缺少目标 x/y');
+    await __openDocument(page.uuid);
+    const schObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+    const schCurrent = (Array.isArray(schObjects) ? schObjects : [])
+      .map((item) => __state(item))
+      .find((item) => __text(item.PrimitiveId) === schPrimitiveId);
+    if (!schCurrent) throw new Error('目标原理图器件在实时页面中不存在: ' + schPrimitiveId);
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pageUuid: page.uuid,
+        target: schCurrent,
+        targetX: nxSch,
+        targetY: nySch
       }
     };
   }
@@ -3013,11 +3049,21 @@ async function __executeAction(action, precheck) {
       if (!result.readbackValid) throw new Error('修改 PCB 器件回读不匹配: ' + mismatch.join(', '));
     } else if (action.type === 'pcb.move_component') {
       // 自主化（2026-12-29）：受控移动器件（丝印残余/焊盘重叠）。
-      // 复用 pcb_PrimitiveComponent.modify；额外校验偏移量不超 maxOffsetMm、旋转不变、基线几何未被外部改动。
+      // 复用 pcb_PrimitiveComponent.modify；额外校验偏移量不超 maxOffsetUnits/maxOffsetMm、旋转不变、基线几何未被外部改动。
       await __openDocument(__pcbInfo.uuid);
       const baselineX = __finite(p.baselineX);
       const baselineY = __finite(p.baselineY);
-      const maxOffset = __finite(p.maxOffsetMm) || 2.0;
+      // 单位口径（2026-12-29 修正）：PCB 快照/CLI 坐标单位为 mil（板框 2200x1300mil）。
+      // 旧代码把 maxOffsetMm=2.0 直接与 mil 位移比较，实际把移动钳制到 2mil（0.05mm），丝印碰撞无法解除。
+      // 新计划显式传 coordinateUnit='mil' + maxOffsetUnits(≈78.74)；旧计划仅传 maxOffsetMm 时按 39.3701 换算。
+      const coordinateUnit = __text(p.coordinateUnit) || 'mil';
+      const MIL_PER_MM = 39.37007874015748;
+      let maxOffset = __finite(p.maxOffsetUnits);
+      if (maxOffset === null) {
+        const maxOffsetMm = __finite(p.maxOffsetMm) || 2.0;
+        maxOffset = coordinateUnit === 'mil' ? maxOffsetMm * MIL_PER_MM : maxOffsetMm;
+      }
+      const offsetTolerance = coordinateUnit === 'mil' ? 0.01 : 0.001;
       // 前置基线复核：读取器件当前几何，确认与计划基线一致（未被外部改动）。
       const beforeState = await __readPcbState('component', p.primitiveId);
       result.before = beforeState;
@@ -3030,8 +3076,9 @@ async function __executeAction(action, precheck) {
         const dx = __finite(p.x) - realX;
         const dy = __finite(p.y) - realY;
         const offsetDist = Math.hypot(dx, dy);
-        if (offsetDist > maxOffset + 0.001) {
-          throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + 'mm 超过上限 ' + maxOffset + 'mm: ' + p.primitiveId);
+        if (offsetDist > maxOffset + offsetTolerance) {
+          const mmText = coordinateUnit === 'mil' ? '（约 ' + (offsetDist / MIL_PER_MM).toFixed(3) + 'mm，上限 ' + (maxOffset / MIL_PER_MM).toFixed(3) + 'mm）' : '';
+          throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + coordinateUnit + ' 超过上限 ' + maxOffset.toFixed(2) + coordinateUnit + mmText + ': ' + p.primitiveId);
         }
         // 旋转不变校验。
         if (__finite(p.rotation) !== null && beforeState.Rotation !== undefined
@@ -3063,7 +3110,7 @@ async function __executeAction(action, precheck) {
         }
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
-        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetMm: maxOffset, routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetLimitUnits: maxOffset, coordinateUnit, offsetLimitMm: coordinateUnit === 'mil' ? __round(maxOffset / MIL_PER_MM, 3) : maxOffset, routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
       } catch (e) {
         // 回滚：恢复 baseline 位置 + clearRouting + autoRouting
         try {
@@ -3349,24 +3396,40 @@ async function __executeAction(action, precheck) {
         throw new Error('新增原理图矩形独立回读不匹配: ' + getMismatch.join(', '));
       }
     } else if (action.type === 'sch.move_component') {
-      // 自主化（2026-12-29）：原理图器件网格对齐——移器件到对齐位置。
+      // 自主化（2026-12-29）：原理图器件网格对齐——移器件原点到对齐位置。
+      // 注意必须用 sch_PrimitiveComponent 通道读写（旧实现误用 __readPcbState 读 PCB 器件）。
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
       await __openDocument(page.uuid);
-      const before = await __readPcbState('component', p.primitiveId);
+      const schBeforeObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+      const before = (Array.isArray(schBeforeObjects) ? schBeforeObjects : [])
+        .map((item) => __state(item))
+        .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
+      if (!before) throw new Error('待移动原理图器件在实时页面中不存在: ' + p.primitiveId);
       const props = { x: p.x, y: p.y, rotation: p.rotation };
       const modifyResult = await eda.sch_PrimitiveComponent.modify(p.primitiveId, props);
       if (!modifyResult) throw new Error('SCH_PrimitiveComponent.modify (move_component) 返回 undefined');
       result.mutated = true;
       result.modifiedScopes = ['schematic'];
-      result.returnValue = { primitiveId: p.primitiveId, object: __state(modifyResult), offset: { dx: p.x - (before && before.X || 0), dy: p.y - (before && before.Y || 0) } };
+      result.returnValue = {
+        primitiveId: p.primitiveId,
+        object: __state(modifyResult),
+        offset: { dx: p.x - (__finite(before.X) || 0), dy: p.y - (__finite(before.Y) || 0) }
+      };
       await __sleep(250);
       await __openDocument(page.uuid);
-      const after = await __readPcbState('component', p.primitiveId);
+      const schAfterObjects = await __getAll(() => eda.sch_PrimitiveComponent.getAll(), 3);
+      const after = (Array.isArray(schAfterObjects) ? schAfterObjects : [])
+        .map((item) => __state(item))
+        .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
       result.after = after;
       const mismatch = [];
-      if (!__near(after.X, p.x, 0.01)) mismatch.push('X');
-      if (!__near(after.Y, p.y, 0.01)) mismatch.push('Y');
+      if (!after) {
+        mismatch.push('primitive-missing-after-move');
+      } else {
+        if (!__near(after.X, p.x, 0.01)) mismatch.push('X');
+        if (!__near(after.Y, p.y, 0.01)) mismatch.push('Y');
+      }
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('原理图器件移位置回读不匹配: ' + mismatch.join(', '));
     } else if (action.type === 'pcb.modify_attribute') {
@@ -3908,6 +3971,12 @@ function applyPlan(options) {
   let raw = null;
   let invocationError = null;
   try {
+    // 超时预算：默认 360s 覆盖框/文本等轻动作；每个 pcb.move_component 含 clearRouting+autoRouting+DRC 重事务，
+    // 按 240s/个追加，硬上限 1800s（30 分钟）。可用 o.timeout 显式覆盖。
+    const heavyMoveCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && a.type === 'pcb.move_component').length
+      : 0;
+    const adaptiveTimeout = Math.min(1800000, 360000 + heavyMoveCount * 240000);
     jlc.withProjectSession(o.cliInfo, o.projectInfo, (context) => {
       sessionContext = context;
       raw = jlc.invoke(o.cliInfo, context.sessionId, LIVE_APPLIER, {
@@ -3916,7 +3985,7 @@ function applyPlan(options) {
           plan,
           baseline: compactBaseline(baselineSnapshot, plan)
         },
-        timeout: o.timeout || 360000
+        timeout: o.timeout || adaptiveTimeout
       });
     }, {
       forceNew: true,

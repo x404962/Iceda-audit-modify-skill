@@ -337,6 +337,72 @@ function readbackModifyAction(action, applyAction, afterItems, stateMap) {
   };
 }
 
+function readbackPcbMoveComponent(action, applyAction, afterSnapshot) {
+  const params = action.params || {};
+  const primitiveId = common.text(params.primitiveId) || null;
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
+  const afterItem = findById((afterSnapshot.pcb && afterSnapshot.pcb.components) || [], primitiveId);
+  if (isolated) {
+    // 隔离失败的移动已在 apply 事务内回滚到 baseline：回读目标是“器件回到 baselineX/baselineY”，
+    // 而不是计划目标点；回滚位置一致即该项 ok（rolledBack），DRC/失败原因作为 warning 保留。
+    if (!afterItem) {
+      return {
+        actionId: action.id || null, type: action.type || null, primitiveId,
+        ok: false, mismatches: ['snapshotPrimitive'], compared: [],
+        error: '隔离失败并回滚后，新快照中找不到器件'
+      };
+    }
+    const compared = [];
+    const mismatches = [];
+    const checks = [
+      ['x(rollback-baseline)', 'X', hasOwn(params, 'baselineX') ? params.baselineX : params.x],
+      ['y(rollback-baseline)', 'Y', hasOwn(params, 'baselineY') ? params.baselineY : params.y],
+      ['rotation', 'Rotation', params.rotation]
+    ];
+    for (const [param, state, expected] of checks) {
+      const actual = afterItem[state];
+      const ok = sameValue(expected, actual, READBACK_TOLERANCE);
+      compared.push({ param, state, expected, actual, ok });
+      if (!ok) mismatches.push(state);
+    }
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId,
+      ok: mismatches.length === 0,
+      rolledBack: mismatches.length === 0,
+      isolatedFailure: true,
+      warnings: [applyAction.error || 'pcb.move_component 隔离失败，已事务回滚到 baseline'],
+      mismatches,
+      compared,
+      error: mismatches.length ? '隔离失败动作的回滚位置回读不一致（回滚可能失败）' : null
+    };
+  }
+  return readbackModifyAction(action, applyAction, (afterSnapshot.pcb && afterSnapshot.pcb.components) || [], PCB_COMPONENT_FIELDS);
+}
+
+function readbackSchematicMoveComponent(action, applyAction, afterSnapshot) {
+  const params = action.params || {};
+  const primitiveId = common.text(params.primitiveId) || null;
+  const mismatches = applyStatusMismatches(applyAction);
+  const afterPage = findSchematicPage(afterSnapshot, params);
+  const afterItem = findById(schematicComponents(afterPage), primitiveId);
+  if (!afterItem) mismatches.push('snapshotPrimitive');
+  const result = afterItem
+    ? compareMappedFields(params, afterItem, [['x', 'X'], ['y', 'Y'], ['rotation', 'Rotation']])
+    : { mismatches: [], compared: [] };
+  mismatches.push(...result.mismatches);
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId,
+    ok: mismatches.length === 0,
+    mismatches: [...new Set(mismatches)],
+    compared: result.compared,
+    error: null
+  };
+}
+
 function readbackSchematicText(action, applyAction, baselineSnapshot, afterSnapshot) {
   const params = action.params || {};
   const idInfo = primitiveIdsFromActionResult(applyAction);
@@ -800,6 +866,10 @@ function evaluateReadback(options) {
       if (action.type === 'pcb.modify_component') {
         return readbackModifyAction(action, applyAction, afterPcb.components || [], PCB_COMPONENT_FIELDS);
       }
+      if (action.type === 'pcb.move_component') {
+        // 成功动作比对目标 X/Y/Rotation；隔离失败（DRC 回滚）动作比对 baseline 回滚位置。
+        return readbackPcbMoveComponent(action, applyAction, afterSnapshot);
+      }
       if (action.type === 'pcb.modify_line') {
         return readbackModifyAction(action, applyAction, afterPcb.lines || [], PCB_LINE_FIELDS);
       }
@@ -827,6 +897,9 @@ function evaluateReadback(options) {
       }
       if (action.type === 'sch.remove_rectangle') {
         return readbackSchematicRemoveRectangle(action, applyAction, baselineSnapshot, afterSnapshot, expectedRemovedIds);
+      }
+      if (action.type === 'sch.move_component') {
+        return readbackSchematicMoveComponent(action, applyAction, afterSnapshot);
       }
       return {
         actionId: action.id || null,
@@ -1361,6 +1434,17 @@ async function prepareStage(state, parsed) {
 
   const keepHistory = jlc.boolFlag(flags['keep-history']);
   state.repairExistingFrames = jlc.boolFlag(flags['repair-existing-frames']);
+  // 单次运行最多生成/执行的 pcb.move_component 丝印逃逸动作数。
+  // CLI 桥单次 invoke 预算约 360s，每个器件移动都伴随 clearRouting+autoRouting+DRC 重事务，
+  // 默认 1 个/轮最稳；剩余分组写入 silk-residual-deferred，由调用的大模型重跑续做（每轮基于新快照重算）。
+  // 可用 --silk-moves-per-run <1..40> 或环境变量 JLC_SILK_MOVES_PER_RUN 调整（apply 超时随动作数自适应到上限 30 分钟）。
+  const silkMovesRaw = flags['silk-moves-per-run'] !== undefined
+    ? flags['silk-moves-per-run']
+    : process.env.JLC_SILK_MOVES_PER_RUN;
+  const silkMovesParsed = Number.parseInt(silkMovesRaw, 10);
+  state.maxSilkMovesPerRun = Number.isFinite(silkMovesParsed)
+    ? Math.min(40, Math.max(0, silkMovesParsed))
+    : 1;
   // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
   // 由计划阶段依据来源闭环证据决定是否自动启用受控修复（仅删除可信旧技能框，永不删未知/手绘框）。
   const discoveredHistory = discoverHistoryDirs(state.projectInfo.projectRoot);
@@ -1485,7 +1569,8 @@ function buildPlanWithAutoRepair(state, overrides) {
     snapshot: state.beforeSnapshot || null,
     audit: state.beforeAudit || null,
     runId: state.runId,
-    projectInfo: state.projectInfo
+    projectInfo: state.projectInfo,
+    maxSilkMovesPerRun: state.maxSilkMovesPerRun
   }, overrides || {});
   const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
   const baseRequest = Object.assign({}, opts, {
