@@ -12,7 +12,9 @@
   - `inspect`：只读巡检 + 审计报告（不改动工程文件）
   - `modify`：备份 → 实时快照 → 白名单修改计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
   - `apply`：校验外部计划与实时基线一致后执行
-- **十类受限动作**：仅允许 `sch.add_text`、`sch.add_rectangle`、`sch.update_component_attribute`、`pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`；支持 `pcb.modify_attribute` 属性/位号丝印避让移动与 `sch.add_rectangle` 原理图模块分区框，不猜测属性键、图元 ID 或坐标。
+- **十三类受限动作**：`sch.add_text`、`sch.add_rectangle`、`sch.remove_rectangle`（受控修复）、`sch.update_component_attribute`、`sch.move_component`（器件网格对齐）、`pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`、`pcb.move_component`（丝印碰撞移器件）、`pcb.modify_silk`、`pcb.swap_footprint`；不猜测属性键、图元 ID 或坐标。
+- **丝印碰撞自动修复**（2026-12-29 自主化）：检测到丝印碰撞/焊盘重叠时，基于 sourceBBox/targetBBox 碰撞几何计算偏移方向，生成 `pcb.move_component` 动作；执行时完整事务链路 clearRouting→move→autoRouting→DRC→失败自动回滚，已布线器件不再 keepout skip。
+- **原理图模块框自动布局**（2026-12-29 自主化）：padding 递减找无冲突尺寸→冲突时 8 方向平移避让→同列左对齐→垂直间距均匀化→模块内器件自动对齐 100mil 网格。
 - **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读（逐项核对动作与字段）、CLI 会话残留审计、结构化产物与 `result.json`；报告如实记录失败阶段与未取得项，DFM 等结果保留原始 `status` / `available` / `reason` 字段。
 - **安全边界**：修改前强制创建工程级备份（工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`）；任一动作、保存、回读、指纹或会话审计失败即停止后续修改并以非零退出码结束；仅关闭本 Skill 自建会话；支持 `--cli <lceda-pro.exe>` 显式指定 CLI，参数兼容 `--key value` 与 `--key=value`。
 
@@ -25,16 +27,23 @@ jlc-eda-live/
 ├── references/
 │   ├── design-rules.md           # 设计规则清单与人工判断边界
 │   ├── live-operations.md        # 允许动作、API 约束与会话归属
-│   └── report-format.md          # 报告格式、唯一路径与证据规则
-└── scripts/
-    ├── run.js                    # 统一入口
-    ├── jlc.js                    # CLI 调用与会话管理
-    ├── common.js                 # 公共工具
-    ├── snapshot.js               # 实时快照采集
-    ├── audit.js                  # 38 条规则审计
-    ├── plan.js                   # 白名单修改计划
-    ├── apply-plan.js             # 计划执行与前置复核
-    └── report.js                 # 报告与产物生成
+│   ├── report-format.md          # 报告格式、唯一路径与证据规则
+│   └── title-block-calibration.json  # 标题栏内置校准规则
+├── scripts/
+│   ├── run.js                    # 统一入口
+│   ├── jlc.js                    # CLI 调用与会话管理
+│   ├── common.js                 # 公共工具
+│   ├── snapshot.js               # 实时快照采集
+│   ├── audit.js                  # 38 条规则审计
+│   ├── plan.js                   # 白名单修改计划（含丝印碰撞偏移计算+模块框布局）
+│   ├── apply-plan.js             # 计划执行（含 clearRouting→move→autoRouting→DRC→rollback 事务）
+│   ├── report.js                 # 报告与产物生成
+│   ├── title-block-geometry.js  # 标题栏几何候选计算
+│   ├── old-frame-provenance.js   # 旧框来源闭环校验
+│   └── project-integrity.js      # 项目完整性校验
+└── test/
+    ├── test-title-block-geometry.cjs  # 标题栏几何测试套件（42 项）
+    └── fixtures/                 # 测试用 esch2 工程快照
 ```
 
 ## 使用环境
