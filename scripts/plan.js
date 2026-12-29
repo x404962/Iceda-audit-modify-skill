@@ -3673,8 +3673,8 @@ function buildPcbAction(context) {
 //  - silk-builtin-geometry（26）：优先 pcb.modify_silk（裁剪/移动内建丝印图元）；无法安全裁剪降级 pcb.move_component。
 //  - silk-builtin-pad（9）：优先 pcb.move_component（微调器件偏移使内建丝印脱离相邻焊盘）；超限降级 pcb.modify_silk。
 //  - pad-pad-overlap（1）：pcb.move_component 微调一方器件偏移使焊盘分离。
-// 每个动作绑 primitiveId/基线几何/允许范围 maxOffsetMm=2.0/keepoutProtection=true/controlled=true。
-// 单次上限 SILK_RESIDUAL_ACTION_LIMIT；无法在安全约束下解决的候选降级保留 residual。
+// 每个动作绑 primitiveId/基线几何/允许范围 maxOffsetMm=2.0/controlled=true；已布线器件由 apply 事务链路（clearRouting→autoRouting→DRC→rollback）自动处理，无需 keepout skip。
+// 单次上限 SILK_RESIDUAL_ACTION_LIMIT；无法在安全约束下解决的候选降级保留 residual（无 Pads 信息的器件）。
 const SILK_RESIDUAL_ACTION_LIMIT = 40;
 const MAX_SILK_OFFSET_MM = 2.0;
 
@@ -3743,9 +3743,10 @@ function buildSilkResidualActions(context) {
   if (!candidates.length) return { actions, skipped };
 
   // 自主化（2026-12-29）：废除"一律保留残余"硬编码 return。
-  // 脚本为每条候选走 keepout 判定：已布线器件（Pads 含 net）移动会破坏走线连通性，
-  // 且封装内建丝印为封装库子记录、pcb_PrimitiveAttribute.modify 无法生效，
-  // 故这些候选经 keepout 检查自然降级为 skipped（保留为已知残余），由模型后续决策。
+  // 所有候选（丝印残余/焊盘重叠）统一走 pcb.move_component 事务链路：
+  // apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback，
+  // 已布线器件由事务自动清线重连，DRC 失败自动回滚，无需 keepout skip。
+  // 仅"非可修改器件"（无 Pads 信息）保留为已知残余，由模型后续决策。
   let used = 0;
   for (const candidate of candidates) {
     if (used >= SILK_RESIDUAL_ACTION_LIMIT) {
@@ -3819,8 +3820,8 @@ function buildSilkResidualActions(context) {
             coordinate: candidate.coordinate,
             boardBounds: bounds,
             strategy: isPadType
-              ? '微调器件偏移使内建丝印脱离相邻焊盘（上限 2.0mm，旋转不变，keepout 保护）'
-              : '微调器件偏移使内建丝印几何脱离目标障碍（上限 2.0mm，旋转不变，keepout 保护）'
+              ? '微调器件偏移使内建丝印脱离相邻焊盘（上限 2.0mm，旋转不变；已布线器件由 apply 事务自动清线重连，DRC 失败回滚）'
+              : '微调器件偏移使内建丝印几何脱离目标障碍（上限 2.0mm，旋转不变；已布线器件由 apply 事务自动清线重连，DRC 失败回滚）'
           },
           reason: `内建丝印残余（${candidate.category}）：器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 由模型选定 move_component 动作，偏移 ${offset.distance}mm 解除 ${candidate.sourceBBox && '丝印图元'}与目标的相交。`,
           sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
@@ -3868,13 +3869,22 @@ function buildSilkResidualActions(context) {
         skipped.push({ target: 'pcb.move_component', reason: '焊盘重叠左方器件不存在，保留残余。', evidence: candidate });
         continue;
       }
-      // keepout 检查：若器件已布线，移动会破坏走线，保留残余（建议 pcb.swap_footprint 由人工/模型后续决策）。
-      const wired = Array.isArray(component.Pads) && component.Pads.some((pad) => common.text(pad && pad.net));
-      if (wired) {
+      // 自主化（2026-12-29）：apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback 完整事务，
+      // 已布线器件不再需要 keepout skip——clearRouting 清旧走线后 move 器件，autoRouting 自动重连，DRC 验证失败自动回滚。
+      // 仅保留"非可修改器件"的 skip（如无 Pads 信息的器件）。
+      const hasPads = Array.isArray(component.Pads) && component.Pads.length > 0;
+      if (!hasPads) {
         skipped.push({
-          target: 'pcb.move_component',
-          reason: '焊盘重叠器件已布线（keepout），移动会破坏走线连通性，保留残余并建议 pcb.swap_footprint。',
-          evidence: Object.assign({}, candidate, { designator: component.Designator, footprint: component.Footprint && component.Footprint.name })
+          target: 'silk-residual-kept-residual',
+          reason: `器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 无焊盘信息，无法执行 move_component，保留为已知残余。`,
+          evidence: {
+            kind: candidate.kind,
+            category: candidate.category,
+            leftId: candidate.leftComponent && candidate.leftComponent.componentId,
+            rightId: candidate.rightComponent && candidate.rightComponent.componentId,
+            designator: component.Designator,
+            footprint: component.Footprint && component.Footprint.name
+          }
         });
         continue;
       }
@@ -3911,7 +3921,7 @@ function buildSilkResidualActions(context) {
             rightBBox: candidate.rightBBox,
             overlapArea: candidate.overlapArea,
             boardBounds: bounds,
-            strategy: '微调焊盘重叠一方器件偏移（上限 2.0mm）使焊盘分离，keepout 保护'
+            strategy: '微调焊盘重叠一方器件偏移（上限 2.0mm）使焊盘分离；已布线器件由 apply 事务自动清线重连，DRC 失败回滚'
           },
           reason: `焊盘-焊盘重叠：器件 ${component.Designator} 由模型选定 move_component 动作，偏移 ${offset.distance}mm 使焊盘分离。`,
           sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
