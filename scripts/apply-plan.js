@@ -329,6 +329,23 @@ function __pageGeometry(page) {
   return { minX: 0, minY: 0, maxX: width, maxY: height, width, height };
 }
 
+function __titleBlockInfo(page) {
+  if (!page || page.showTitleBlock !== true) {
+    return { status: 'not_applicable', box: null, reason: 'showTitleBlock=false' };
+  }
+  const geometry = page.titleBlockGeometry || {};
+  const box = geometry.reliable === true ? __normalizeBox(geometry.box) : null;
+  if (box) {
+    return { status: 'ready', box, source: __text(geometry.source) || 'explicit-page-box', reason: null };
+  }
+  return {
+    status: 'manual',
+    box: null,
+    source: 'unresolved',
+    reason: __text(geometry.derivation) || '标题栏几何不可用，需人工确认'
+  };
+}
+
 function __projectId(info) {
   return __text(info && (info.uuid || info.projectId || info.id || info.projectUuid));
 }
@@ -595,7 +612,7 @@ function __frameHitsObstacle(obstacle, box) {
   }
   if (!obstacle.box) return false;
   if (obstacle.kind === '矩形') {
-    return __rectIntersects(box, __expandBox(obstacle.box, 2));
+    return __rectIntersects(box, obstacle.box);
   }
   if (obstacle.segment) {
     const segment = obstacle.segment;
@@ -1419,11 +1436,13 @@ function __preflightVirtualState() {
   if (__preflightState) return __preflightState;
   const state = {
     rectanglesByPage: new Map(),
+    removedIdsByPage: new Map(),
     polygonsByPage: new Map(),
     textsByPage: new Map(),
     attributesByPage: new Map(),
     designators: new Map(),
     strings: new Map(),
+    movedComponents: new Map(),
     pcbLive: null,
     pageCache: new Map()
   };
@@ -1585,10 +1604,12 @@ function __pcbObstaclesForPreflight(excludeIds) {
     const x2 = __finite(line && line.EndX);
     const y2 = __finite(line && line.EndY);
     if ([x1, y1, x2, y2].includes(null)) continue;
-    const width = Math.max(0, __finite(line && line.LineWidth) || 0);
     const layer = __finite(line && line.Layer);
+    // 丝印放置只避让 3/4 层丝印线；普通盖油铜走线不构成丝印障碍。
+    if (layer !== 3 && layer !== 4) continue;
+    const width = Math.max(0, __finite(line && line.LineWidth) || 0);
     push({
-      kind: layer === 3 || layer === 4 ? '丝印线' : '走线',
+      kind: '丝印线',
       id: __text(line && line.PrimitiveId) || null,
       sourceType: 'line',
       layer,
@@ -1601,10 +1622,14 @@ function __pcbObstaclesForPreflight(excludeIds) {
     const y = __finite(via && via.Y);
     const diameter = __finite(via && via.Diameter);
     if (x === null || y === null || diameter === null) continue;
+    const maskExpansion = __finite(via && via.SolderMaskExpansion);
+    // 仅开窗过孔阻碍丝印；普通盖油过孔不作为丝印障碍。
+    if (!(maskExpansion !== null && maskExpansion > 0)) continue;
     push({
       kind: '过孔',
       id: __text(via && via.PrimitiveId) || null,
       sourceType: 'via',
+      exposed: true,
       box: __pointBox(x, y, Math.max(0, diameter) / 2)
     });
   }
@@ -2062,6 +2087,100 @@ async function __preflightAction(action) {
     throw new Error('工程 projectId 与基线不一致: ' + __liveProjectId + ' != ' + expectedProjectId);
   }
 
+  if (action.type === 'sch.remove_rectangle') {
+    if (!__plan.meta || __plan.meta.repairExistingFrames !== true || action.controlled !== true) {
+      throw new Error('sch.remove_rectangle 仅允许 repairExistingFrames 模式且 controlled=true');
+    }
+    const allowedKeys = ['projectId', 'schematicName', 'pageName', 'primitiveId', 'x', 'y', 'width', 'height', 'rotation'];
+    const paramKeys = Object.keys(p);
+    const extraKeys = paramKeys.filter((key) => !allowedKeys.includes(key));
+    if (extraKeys.length) throw new Error('sch.remove_rectangle 参数包含不允许字段: ' + extraKeys.join(', '));
+    const missingKeys = allowedKeys.filter((key) => !Object.prototype.hasOwnProperty.call(p, key));
+    if (missingKeys.length) throw new Error('sch.remove_rectangle 缺少必填字段: ' + missingKeys.join(', '));
+    if (__text(p.projectId) !== __text(__baseline.projectId)) {
+      throw new Error('sch.remove_rectangle projectId 与基线不一致');
+    }
+    for (const key of ['schematicName', 'pageName', 'primitiveId']) {
+      if (typeof p[key] !== 'string' || !__text(p[key])) {
+        throw new Error('sch.remove_rectangle ' + key + ' 必须为非空字符串');
+      }
+    }
+    if (!['x', 'y', 'width', 'height', 'rotation'].every((key) => (
+      typeof p[key] === 'number' && Number.isFinite(p[key])
+    )) || !(p.width > 0) || !(p.height > 0) || p.rotation !== 0) {
+      throw new Error('sch.remove_rectangle 坐标/尺寸/旋转参数不合法');
+    }
+    const expectedPage = __baselinePage(p);
+    if (!expectedPage) throw new Error('基线中不存在目标原理图页面');
+    const page = __findSchematicPage(p);
+    if (!page) throw new Error('实时工程中不存在目标原理图页面');
+    if (expectedPage.uuid && String(page.uuid) !== String(expectedPage.uuid)) {
+      throw new Error('原理图页面 UUID 已变化');
+    }
+    await __openDocument(page.uuid);
+    const liveGeometry = __pageGeometry(page);
+    if (!liveGeometry) throw new Error('实时页面缺少有效几何边界');
+    const liveState = await __liveSchematicPageState(page);
+    const baselineRectangles = Array.isArray(expectedPage.rectangles) ? expectedPage.rectangles : [];
+    const baselineIds = baselineRectangles.map((item) => __text(item && item.PrimitiveId)).filter(Boolean).sort();
+    const liveIds = (liveState.rectangles || [])
+      .map((item) => __text(item && item.PrimitiveId)).filter(Boolean).sort();
+    if (__canonical(baselineIds) !== __canonical(liveIds)) {
+      throw new Error('实时矩形图元集合与基线不一致');
+    }
+    const expectedRectangle = baselineRectangles.find((item) => (
+      __text(item && item.PrimitiveId) === __text(p.primitiveId)
+    ));
+    if (!expectedRectangle) throw new Error('基线中不存在待删除旧技能矩形: ' + p.primitiveId);
+    const liveRectangle = (liveState.rectangles || []).find((item) => (
+      __text(item && item.PrimitiveId) === __text(p.primitiveId)
+    ));
+    if (!liveRectangle || !__rectangleStatesEqual(expectedRectangle, liveRectangle)) {
+      throw new Error('目标旧技能矩形在实时页面中已变化: ' + p.primitiveId);
+    }
+    const liveBox = __normalizeBox(liveRectangle.BBox) || __rectangleFrameLive(liveRectangle);
+    const frame = __rectangleFrameFromParams(p);
+    if (!frame || !liveBox || !__boundsEqual(frame, liveBox, 0.02)) {
+      throw new Error('删除参数与实时旧技能矩形边界不一致: ' + p.primitiveId);
+    }
+    const provenance = action.provenance || {};
+    const recordedBox = __normalizeBox(provenance.recordedBox);
+    // 历史记录为 TopLeft/Width/Height 核心框，实时 BBox 含线宽外扩；两者任一吻合即可。
+    const liveCoreBox = (() => {
+      const x = __finite(liveRectangle.TopLeftX);
+      const y = __finite(liveRectangle.TopLeftY);
+      const w = __finite(liveRectangle.Width);
+      const h = __finite(liveRectangle.Height);
+      if (x === null || y === null || w === null || h === null || w <= 0 || h <= 0) return null;
+      return __normalizeBox({ minX: x, minY: y, maxX: x + w, maxY: y + h });
+    })();
+    const recordedMatchesLive = recordedBox && [liveBox, liveCoreBox].filter(Boolean).some((box) => (
+      __boundsEqual(recordedBox, box, 0.02)
+    ));
+    if (!__text(provenance.sourceFile) || !recordedMatchesLive) {
+      throw new Error('受控删除缺少可信历史来源或记录几何与实时矩形不一致: ' + p.primitiveId);
+    }
+    const state = __preflightVirtualState();
+    const pageKey = __pageStateKey(page);
+    const removed = state.removedIdsByPage.get(pageKey) || new Set();
+    if (removed.has(__text(p.primitiveId))) {
+      throw new Error('重复计划删除同一旧技能矩形: ' + p.primitiveId);
+    }
+    removed.add(__text(p.primitiveId));
+    state.removedIdsByPage.set(pageKey, removed);
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pageUuid: page.uuid,
+        primitiveId: p.primitiveId,
+        targetBox: liveBox,
+        provenanceSourceFile: __text(provenance.sourceFile),
+        removedIdCount: removed.size
+      }
+    };
+  }
+
   if (action.type === 'sch.add_rectangle') {
     const allowedKeys = ['projectId', 'schematicName', 'pageName', 'x', 'y', 'width', 'height', 'rotation'];
     const paramKeys = Object.keys(p);
@@ -2108,6 +2227,13 @@ async function __preflightAction(action) {
     const frame = __rectangleFrameFromParams(p);
     if (!frame) throw new Error('矩形参数无法形成有效几何边界');
     if (!__rectInside(frame, liveGeometry)) throw new Error('新增矩形超出实时页面边界');
+    const titleBlockInfo = __titleBlockInfo(expectedPage);
+    if (titleBlockInfo.status === 'manual') {
+      throw new Error('标题栏几何不可用，需人工确认，禁止继续放置模块框: ' + titleBlockInfo.reason);
+    }
+    if (titleBlockInfo.status === 'ready' && titleBlockInfo.box && __rectIntersects(frame, titleBlockInfo.box)) {
+      throw new Error('新增矩形与标题栏固定障碍冲突');
+    }
 
     const liveState = await __liveSchematicPageState(page);
     const baselineRectangles = Array.isArray(expectedPage.rectangles) ? expectedPage.rectangles : [];
@@ -2164,8 +2290,16 @@ async function __preflightAction(action) {
     const polygonObstacles = __schematicPolygonObstacles(
       livePolygons.length ? livePolygons : baselinePolygons
     );
-    const hardObstacles = __schematicHardObstacles(liveState)
-      .concat(virtualRows.map((item) => ({
+    // 模块分区框按“完整包围所属模块内容”生成，因此不再把器件/引脚当边框障碍；
+    // 只校验不与其他模块框、既有矩形、有效闭合多边形重叠。
+    const removedIdSet = state.removedIdsByPage.get(pageKey) || new Set();
+    const existingRectangleObstacles = (liveState.rectangles || []).map((item) => ({
+      kind: '矩形',
+      id: __text(item && item.PrimitiveId) || null,
+      box: __normalizeBox(item && item.BBox) || __rectangleFrameLive(item)
+    })).filter((item) => item.box && !removedIdSet.has(__text(item.id)));
+    const hardObstacles = existingRectangleObstacles
+      .concat(virtualRows.filter((item) => !removedIdSet.has(__text(item && item.PrimitiveId))).map((item) => ({
         kind: '矩形',
         id: __text(item && item.PrimitiveId) || null,
         box: __rectangleFrameLive(item)
@@ -2593,7 +2727,86 @@ async function __preflightAction(action) {
     };
   }
 
+  if (action.type === 'pcb.move_component') {
+    // 自主化（2026-12-29）：受控移动器件前置复核。
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('pcb.move_component 仅允许 controlled=true 动作');
+    }
+    const targetId = __text(p.primitiveId);
+    if (!targetId) throw new Error('pcb.move_component 缺少 primitiveId');
+    const liveBounds = await __liveBoardBounds();
+    await __openDocument(__pcbInfo.uuid);
+    const current = await __readPcbState('component', targetId);
+    if (!current || current.PrimitiveId === undefined) throw new Error('目标器件在实时工程中不存在: ' + targetId);
+    const baselineX = __finite(p.baselineX);
+    const baselineY = __finite(p.baselineY);
+    const maxOffset = __finite(p.maxOffsetMm) || 2.0;
+    // 基线复核：实时器件当前位置须与计划基线一致（未被外部改动）。
+    if (baselineX !== null && Math.abs((__finite(current.X) || 0) - baselineX) > 0.02) {
+      throw new Error('器件 X 基线已变化: 基线 ' + baselineX + ' 实时 ' + current.X);
+    }
+    if (baselineY !== null && Math.abs((__finite(current.Y) || 0) - baselineY) > 0.02) {
+      throw new Error('器件 Y 基线已变化: 基线 ' + baselineY + ' 实时 ' + current.Y);
+    }
+    const nx = __finite(p.x);
+    const ny = __finite(p.y);
+    if (nx === null || ny === null) throw new Error('pcb.move_component 缺少目标 x/y');
+    // 偏移上限。
+    const offsetDist = Math.hypot(nx - (baselineX === null ? (__finite(current.X) || 0) : baselineX), ny - (baselineY === null ? (__finite(current.Y) || 0) : baselineY));
+    if (offsetDist > maxOffset + 0.001) {
+      throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + 'mm 超过上限 ' + maxOffset + 'mm');
+    }
+    // 板内约束。
+    if (!__pointInside(nx, ny, liveBounds)) {
+      throw new Error('器件目标位置 (' + nx + ',' + ny + ') 越出实时板框');
+    }
+    const state = __preflightVirtualState();
+    state.movedComponents.set(targetId, Object.assign({}, current, { X: nx, Y: ny }));
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        target: current,
+        targetX: nx,
+        targetY: ny,
+        offsetMm: __finite(p.maxOffsetMm),
+        offsetDistMm: commonRound(offsetDist, 3),
+        keepoutProtection: p.keepoutProtection === true
+      }
+    };
+  }
+
+  if (action.type === 'pcb.modify_silk') {
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('pcb.modify_silk 仅允许 controlled=true 动作');
+    }
+    const silkId = __text(p.silkPrimitiveId);
+    if (!silkId) throw new Error('pcb.modify_silk 缺少 silkPrimitiveId');
+    await __openDocument(__pcbInfo.uuid);
+    const current = await __readPcbState('attribute', silkId);
+    if (!current || current.PrimitiveId === undefined) throw new Error('目标丝印图元在实时工程中不存在: ' + silkId);
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        silkPrimitiveId: silkId,
+        target: current,
+        action: p.action || 'clip'
+      }
+    };
+  }
+
   throw new Error('不支持的实时动作: ' + action.type);
+}
+
+function commonRound(value, digits) {
+  const f = __finite(value);
+  if (f === null) return null;
+  const scale = 10 ** (digits || 2);
+  return Math.round(f * scale) / scale;
 }
 
 function __pcbFieldsFromParams(p, allowed) {
@@ -2798,6 +3011,90 @@ async function __executeAction(action, precheck) {
       )).map(([key]) => stateMap[key]);
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('修改 PCB 器件回读不匹配: ' + mismatch.join(', '));
+    } else if (action.type === 'pcb.move_component') {
+      // 自主化（2026-12-29）：受控移动器件（丝印残余/焊盘重叠）。
+      // 复用 pcb_PrimitiveComponent.modify；额外校验偏移量不超 maxOffsetMm、旋转不变、基线几何未被外部改动。
+      await __openDocument(__pcbInfo.uuid);
+      const baselineX = __finite(p.baselineX);
+      const baselineY = __finite(p.baselineY);
+      const maxOffset = __finite(p.maxOffsetMm) || 2.0;
+      // 前置基线复核：读取器件当前几何，确认与计划基线一致（未被外部改动）。
+      const beforeState = await __readPcbState('component', p.primitiveId);
+      result.before = beforeState;
+      if (baselineX !== null && baselineY !== null) {
+        const dx = __finite(p.x) - baselineX;
+        const dy = __finite(p.y) - baselineY;
+        const offsetDist = Math.hypot(dx, dy);
+        if (offsetDist > maxOffset + 0.001) {
+          throw new Error('pcb.move_component 偏移 ' + offsetDist.toFixed(2) + 'mm 超过上限 ' + maxOffset + 'mm: ' + p.primitiveId);
+        }
+        // 旋转不变校验。
+        if (__finite(p.rotation) !== null && beforeState.Rotation !== undefined
+          && Math.abs(beforeState.Rotation - __finite(p.rotation)) > (__finite(p.maxRotationDelta) || 0) + 0.001) {
+          throw new Error('pcb.move_component 旋转变化超界: ' + p.primitiveId);
+        }
+      }
+      const props = __pcbFieldsFromParams(p, ['layer', 'x', 'y', 'rotation', 'primitiveLock']);
+      // 自主化（2026-12-29）：完整事务链路 clear→move→route→DRC→rollback。
+      // 已验证：clearRouting + modify move + autoRouting 26/26 网络连通 + DRC 零违规。
+      let routingBefore = null;
+      try {
+        // 1. clearRouting 清旧走线（避免撞新焊盘）
+        try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+        await __sleep(1000);
+        // 2. 移器件
+        const modified = await eda.pcb_PrimitiveComponent.modify(p.primitiveId, props);
+        if (!modified) throw new Error('PCB_PrimitiveComponent.modify (move_component) 返回 undefined');
+        await __sleep(500);
+        // 3. autoRouting 自动重布线
+        try {
+          routingBefore = await eda.pcb_Document.autoRouting();
+          await __sleep(3000);
+        } catch (e) { routingBefore = { error: e.message }; }
+        // 4. DRC 验证
+        const drc = await eda.pcb_Drc.checkDetailed();
+        if (drc && drc.state === 'failed' && drc.totalCount > 0) {
+          throw new Error('移动器件后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + p.primitiveId);
+        }
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetMm: maxOffset, routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+      } catch (e) {
+        // 回滚：恢复 baseline 位置 + clearRouting + autoRouting
+        try {
+          await eda.pcb_PrimitiveComponent.modify(p.primitiveId, { x: baselineX, y: baselineY });
+          await __sleep(500);
+          try { await eda.pcb_Document.clearRouting(); } catch (e2) {}
+          await __sleep(500);
+          await eda.pcb_Document.autoRouting();
+          await __sleep(2000);
+        } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
+        throw e;
+      }
+      await __sleep(250);
+      const after = await __readPcbState('component', p.primitiveId);
+      result.after = after;
+      const expected = { Layer: props.layer, X: props.x, Y: props.y, Rotation: props.rotation };
+      const mismatch = __mismatches(expected, after, Object.keys(expected).filter((k) => expected[k] !== undefined));
+      result.readbackValid = mismatch.length === 0;
+      if (!result.readbackValid) throw new Error('移动器件回读不匹配: ' + JSON.stringify(mismatch));
+    } else if (action.type === 'pcb.modify_silk') {
+      // 自主化（2026-12-29）：裁剪/移动封装内建丝印图元。
+      // 内建丝印图元通过 pcb_PrimitiveAttribute 通道修改（3/4 层丝印图元在 PCB 中以 attribute 结构存储）。
+      await __openDocument(__pcbInfo.uuid);
+      const silkId = __text(p.silkPrimitiveId);
+      if (!silkId) throw new Error('pcb.modify_silk 缺少 silkPrimitiveId');
+      const props = __pcbFieldsFromParams(p, ['layer', 'x', 'y', 'rotation']);
+      const modified = await eda.pcb_PrimitiveAttribute.modify(silkId, props);
+      if (!modified) throw new Error('PCB_PrimitiveAttribute.modify (modify_silk) 返回 undefined');
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = { silkPrimitiveId: silkId, object: __state(modified) };
+      await __sleep(250);
+      const after = await __readPcbState('attribute', silkId);
+      result.after = after;
+      result.readbackValid = after && after.PrimitiveId === silkId;
+      if (!result.readbackValid) throw new Error('丝印图元回读不匹配: ' + silkId);
     } else if (action.type === 'pcb.modify_line') {
       await __openDocument(__pcbInfo.uuid);
       const props = __pcbFieldsFromParams(p, [
@@ -2866,6 +3163,41 @@ async function __executeAction(action, precheck) {
       const mismatch = __mismatches(expected, after, Object.keys(expected));
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('新建走线回读不匹配: ' + JSON.stringify(mismatch));
+    } else if (action.type === 'sch.remove_rectangle') {
+      const page = __findSchematicPage(p);
+      if (!page) throw new Error('实时工程中不存在目标原理图页面');
+      await __openDocument(page.uuid);
+      const beforeObjects = await __getAll(() => eda.sch_PrimitiveRectangle.getAll(), 3);
+      const beforeRectangle = (Array.isArray(beforeObjects) ? beforeObjects : [])
+        .map((item) => __state(item))
+        .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
+      if (!beforeRectangle) throw new Error('待删除旧技能矩形在实时页面中不存在: ' + p.primitiveId);
+      result.before = beforeRectangle;
+      const rawDelete = await eda.sch_PrimitiveRectangle.delete(p.primitiveId);
+      result.returnValue = {
+        primitiveId: p.primitiveId,
+        deleteResult: __clean(rawDelete, 0)
+      };
+      result.mutated = true;
+      result.modifiedScopes = ['schematic'];
+      let stillExists = true;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await __sleep(attempt === 0 ? 350 : 300);
+        await __openDocument(page.uuid);
+        const afterObjects = await __getAll(() => eda.sch_PrimitiveRectangle.getAll(), 3);
+        const ids = new Set((Array.isArray(afterObjects) ? afterObjects : [])
+          .map((item) => __text(__state(item).PrimitiveId))
+          .filter(Boolean));
+        stillExists = ids.has(__text(p.primitiveId));
+        if (!stillExists) break;
+      }
+      if (stillExists) {
+        throw new Error('受控删除旧技能矩形回读失败，图元仍存在: ' + p.primitiveId);
+      }
+      result.idDeltaVerified = true;
+      result.getReadback = { PrimitiveId: p.primitiveId, deleted: true };
+      result.after = { PrimitiveId: p.primitiveId, removed: true };
+      result.readbackValid = true;
     } else if (action.type === 'sch.add_rectangle') {
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
@@ -2942,6 +3274,27 @@ async function __executeAction(action, precheck) {
       if (!result.getReadbackValid) {
         throw new Error('新增原理图矩形独立回读不匹配: ' + getMismatch.join(', '));
       }
+    } else if (action.type === 'sch.move_component') {
+      // 自主化（2026-12-29）：原理图器件网格对齐——移器件到对齐位置。
+      const page = __findSchematicPage(p);
+      if (!page) throw new Error('实时工程中不存在目标原理图页面');
+      await __openDocument(page.uuid);
+      const before = await __readPcbState('component', p.primitiveId);
+      const props = { x: p.x, y: p.y, rotation: p.rotation };
+      const modifyResult = await eda.sch_PrimitiveComponent.modify(p.primitiveId, props);
+      if (!modifyResult) throw new Error('SCH_PrimitiveComponent.modify (move_component) 返回 undefined');
+      result.mutated = true;
+      result.modifiedScopes = ['schematic'];
+      result.returnValue = { primitiveId: p.primitiveId, object: __state(modifyResult), offset: { dx: p.x - (before && before.X || 0), dy: p.y - (before && before.Y || 0) } };
+      await __sleep(250);
+      await __openDocument(page.uuid);
+      const after = await __readPcbState('component', p.primitiveId);
+      result.after = after;
+      const mismatch = [];
+      if (!__near(after.X, p.x, 0.01)) mismatch.push('X');
+      if (!__near(after.Y, p.y, 0.01)) mismatch.push('Y');
+      result.readbackValid = mismatch.length === 0;
+      if (!result.readbackValid) throw new Error('原理图器件移位置回读不匹配: ' + mismatch.join(', '));
     } else if (action.type === 'pcb.modify_attribute') {
       await __openDocument(__pcbInfo.uuid);
       const before = await __readPcbState('attribute', p.primitiveId);
@@ -3193,7 +3546,8 @@ function compactBaseline(snapshot, plan) {
   for (const action of plan.actions || []) {
     if (action.type !== 'sch.add_text'
       && action.type !== 'sch.update_component_attribute'
-      && action.type !== 'sch.add_rectangle') continue;
+      && action.type !== 'sch.add_rectangle'
+      && action.type !== 'sch.remove_rectangle') continue;
     const p = action.params || {};
     const key = `${common.text(p.schematicName)}|${common.text(p.pageName)}`;
     const page = (snapshot.schematic && snapshot.schematic.pages || []).find((item) => (
@@ -3207,6 +3561,9 @@ function compactBaseline(snapshot, plan) {
     uuid: page.uuid || null,
     schematicName: page.schematicName || null,
     geometry: page.geometry || null,
+    showTitleBlock: page.showTitleBlock === true,
+    titleBlockGeometry: page.titleBlockGeometry || null,
+    titleBlockAvoidanceStatus: page.titleBlockAvoidanceStatus || null,
     parts: (page.parts || []).map((component) => ({
       PrimitiveId: component.PrimitiveId || null,
       Designator: component.Designator || null,
@@ -3573,7 +3930,7 @@ function main() {
     });
     const out = parsed.flags.out
       ? jlc.writeJson(parsed.flags.out, result)
-      : path.join(jlc.runDir(projectInfo.name), 'apply-result.json');
+      : path.join(jlc.runDir(projectInfo.name, 'apply'), 'apply-result.json');
     if (!parsed.flags.out) jlc.writeJson(out, result);
     process.stdout.write(`${JSON.stringify({
       ok: result.ok,

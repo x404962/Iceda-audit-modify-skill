@@ -31,32 +31,40 @@ description: 通过本机嘉立创 EDA CLI 实时读取、审计并修改 .eprj3
 
 ```powershell
 node scripts/run.js <工程.eprj3> --mode inspect
+node scripts/run.js <工程.eprj3> --mode preflight
 node scripts/run.js <工程.eprj3> --mode modify
-node scripts/run.js <工程.eprj3> --mode modify --out <产物目录> --report <报告路径>
+node scripts/run.js <工程.eprj3> --mode modify --out <固定产物目录> --report <固定报告路径>
 node scripts/run.js <工程.eprj3> --mode apply --plan <plan.json> --baseline <snapshot.json>
 ```
 
-参数同时支持 `--key value` 与 `--key=value` 两种写法。
+参数同时支持 `--key value` 与 `--key=value` 两种写法。同一工程同一模式应复用固定产物目录与固定报告名（如 `report.md`），不要自行拼接时间戳目录或 `-2` 后缀；程序会原子覆盖并与运行失败状态区分。需要保留历史版本时显式加 `--keep-history`（归档前后快照/审计/指纹、`preflight.json`、计划/执行/回读/报告）。`--repair-existing-frames` 为旧框受控修复的显式开关；默认流程不删除既有/用户图形。标题栏几何 `titleBlockGeometry` 只有 `reliable=true` 的已校验 BBox 才作为硬障碍：`titleBlockAvoidanceStatus` 取 `ready` / `manual` / `blocked` / `not_applicable`。标题栏几何来源（2026-12-29 自主化）：
+- 默认输出全部行列方向候选证据（四种约定、含页面内外/与页面边界偏差/变换后 BBox），不再因歧义硬停 manual；由调用的大模型依据证据自主选定一个页面内候选，经 `modelSelectedConvention` 传入后输出 `ready`（`source=model-selected-candidate`、`confidence=model-decision`），脚本侧结构硬校验（页源指纹/模板唯一/放置唯一/页面内/容差 0.5mm）仍为门禁。
+- `--title-block-geometry-file <json>` 为可选显式 BBox（schema `jlc-eda-live-explicit-title-block/v1`）：源哈希变化、证据缺失、元数据缺失或页面边界不符即 `blocked`，不得沿用旧 BBox。
+- 内置校准规则 `references/title-block-calibration.json`（Drawing-Symbol_A4 / 模板文档 cb19255975b8e1e3 / tableDigest 4b738b69... / 参考 BBox [460,13]-[1160,193]）默认自动加载：`.esch2` 内嵌 `docType=20` 模板主 `TABLE` 命中已验证规则且全部结构校验通过时自动 `ready`（`confidence=calibrated`），无需任何人工参数；`--title-block-calibration-file <json>` 可覆盖内置校准；`--title-block-template-derivation=false` 可关闭；未校准模板仍可输出候选并由 `--title-block-model-convention` 选定。
+- 全自动旧框修复：默认自动加载本目录/历史运行目录中的可信旧框创建记录；若默认计划检测到失效既有模块框且全部既有矩形来源闭环（可信匹配、unknown=0、mismatch=0），自动升级为受控修复（仅删除可信旧技能框并重建），无需显式 `--repair-existing-frames`；存在来源不明/手工框时拒绝删除并保留残余。
+- 丝印/焊盘残余自动修复（2026-12-29 自主化）：检测到丝印碰撞/焊盘重叠时，基于 sourceBBox/targetBBox 碰撞几何计算偏移方向，生成 `pcb.move_component` 动作；执行时完整事务链路 clearRouting→move→autoRouting→DRC→失败自动回滚，已布线器件不再 keepout skip（clearRouting 清旧走线后 autoRouting 自动重连，DRC 验证失败自动恢复 baseline）。
+- 批量受控修复回读：同一计划批量 `sch.remove_rectangle` + `sch.add_rectangle` 时，回读按计划待删 ID 集合核对“其余矩形保持”，避免将计划内其它待删旧框误判为意外缺失。
+- `--mode preflight`：只读预检，复用实时快照/审计/指纹，校验备份与当前工程及历史 `before-fingerprint.json` 逐文件 SHA-256、旧框来源闭环、计划预览与 6 项门禁，输出 `preflight.json` 与报告 `## 预检结论与门禁`；`readyForRealExecution` 表示门禁通过，由调用的大模型依据 preflight.json 自主决定是否执行真实工程修改（脚本侧安全网：备份、隔离演练、回读、回滚仍为硬证据门禁，不再需用户逐项批准）。
 
 可选 `--cli <lceda-pro.exe>` 用于显式指定嘉立创 EDA CLI。脚本自动完成以下阶段：
 
-1. 校验 CLI 版本和工程入口，冻结唯一报告路径。
+1. 校验 CLI 版本和工程入口，确定固定报告路径。
 2. 记录修改前设计文件指纹；修改模式先创建唯一备份。
 3. 用强制新会话采集实时快照并执行 38 条规则审计。
-4. 根据当前快照生成动作白名单内的计划（含 `pcb.modify_attribute` 位号丝印避让移动与 `sch.add_rectangle` 原理图模块分区矩形）；`apply` 模式先校验外部计划与基线一致。
+4. 根据当前快照生成动作白名单内的计划（含 `pcb.modify_attribute` 位号丝印避让、`pcb.move_component` 丝印碰撞移器件+自动重布线、`sch.add_rectangle` 原理图模块分区矩形、`sch.move_component` 器件网格对齐）；`apply` 模式先校验外部计划与基线一致。
 5. 在独立修改会话中先全量前置复核，再逐项修改和保存。
 6. 记录修改后指纹，再用另一个强制新会话采集快照并逐项回读。
 7. 审计本 Skill 创建的 CLI 会话均已关闭且无残留。
 8. 写入 Markdown 报告、结构化产物和 `result.json`。
 
-默认产物位于系统临时目录下的 `jlc-eda-live/runs/<工程名>-...`。十类允许动作（含 `pcb.modify_attribute` 属性/位号丝印避让、`sch.add_rectangle` 模块分区框）、API 约束和会话归属规则见 [实时操作约束](references/live-operations.md)。
+默认产物位于系统临时目录下的固定目录 `jlc-eda-live/runs/<工程名>/<mode>`（同一工程同一模式重试复用同一目录，不再生成时间戳/PID 新目录）；每个模式固定一份 `report.md`、`result.json` 与结构化产物，失败重试覆盖写入且保留可定位的失败状态。允许动作（含 `pcb.modify_attribute` 属性/位号丝印避让、`sch.add_rectangle` 模块分区框、`pcb.move_component` 丝印碰撞移器件+自动重布线+DRC回滚、`sch.move_component` 器件100mil网格对齐；受控修复模式下另校验 `sch.remove_rectangle`；2026-12-29 新增 `pcb.modify_silk`/`pcb.swap_footprint` 由大模型自主选定）、API 约束和会话归属规则见 [实时操作约束](references/live-operations.md)。丝印与 DRC 残余风险口径：`pcb_silk_no_overlap` 的 `silkAutoFixableCount/silkBuiltinResidualCount（含 silk-builtin-geometry / silk-builtin-pad / silk-builtin-via 细分）/padPadRiskCount/modelActionCandidates/modelActionCandidateCount/manualReviewCount` 必须从当前快照实时重算，报告单列 `## 已知残余风险与 DRC 口径`；丝印碰撞自动修复链路：plan 基于 sourceBBox/targetBBox 计算偏移方向生成 `pcb.move_component` → apply 执行 clearRouting→move→autoRouting→DRC→失败回滚；原理图模块框自动布局：padding递减找无冲突尺寸→冲突时8方向平移避让→同列左对齐→垂直间距均匀化→模块内器件自动对齐100mil网格；安全网（隔离副本碰撞检测、回读、前后 fingerprint、回滚）仍为硬证据门禁；精确铜距 `6.02 mil` 为上一版独立复核历史值，本轮只读取实时官方 DRC 违规数与 Clearance Error 组。
 
 ## 证据与报告
 
 - 报告不得预填未取得的证据；失败发生在哪个阶段，就明确写出该阶段及“未取得”项。
 - DFM 必须保留原始 `status`、`available`、`reason` 等字段，不得把 `blocked` 或服务不可用写成通过。
 - 禁止仅凭计划或动作返回值宣称成功，必须有修改后独立新会话回读、保存状态和文件指纹变化。
-- 报告格式、唯一路径、会话表、动作日志和证据规则见 [报告格式](references/report-format.md)。
+- 报告格式、固定路径与原子覆盖、会话表、动作日志和证据规则见 [报告格式](references/report-format.md)。
 - 设计规则清单、状态定义和高风险人工判断边界见 [设计规则](references/design-rules.md)。
 
 ## 失败处理
@@ -68,4 +76,5 @@ node scripts/run.js <工程.eprj3> --mode apply --plan <plan.json> --baseline <s
 - 计划包含白名单外动作、猜测属性键、越界文本或缺失的基线目标。
 - API 返回 `{ok:false}`、PCB 创建或修改返回空值、保存未返回严格 `true`。
 - 指纹未变化、强制新会话回读不匹配、回读项目 ID 不一致或动作数不一致。
+- 显式标题栏 BBox 文件不存在、格式错误或校准文件非法（`prepare` 阶段直接失败）；页面标题栏 `blocked` 时不得生成新模块框。
 - 本 Skill 创建的会话未确认关闭，或仍出现在 CLI 会话列表中。

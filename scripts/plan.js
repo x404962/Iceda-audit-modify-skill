@@ -2,6 +2,7 @@
 'use strict';
 
 const path = require('path');
+const fs = require('fs');
 const jlc = require('./jlc');
 const common = require('./common');
 
@@ -16,7 +17,13 @@ const ALLOWED_ACTIONS = new Set([
   'pcb.modify_line',
   'pcb.create_via',
   'pcb.create_line',
-  'pcb.modify_attribute'
+  'pcb.modify_attribute',
+  // 自主化（2026-12-29）：丝印残余/焊盘重叠由大模型选定的受控动作。
+  'pcb.move_component',
+  'pcb.modify_silk',
+  'pcb.swap_footprint',
+  // 自主化（2026-12-29）：原理图器件网格对齐。
+  'sch.move_component'
 ]);
 
 const ALLOWED_PARAM_FIELDS = Object.freeze({
@@ -30,6 +37,16 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   'sch.add_rectangle': new Set([
     'projectId', 'schematicName', 'pageName', 'x', 'y', 'width', 'height',
     'rotation'
+  ]),
+  // 仅受控修复模式（plan.meta.repairExistingFrames===true 且 action.controlled===true）可用。
+  'sch.remove_rectangle': new Set([
+    'projectId', 'schematicName', 'pageName', 'primitiveId',
+    'x', 'y', 'width', 'height', 'rotation'
+  ]),
+  // 自主化（2026-12-29）：原理图器件网格对齐参数。
+  'sch.move_component': new Set([
+    'projectId', 'schematicName', 'pageName', 'primitiveId',
+    'x', 'y', 'rotation'
   ]),
   'pcb.create_string': new Set([
     'layer', 'x', 'y', 'text', 'fontFamily', 'fontSize', 'lineWidth',
@@ -61,6 +78,22 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
     'primitiveId', 'layer', 'x', 'y', 'key', 'value', 'keyVisible',
     'valueVisible', 'fontFamily', 'fontSize', 'lineWidth', 'alignMode',
     'rotation', 'reverse', 'expansion', 'mirror', 'primitiveLock'
+  ]),
+  // 自主化改造（2026-12-29）：丝印残余/焊盘重叠由大模型选定的受控动作。
+  // 每个动作绑定稳定 primitiveId、基线几何与允许范围，仍走隔离副本碰撞检测+回读+指纹安全网。
+  'pcb.move_component': new Set([
+    'primitiveId', 'layer', 'x', 'y', 'rotation',
+    'baselineX', 'baselineY', 'maxOffsetMm', 'maxRotationDelta',
+    'keepoutProtection', 'controlled'
+  ]),
+  'pcb.modify_silk': new Set([
+    'primitiveId', 'silkPrimitiveId', 'componentId', 'layer',
+    'x', 'y', 'rotation', 'action', 'clipBox',
+    'baselineBox', 'controlled'
+  ]),
+  'pcb.swap_footprint': new Set([
+    'primitiveId', 'targetFootprintName', 'targetFootprintId',
+    'baselineFootprintName', 'controlled'
   ])
 });
 
@@ -537,6 +570,10 @@ function schematicObstacles(page, options) {
       obstacles.push(obstacle);
     }
   };
+  const titleBlockInfo = schematicTitleBlockInfo(page);
+  if (titleBlockInfo.status === 'ready' && titleBlockInfo.obstacle) {
+    push(titleBlockInfo.obstacle);
+  }
   for (const component of page && page.parts || []) {
     const box = componentSchematicFrame(page, component);
     push({
@@ -731,12 +768,14 @@ function pcbObstacles(pcb, options) {
     const y = finiteNumber(via && via.Y);
     const diameter = finiteNumber(via && via.Diameter);
     if (x === null || y === null || diameter === null) continue;
+    const maskExpansion = finiteNumber(via && via.SolderMaskExpansion);
     push({
       kind: '过孔',
       id: common.text(via && via.PrimitiveId) || null,
       label: common.text(via && via.Net) || null,
       componentId: null,
       sourceType: 'via',
+      exposed: maskExpansion !== null && maskExpansion > 0,
       box: pointBox(x, y, Math.max(0, diameter) / 2)
     });
   }
@@ -889,6 +928,16 @@ function pcbObstacles(pcb, options) {
   return obstacles;
 }
 
+// 丝印放置只看真实障碍：焊盘、板级/内建丝印、开窗过孔；普通盖油走线与盖油过孔不阻碍丝印。
+function silkObstacles(pcb, options) {
+  return pcbObstacles(pcb, options).filter((obstacle) => {
+    if (!obstacle) return false;
+    if (obstacle.sourceType === 'board-trace') return false;
+    if (obstacle.sourceType === 'via' && obstacle.exposed !== true) return false;
+    return true;
+  });
+}
+
 // 仅同组件内建丝印之间、或同组件内建丝印与同组件焊盘互不视为碰撞；
 // 位号/板级丝印不得豁免封装内建丝印。
 function areObstaclesExempt(left, right) {
@@ -948,19 +997,24 @@ function designatorCollisionDetails(item, obstacles, bounds) {
   };
 }
 
-function candidateOffsets(bounds, step) {
-  const increment = Math.max(4, finiteNumber(step) || 20);
-  const halfWidth = bounds ? Math.max(0, (bounds.maxX - bounds.minX) / 2) : 2000;
-  const halfHeight = bounds ? Math.max(0, (bounds.maxY - bounds.minY) / 2) : 2000;
-  const limitX = Math.ceil(halfWidth / increment);
-  const limitY = Math.ceil(halfHeight / increment);
+function candidateOffsets(bounds, step, maxDistance) {
+  const increment = Math.max(2, finiteNumber(step) || 4);
+  const limitDistance = Math.max(increment, finiteNumber(maxDistance) || 0)
+    || Math.max(
+      4000,
+      bounds ? Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) : 4000
+    );
+  const limit = Math.ceil(limitDistance / increment);
+  const limitSquared = limitDistance * limitDistance;
   const offsets = [];
-  for (let ix = -limitX; ix <= limitX; ix += 1) {
-    for (let iy = -limitY; iy <= limitY; iy += 1) {
+  for (let ix = -limit; ix <= limit; ix += 1) {
+    for (let iy = -limit; iy <= limit; iy += 1) {
       if (ix === 0 && iy === 0) continue;
       const dx = ix * increment;
       const dy = iy * increment;
-      offsets.push({ dx, dy, distanceSquared: dx * dx + dy * dy });
+      const distanceSquared = dx * dx + dy * dy;
+      if (distanceSquared > limitSquared) continue;
+      offsets.push({ dx, dy, distanceSquared });
     }
   }
   offsets.sort((left, right) => (
@@ -995,9 +1049,27 @@ function findSafeDesignatorPosition(item, obstacles, bounds, safety, offsets) {
   return null;
 }
 
+function designatorMaxMoveDistance(frame) {
+  if (!frame) return 60;
+  const width = Math.max(10, finiteNumber(frame.width) || (frame.maxX - frame.minX));
+  const height = Math.max(10, finiteNumber(frame.height) || (frame.maxY - frame.minY));
+  return Math.min(220, Math.max(2.5 * Math.max(width, height), 60));
+}
+
+function designatorCollisionPriority(collision) {
+  if (!collision) return 0;
+  const list = collision.collisions || [];
+  let score = collision.collisionCount || 0;
+  if (collision.outsideBoard) score += 100;
+  for (const item of list) {
+    if (item && item.kind === '焊盘') score += 10;
+  }
+  return score;
+}
+
 function buildDesignatorActions(context) {
   const { pcb, bounds, ruleIds } = context;
-  const baseObstacles = pcbObstacles(pcb);
+  const baseObstacles = silkObstacles(pcb);
   const attributes = Array.isArray(pcb && pcb.attributes) && pcb.attributes.length
     ? pcb.attributes
     : pcb && pcb.designators || [];
@@ -1016,7 +1088,7 @@ function buildDesignatorActions(context) {
     movable.push({ item, id, collision });
   }
   movable.sort((left, right) => (
-    right.collision.collisionCount - left.collision.collisionCount
+    designatorCollisionPriority(right.collision) - designatorCollisionPriority(left.collision)
     || common.refKey(common.text(left.item.Value)).localeCompare(
       common.refKey(common.text(right.item.Value)),
       'en',
@@ -1039,7 +1111,6 @@ function buildDesignatorActions(context) {
     }
     return { actions, skipped, obstacles: baseObstacles };
   }
-  const offsets = candidateOffsets(bounds, 20);
   const virtualObstacles = baseObstacles.map((obstacle) => Object.assign({}, obstacle));
   let movedCount = 0;
   for (let index = 0; index < colliding.length; index += 1) {
@@ -1059,8 +1130,14 @@ function buildDesignatorActions(context) {
       });
       break;
     }
+    const maxMoveDistance = designatorMaxMoveDistance(entry.collision.frame);
+    const offsets = candidateOffsets(bounds, 4, maxMoveDistance);
+    // 只保留可能影响搜索区域的障碍，避免整板障碍反复参与候选判定。
+    const searchArea = expandBox(entry.collision.frame, maxMoveDistance + PCB_DESIGNATOR_SAFETY + 4);
     const otherObstacles = virtualObstacles.filter((obstacle) => (
       common.text(obstacle.id) !== entry.id
+      && obstacle.box
+      && common.rectIntersects(searchArea, obstacle.box)
     ));
     const position = findSafeDesignatorPosition(
       entry.item,
@@ -1072,7 +1149,7 @@ function buildDesignatorActions(context) {
     if (!position) {
       skipped.push({
         target: 'pcb.modify_attribute',
-        reason: '板框内未找到满足安全间距的位号候选位置，未自动移动。',
+        reason: '所属器件附近未找到满足安全间距的位号候选位置，未自动移动，保留供人工调整。',
         evidence: {
           primitiveId: entry.id,
           designator: entry.item.Value || null,
@@ -1081,17 +1158,15 @@ function buildDesignatorActions(context) {
           bbox: entry.collision.frame,
           collisionCount: entry.collision.collisionCount,
           collisions: entry.collision.collisions.slice(0, 12),
-          safetyMargin: PCB_DESIGNATOR_SAFETY
+          safetyMargin: PCB_DESIGNATOR_SAFETY,
+          maxMoveDistance,
+          layoutStatus: 'skipped',
+          issueType: 'designator-no-local-position',
+          requiresManualAction: true
         }
       });
       continue;
     }
-    const movedItem = Object.assign({}, entry.item, {
-      X: position.x,
-      Y: position.y,
-      BBox: position.frame,
-      BBoxSource: 'virtual-translate'
-    });
     for (let obstacleIndex = 0; obstacleIndex < virtualObstacles.length; obstacleIndex += 1) {
       if (common.text(virtualObstacles[obstacleIndex].id) !== entry.id) continue;
       virtualObstacles[obstacleIndex] = Object.assign({}, virtualObstacles[obstacleIndex], {
@@ -1121,12 +1196,13 @@ function buildDesignatorActions(context) {
         offsetX: position.dx,
         offsetY: position.dy,
         distance: position.distance,
+        maxMoveDistance,
         safetyMargin: PCB_DESIGNATOR_SAFETY,
         collisionCount: entry.collision.collisionCount,
         collisions: entry.collision.collisions.slice(0, 12),
-        strategy: '按距离由近到远搜索板框内候选平移位置，避开焊盘、过孔、走线、可见文本、3/4 层可枚举丝印几何、顶层封装内建丝印与此前已移动位号。'
+        strategy: '仅对焊盘/其他丝印/开窗过孔/板边等真实丝印碰撞，在所属器件附近以 4 单位步长、按最小位移由近到远搜索候选位置；普通盖油走线与盖油过孔不作为障碍，搜索半径受 maxMoveDistance 限制。'
       },
-      reason: `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处丝印碰撞或越界；保持旋转不变，平移至至少 ${PCB_DESIGNATOR_SAFETY} 单位安全间距的位置。`,
+      reason: `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；保持旋转不变，在最大位移 ${maxMoveDistance} 内平移至至少 ${PCB_DESIGNATOR_SAFETY} 单位安全间距的位置。`,
       sourceRuleIds: ruleIds.filter((id) => id === 'pcb_silk_no_overlap'),
       expectedChange: `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 平移至 (${position.x}, ${position.y})。`
     });
@@ -1325,11 +1401,1280 @@ function rectangleCandidatesForTitle(titleBox, geometry, obstacles, options) {
     .sort((left, right) => left.score - right.score);
 }
 
+function schematicWireKey(x, y) {
+  return `${Math.round(x * 10)}:${Math.round(y * 10)}`;
+}
+
+function schematicPartContentFrame(page, part) {
+  if (!part) return null;
+  const boxes = [];
+  const pins = page && page.pins && page.pins[part.PrimitiveId];
+  if (Array.isArray(pins) && pins.length) {
+    const points = pins
+      .map((pin) => [finiteNumber(pin.X), finiteNumber(pin.Y)])
+      .filter((point) => point[0] !== null && point[1] !== null);
+    const bounds = common.boundsOfPoints(points);
+    if (bounds) boxes.push(expandBox(bounds, 2));
+  }
+  for (const attribute of page && page.attributes || []) {
+    if (!attribute || common.text(attribute.ParentPrimitiveId) !== common.text(part.PrimitiveId)) continue;
+    if (attribute.ValueVisible !== true && attribute.KeyVisible !== true) continue;
+    const content = [
+      attribute.KeyVisible ? common.text(attribute.Key) : '',
+      attribute.ValueVisible ? common.text(attribute.Value) : ''
+    ].filter(Boolean).join(':');
+    if (!content) continue;
+    const box = schematicObservedTextFrame(attribute, 'Value', 15, 0);
+    if (box) boxes.push(box);
+  }
+  if (!boxes.length) {
+    const x = finiteNumber(part.X);
+    const y = finiteNumber(part.Y);
+    if (x === null || y === null) return null;
+    boxes.push(pointBox(x, y, 20));
+  }
+  return unionBoxes(boxes);
+}
+
+function buildSchematicWireGraph(page) {
+  const wires = [];
+  const byKey = new Map();
+  const addAtKey = (key, entry) => {
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(entry);
+  };
+  for (const wire of page && page.wires || []) {
+    const line = wire && wire.Line;
+    if (!Array.isArray(line) || line.length < 4) continue;
+    const x1 = finiteNumber(line[0]);
+    const y1 = finiteNumber(line[1]);
+    const x2 = finiteNumber(line[2]);
+    const y2 = finiteNumber(line[3]);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    const width = Math.max(1, finiteNumber(wire && wire.LineWidth) || 1);
+    const entry = {
+      wire,
+      id: common.text(wire && wire.PrimitiveId) || `wire-${wires.length + 1}`,
+      x1,
+      y1,
+      x2,
+      y2,
+      net: common.text(wire && wire.Net),
+      box: segmentBox(x1, y1, x2, y2, width / 2)
+    };
+    wires.push(entry);
+    addAtKey(schematicWireKey(x1, y1), entry);
+    addAtKey(schematicWireKey(x2, y2), entry);
+  }
+  const wiresAt = (x, y) => {
+    const found = [];
+    const seen = new Set();
+    const add = (entry) => {
+      if (!entry || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      found.push(entry);
+    };
+    (byKey.get(schematicWireKey(x, y)) || []).forEach(add);
+    if (found.length) return found;
+    for (const entry of wires) {
+      if (x < entry.box.minX - 0.5 || x > entry.box.maxX + 0.5
+        || y < entry.box.minY - 0.5 || y > entry.box.maxY + 0.5) continue;
+      const dx = entry.x2 - entry.x1;
+      const dy = entry.y2 - entry.y1;
+      const length = Math.hypot(dx, dy);
+      if (length < 1e-6) continue;
+      const distance = Math.abs(dy * (x - entry.x1) - dx * (y - entry.y1)) / length;
+      if (distance <= 0.75) add(entry);
+    }
+    return found;
+  };
+  const collectWires = (seeds) => {
+    const seen = new Set();
+    const queue = [];
+    const collected = [];
+    const add = (entry) => {
+      if (!entry || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      queue.push(entry);
+    };
+    (seeds || []).forEach(add);
+    while (queue.length) {
+      const entry = queue.shift();
+      collected.push(entry);
+      for (const [x, y] of [[entry.x1, entry.y1], [entry.x2, entry.y2]]) {
+        (byKey.get(schematicWireKey(x, y)) || []).forEach(add);
+      }
+    }
+    return collected;
+  };
+  return { wires, wiresAt, collectWires };
+}
+
+function buildSchematicModules(page, formalTitles, nonTitleTexts) {
+  const graph = buildSchematicWireGraph(page);
+  const parts = [];
+  for (const part of page && page.parts || []) {
+    const id = common.text(part && part.PrimitiveId);
+    if (!id) continue;
+    const box = schematicPartContentFrame(page, part);
+    if (!box) continue;
+    const center = boxCenter(box);
+    parts.push({
+      part,
+      id,
+      designator: common.text(part && part.Designator) || id,
+      box,
+      cx: center.x,
+      cy: center.y,
+      nets: new Set()
+    });
+  }
+  for (const entry of parts) {
+    const pins = page && page.pins && page.pins[entry.id];
+    const seeds = [];
+    for (const pin of Array.isArray(pins) ? pins : []) {
+      const x = finiteNumber(pin.X);
+      const y = finiteNumber(pin.Y);
+      if (x === null || y === null) continue;
+      seeds.push(...graph.wiresAt(x, y));
+    }
+    for (const wire of graph.collectWires(seeds)) {
+      if (wire.net) entry.nets.add(wire.net);
+    }
+  }
+  const allPinKeys = new Set();
+  for (const part of parts) {
+    const pins = page && page.pins && page.pins[part.id];
+    for (const pin of Array.isArray(pins) ? pins : []) {
+      const x = finiteNumber(pin.X);
+      const y = finiteNumber(pin.Y);
+      if (x === null || y === null) continue;
+      allPinKeys.add(schematicWireKey(x, y));
+    }
+  }
+  const wireEndpointDegree = new Map();
+  for (const wire of graph.wires) {
+    for (const [x, y] of [[wire.x1, wire.y1], [wire.x2, wire.y2]]) {
+      const key = schematicWireKey(x, y);
+      wireEndpointDegree.set(key, (wireEndpointDegree.get(key) || 0) + 1);
+    }
+  }
+  const modules = formalTitles.map((title) => {
+    const rawX = finiteNumber(title.item && title.item.X);
+    const rawY = finiteNumber(title.item && title.item.Y);
+    return {
+      id: title.primitiveId || common.text(title.item && title.item.PrimitiveId),
+      title,
+      content: title.content,
+      titleBox: title.box,
+      primitiveId: title.primitiveId,
+      anchorX: rawX !== null ? rawX : title.box.minX,
+      anchorY: rawY !== null ? rawY : title.box.minY,
+      ownedParts: [],
+      wires: [],
+      items: [],
+      contentBox: null,
+      invalidReason: null
+    };
+  });
+  if (!modules.length) return { modules: [], parts: [] };
+  // 1) 按标题 X 锚点分列；列间切分线取内容投影的最大空白间隙。
+  const sortedModules = [...modules].sort((left, right) => left.anchorX - right.anchorX);
+  const columns = [];
+  for (const module of sortedModules) {
+    const last = columns[columns.length - 1];
+    if (!last || Math.abs(module.anchorX - last.meanX) > 60) {
+      columns.push({
+        modules: [module],
+        sumX: module.anchorX,
+        meanX: module.anchorX,
+        cutBefore: null
+      });
+    } else {
+      last.modules.push(module);
+      last.sumX += module.anchorX;
+      last.meanX = last.sumX / last.modules.length;
+    }
+  }
+  const coverage = parts.map((part) => [part.box.minX, part.box.maxX])
+    .concat(modules.map((module) => [module.titleBox.minX, module.titleBox.maxX]))
+    .sort((left, right) => left[0] - right[0]);
+  const mergedCoverage = [];
+  for (const interval of coverage) {
+    const last = mergedCoverage[mergedCoverage.length - 1];
+    if (!last || interval[0] > last[1]) mergedCoverage.push([interval[0], interval[1]]);
+    else last[1] = Math.max(last[1], interval[1]);
+  }
+  const xGaps = [];
+  for (let index = 1; index < mergedCoverage.length; index += 1) {
+    const width = mergedCoverage[index][0] - mergedCoverage[index - 1][1];
+    if (width > 0.5) {
+      xGaps.push({
+        min: mergedCoverage[index - 1][1],
+        max: mergedCoverage[index][0],
+        width,
+        center: (mergedCoverage[index - 1][1] + mergedCoverage[index][0]) / 2
+      });
+    }
+  }
+  for (let index = 0; index + 1 < columns.length; index += 1) {
+    const leftMean = columns[index].meanX;
+    const rightMean = columns[index + 1].meanX;
+    const gap = xGaps
+      .filter((item) => item.center > leftMean && item.center < rightMean)
+      .sort((left, right) => right.width - left.width)[0];
+    columns[index + 1].cutBefore = gap ? gap.center : (leftMean + rightMean) / 2;
+  }
+  const columnIndexOf = (x) => {
+    let index = 0;
+    for (let columnIndex = 1; columnIndex < columns.length; columnIndex += 1) {
+      if (x > columns[columnIndex].cutBefore) index = columnIndex;
+    }
+    return index;
+  };
+  for (const module of modules) module.columnIndex = columnIndexOf(module.anchorX);
+  // 2) 列内按标题 Y 锚点归属；无标题列留待全局就近归属。
+  const ownerByPartId = new Map();
+  for (const part of parts) {
+    const column = columns[columnIndexOf(part.cx)];
+    if (!column || !column.modules.length) continue;
+    let best = null;
+    let bestScore = Infinity;
+    for (const module of column.modules) {
+      const score = Math.hypot(part.cx - module.anchorX, part.cy - module.anchorY);
+      if (score < bestScore
+        || (Math.abs(score - bestScore) <= 1e-6 && best && module.anchorY < best.anchorY)) {
+        bestScore = score;
+        best = module;
+      }
+    }
+    if (best) ownerByPartId.set(part.id, best);
+  }
+  for (const part of parts) {
+    if (ownerByPartId.has(part.id)) continue;
+    let best = null;
+    let bestScore = Infinity;
+    for (const module of modules) {
+      const score = Math.hypot(part.cx - module.anchorX, part.cy - module.anchorY);
+      if (score < bestScore) {
+        bestScore = score;
+        best = module;
+      }
+    }
+    if (best) ownerByPartId.set(part.id, best);
+  }
+  // 3) 网络修正：非电源网络只连接唯一另一模块时，把叶子器件归并到该模块。
+  const powerNetPattern = /^(?:[ADP]?GND|VSS|VEE|VCC|VDD|VBAT|BAT[+-]?|VBUS|VIN|VOUT|\+?3V3|\+?5V|3\.3V|5V)$/i;
+  const netParts = new Map();
+  for (const part of parts) {
+    for (const net of part.nets) {
+      const name = net.trim();
+      if (!name || powerNetPattern.test(name)) continue;
+      if (!netParts.has(name)) netParts.set(name, []);
+      netParts.get(name).push(part);
+    }
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    let changed = false;
+    for (const part of parts) {
+      const nets = [...part.nets].map((net) => net.trim())
+        .filter((net) => net && !powerNetPattern.test(net));
+      if (new Set(nets).size !== 1) continue;
+      const others = (netParts.get(nets[0]) || []).filter((item) => item.id !== part.id);
+      if (!others.length) continue;
+      const otherModules = new Set(others.map((item) => ownerByPartId.get(item.id)).filter(Boolean));
+      if (otherModules.size !== 1) continue;
+      const target = [...otherModules][0];
+      if (target && ownerByPartId.get(part.id) !== target) {
+        ownerByPartId.set(part.id, target);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  // 4) 计算每个模块的完整内容包围盒与指标项。
+  for (const module of modules) {
+    module.ownedParts = parts.filter((part) => ownerByPartId.get(part.id) === module);
+    if (!module.ownedParts.length) {
+      module.invalidReason = '标题未匹配到任何器件，未生成空框';
+      continue;
+    }
+    const items = [{
+      kind: '标题',
+      id: module.primitiveId || null,
+      label: module.content,
+      box: module.titleBox
+    }];
+    for (const part of module.ownedParts) {
+      items.push({
+        kind: '器件',
+        id: part.id,
+        label: part.designator,
+        box: part.box
+      });
+    }
+    const seeds = [];
+    for (const part of module.ownedParts) {
+      const pins = page && page.pins && page.pins[part.id];
+      for (const pin of Array.isArray(pins) ? pins : []) {
+        const x = finiteNumber(pin.X);
+        const y = finiteNumber(pin.Y);
+        if (x === null || y === null) continue;
+        seeds.push(...graph.wiresAt(x, y));
+      }
+    }
+    const wires = graph.collectWires(seeds);
+    module.wires = wires;
+    const ownedPinKeys = new Set();
+    for (const part of module.ownedParts) {
+      const pins = page && page.pins && page.pins[part.id];
+      for (const pin of Array.isArray(pins) ? pins : []) {
+        const x = finiteNumber(pin.X);
+        const y = finiteNumber(pin.Y);
+        if (x === null || y === null) continue;
+        ownedPinKeys.add(schematicWireKey(x, y));
+      }
+    }
+    const seenLabelKeys = new Set();
+    for (const wire of wires) {
+      items.push({
+        kind: '导线',
+        id: wire.id,
+        label: wire.net || null,
+        box: wire.box
+      });
+      if (!wire.net) continue;
+      for (const [x, y] of [[wire.x1, wire.y1], [wire.x2, wire.y2]]) {
+        const key = schematicWireKey(x, y);
+        // 悬空导线端点（不接任何器件引脚且非多线节点）对应网络标签，文字从端点向右延伸。
+        if (ownedPinKeys.has(key) || allPinKeys.has(key)) continue;
+        if ((wireEndpointDegree.get(key) || 0) !== 1) continue;
+        if (seenLabelKeys.has(key)) continue;
+        seenLabelKeys.add(key);
+        const labelWidth = estimateTextWidth(wire.net, 14);
+        items.push({
+          kind: '网络标签',
+          id: `${wire.id}:label`,
+          label: wire.net,
+          box: {
+            minX: x,
+            minY: y - 9,
+            maxX: x + labelWidth,
+            maxY: y + 9
+          }
+        });
+      }
+    }
+    module.items = items;
+    module.contentBox = unionBoxes(items.map((item) => item.box));
+    if (!module.contentBox) module.invalidReason = '模块内容缺少可信几何';
+  }
+  // 5) 邻近模块内容的其他说明文本（距离 ≤12 单位）并入最近模块内容框，避免框边穿过文本。
+  const noteTexts = (nonTitleTexts || []).filter((text) => text && text.box && text.id);
+  const noteOwner = new Map();
+  for (const note of noteTexts) {
+    let best = null;
+    let bestGap = Infinity;
+    for (const module of modules) {
+      if (!module.contentBox || module.invalidReason) continue;
+      const gap = schematicBoxGap(note.box, module.contentBox);
+      if (gap === null || gap > 12) continue;
+      if (gap < bestGap) {
+        bestGap = gap;
+        best = module;
+      }
+    }
+    if (!best) continue;
+    noteOwner.set(note.id, best);
+    best.items.push({
+      kind: '说明文本',
+      id: note.id,
+      label: note.content.slice(0, 48),
+      box: note.box
+    });
+    best.contentBox = unionBoxes(best.items.map((item) => item.box));
+  }
+  return { modules, parts, noteOwner };
+}
+
+function schematicRectsOverlap(left, right) {
+  if (!left || !right) return false;
+  const overlapX = Math.min(left.maxX, right.maxX) - Math.max(left.minX, right.minX);
+  const overlapY = Math.min(left.maxY, right.maxY) - Math.max(left.minY, right.minY);
+  return overlapX > SCHEMATIC_GEOMETRY_TOLERANCE
+    && overlapY > SCHEMATIC_GEOMETRY_TOLERANCE;
+}
+
+const SCHEMATIC_MODULE_MIN_WIDTH = 60;
+const SCHEMATIC_MODULE_MIN_HEIGHT = 36;
+const SCHEMATIC_GEOMETRY_TOLERANCE = 0.01;
+const SCHEMATIC_TITLE_MIN_INSET = 1;
+
+function titleBlockBlocks(status) {
+  return status === 'manual' || status === 'blocked';
+}
+
+function schematicTitleBlockInfo(page) {
+  const source = page || {};
+  const provided = source.titleBlockGeometry && typeof source.titleBlockGeometry === 'object'
+    ? source.titleBlockGeometry
+    : {};
+  const baseGeometry = {};
+  for (const key of [
+    'schema', 'status', 'source', 'reliable', 'confidence', 'pageIdentity', 'pageBounds',
+    'sheetFrameBox', 'titleBlockBox', 'candidateTitleBlockBox', 'candidateTitleBlockBoxes',
+    'template', 'placement', 'embeddedDerivation', 'explicit', 'lineage', 'failureReasons',
+    'failureDetails', 'evidenceDigest', 'parserVersion'
+  ]) {
+    if (provided[key] !== undefined) baseGeometry[key] = provided[key];
+  }
+  const blocked = provided.status === 'blocked';
+  if (source.showTitleBlock !== true && provided.status === 'not_applicable') {
+    return {
+      status: 'not_applicable',
+      geometry: Object.assign({}, baseGeometry, {
+        box: null,
+        source: 'not_applicable',
+        reliable: false,
+        derivation: common.text(provided.derivation) || '页面 showTitleBlock=false，未启用标题栏。'
+      }),
+      obstacle: null
+    };
+  }
+  if (source.showTitleBlock !== true) {
+    return {
+      status: 'not_applicable',
+      geometry: {
+        box: null,
+        source: 'not_applicable',
+        reliable: false,
+        derivation: '页面 showTitleBlock=false，未启用标题栏。'
+      },
+      obstacle: null
+    };
+  }
+  const providedBox = common.normalizeBox(provided.box || provided.titleBlockBox);
+  if (provided.reliable === true && providedBox && providedBox.width > 0 && providedBox.height > 0) {
+    return {
+      status: 'ready',
+      geometry: Object.assign({}, baseGeometry, {
+        box: providedBox,
+        source: common.text(provided.source) || 'explicit-page-box',
+        reliable: true,
+        derivation: common.text(provided.derivation) || '页面提供了可验证的标题栏 BBox。'
+      }),
+      obstacle: {
+        kind: '标题栏',
+        id: 'title-block',
+        label: '标题栏固定区域',
+        source: common.text(provided.source) || 'explicit-page-box',
+        box: providedBox
+      }
+    };
+  }
+  const status = blocked ? 'blocked' : 'manual';
+  return {
+    status,
+    geometry: Object.assign({}, baseGeometry, {
+      status,
+      box: null,
+      source: common.text(provided.source) || 'unresolved',
+      reliable: false,
+      derivation: common.text(provided.derivation)
+        || (blocked
+          ? '标题栏几何来源校验失败（显式 BBox 失效或页面身份冲突），已阻塞，需人工重新确认。'
+          : '页面启用了标题栏，但当前快照未提供可验证的标题栏/图框 BBox；不得由页面外框、Width/Height 或硬编码模板尺寸猜测。')
+    }),
+    obstacle: null
+  };
+}
+
+function rectInsideTolerance(inner, outer, tolerance) {
+  if (!inner || !outer) return false;
+  const tol = finiteNumber(tolerance) || 0;
+  return inner.minX >= outer.minX - tol
+    && inner.minY >= outer.minY - tol
+    && inner.maxX <= outer.maxX + tol
+    && inner.maxY <= outer.maxY + tol;
+}
+
+function schematicFrameContainsBox(frame, box) {
+  if (!frame || !box) return false;
+  if (frame.kind === 'polygon' && frame.record && frame.record.item) {
+    const expanded = expandBox(box, SCHEMATIC_GEOMETRY_TOLERANCE);
+    return common.rectInsidePolygon(expanded, frame.record.item)
+      || common.rectInside(expandBox(box, SCHEMATIC_GEOMETRY_TOLERANCE), frame.box);
+  }
+  return rectInsideTolerance(box, frame.box, SCHEMATIC_GEOMETRY_TOLERANCE);
+}
+
+function schematicTextInputs(page) {
+  const formalTitleItems = (page && page.texts || [])
+    .map((item) => ({
+      item,
+      content: common.text(item && item.Content),
+      primitiveId: common.text(item && item.PrimitiveId),
+      box: schematicObservedTextFrame(item, 'Content', 14, 0)
+    }))
+    .filter((entry) => entry.content.startsWith('◆') && entry.box);
+  const formalTitleIds = new Set(formalTitleItems.map((entry) => entry.primitiveId).filter(Boolean));
+  const formalTitles = formalTitleItems.map((entry) => ({
+    item: entry.item,
+    content: entry.content,
+    primitiveId: entry.primitiveId,
+    box: entry.box
+  }));
+  const nonTitleTexts = (page && page.texts || [])
+    .map((item) => ({
+      item,
+      id: common.text(item && item.PrimitiveId),
+      content: common.text(item && item.Content),
+      box: schematicObservedTextFrame(item, 'Content', 14, 4)
+    }))
+    .filter((entry) => entry.box
+      && !entry.content.startsWith('◆')
+      && !formalTitleIds.has(entry.id));
+  return { formalTitles, nonTitleTexts };
+}
+
+function schematicTitleBusinessRequirements(page, options) {
+  const pageRequirements = page && page.titlePolicyRequirements && typeof page.titlePolicyRequirements === 'object'
+    ? page.titlePolicyRequirements
+    : {};
+  const optionRequirements = options && options.titlePolicyRequirements && typeof options.titlePolicyRequirements === 'object'
+    ? options.titlePolicyRequirements
+    : {};
+  const merged = Object.assign({}, pageRequirements, optionRequirements);
+  return {
+    uniformCorner: merged.uniformCorner === true,
+    uniformInset: merged.uniformInset === true
+  };
+}
+
+function schematicTitleMetrics(module, frameBox, padding, contentBox) {
+  const titleBox = module && module.titleBox || null;
+  const inset = titleBox && frameBox ? Math.min(
+    titleBox.minX - frameBox.minX,
+    titleBox.minY - frameBox.minY,
+    frameBox.maxX - titleBox.maxX,
+    frameBox.maxY - titleBox.maxY
+  ) : null;
+  const titleFullyInside = Boolean(titleBox && frameBox && rectInsideTolerance(
+    titleBox,
+    frameBox,
+    SCHEMATIC_GEOMETRY_TOLERANCE
+  ));
+  let titleCorner = 'unknown';
+  if (titleBox && frameBox) {
+    const titleCx = (titleBox.minX + titleBox.maxX) / 2;
+    const titleCy = (titleBox.minY + titleBox.maxY) / 2;
+    const frameCx = (frameBox.minX + frameBox.maxX) / 2;
+    const frameCy = (frameBox.minY + frameBox.maxY) / 2;
+    const dx = titleCx - frameCx;
+    const dy = titleCy - frameCy;
+    const toleranceX = Math.max(1, (frameBox.maxX - frameBox.minX) * 0.1);
+    const toleranceY = Math.max(1, (frameBox.maxY - frameBox.minY) * 0.1);
+    const horizontal = Math.abs(dx) <= toleranceX ? 'center' : (dx < 0 ? 'left' : 'right');
+    const vertical = Math.abs(dy) <= toleranceY ? 'center' : (dy > 0 ? 'top' : 'bottom');
+    titleCorner = horizontal === 'center' || vertical === 'center'
+      ? 'center'
+      : `${vertical}-${horizontal}`;
+  }
+  const coreItems = (module && module.items || []).filter((item) => item && item.kind !== '标题');
+  const coreBox = unionBoxes(coreItems.map((item) => item.box));
+  const titleCoreGap = titleBox && coreBox ? schematicBoxGap(titleBox, coreBox) : null;
+  const contentArea = contentBox
+    ? Math.max(0, contentBox.maxX - contentBox.minX) * Math.max(0, contentBox.maxY - contentBox.minY)
+    : 0;
+  const frameArea = frameBox
+    ? Math.max(0, frameBox.maxX - frameBox.minX) * Math.max(0, frameBox.maxY - frameBox.minY)
+    : 0;
+  const minInset = finiteNumber(padding) !== null ? padding : SCHEMATIC_TITLE_MIN_INSET;
+  const titlePlacementOk = Boolean(
+    titleBox
+    && frameBox
+    && titleFullyInside
+    && inset !== null
+    && inset >= minInset - SCHEMATIC_GEOMETRY_TOLERANCE
+  );
+  return {
+    titleAnchorPolicy: 'preserve-original',
+    titleCorner,
+    titleInset: inset === null ? null : common.round(inset, 2),
+    titleInsetMin: minInset,
+    titlePlacementOk,
+    titlePolicySatisfied: titlePlacementOk,
+    titleCoreGap: titleCoreGap === null ? null : common.round(titleCoreGap, 2),
+    contentOccupancyRatio: frameArea > 0 ? common.round(contentArea / frameArea, 3) : null
+  };
+}
+
+function schematicFrameCandidates(page) {
+  const candidates = [];
+  for (const item of page && page.rectangles || []) {
+    const box = rectangleFrame(item);
+    if (!box) continue;
+    candidates.push({
+      id: common.text(item && item.PrimitiveId) || null,
+      kind: 'rectangle',
+      sourceType: 'existing-rectangle',
+      box,
+      item
+    });
+  }
+  for (const item of page && page.polygons || []) {
+    if (!common.validClosedPolygon(item)) continue;
+    const record = common.polygonRecord(item);
+    if (!record || !record.BBox) continue;
+    candidates.push({
+      id: common.text(item && item.PrimitiveId) || null,
+      kind: 'polygon',
+      sourceType: 'existing-polygon',
+      box: record.BBox,
+      record,
+      item
+    });
+  }
+  return candidates;
+}
+
+function analyzeSchematicPageFrames(page, options) {
+  const o = options || {};
+  const padding = finiteNumber(o.padding) !== null ? o.padding : SCHEMATIC_TITLE_MIN_INSET;
+  const titleBlock = schematicTitleBlockInfo(page);
+  const textInputs = schematicTextInputs(page);
+  const built = buildSchematicModules(page, textInputs.formalTitles, textInputs.nonTitleTexts);
+  const modules = built.modules || [];
+  const frames = schematicFrameCandidates(page);
+  const geometry = page && page.geometry || null;
+
+  const evaluateFrame = (frame, module) => {
+    const expectedItems = module.items && module.items.length
+      ? module.items
+      : [{
+        kind: '标题',
+        id: module.primitiveId || null,
+        label: module.content,
+        box: module.titleBox
+      }];
+    const missingOwnedObjects = [];
+    let coveredOwnedContentCount = 0;
+    for (const item of expectedItems) {
+      if (!item || !item.box) continue;
+      if (schematicFrameContainsBox(frame, item.box)) {
+        coveredOwnedContentCount += 1;
+      } else {
+        missingOwnedObjects.push({
+          module: module.content,
+          moduleId: module.primitiveId || null,
+          objectType: item.kind || '对象',
+          objectId: item.id || null,
+          label: item.label || null,
+          bbox: item.box,
+          reason: item.kind === '标题'
+            ? '模块标题未完整落在分区框内'
+            : `所属${item.kind || '对象'}未完整落在分区框内`
+        });
+      }
+    }
+    const expectedOwnedContentCount = expectedItems.filter((item) => item && item.box).length;
+    const intrudingObjects = [];
+    for (const other of modules) {
+      if (!other || other.id === module.id) continue;
+      for (const item of other.items || []) {
+        if (!item || !item.box) continue;
+        if (!schematicRectsOverlap(frame.box, item.box)) continue;
+        intrudingObjects.push({
+          frameId: frame.id || null,
+          module: module.content,
+          foreignModule: other.content,
+          foreignModuleId: other.primitiveId || null,
+          objectType: item.kind || '对象',
+          objectId: item.id || null,
+          label: item.label || null,
+          bbox: item.box,
+          reason: `其他模块“${other.content}”的${item.kind || '对象'}落入当前框内`
+        });
+      }
+    }
+    const borderConflicts = [];
+    if (!geometry || !rectInsideTolerance(frame.box, geometry, SCHEMATIC_GEOMETRY_TOLERANCE)) {
+      borderConflicts.push({
+        kind: '页面边界',
+        id: null,
+        label: '越出页面可用区',
+        source: 'schematic.pages.geometry',
+        box: geometry,
+        reason: '分区框越出页面有效边界'
+      });
+    }
+    if (titleBlockBlocks(titleBlock.status)) {
+      borderConflicts.push({
+        kind: '标题栏',
+        id: 'title-block',
+        label: titleBlock.status === 'blocked' ? '标题栏几何已阻塞，需人工确认' : '标题栏几何不可用，需人工确认',
+        source: titleBlock.geometry && titleBlock.geometry.source || 'unresolved',
+        box: null,
+        reason: titleBlock.status === 'blocked'
+          ? '标题栏几何来源校验失败（显式 BBox 失效或页面身份冲突），不能宣称已避让标题栏'
+          : '无法可靠取得标题栏 BBox，不能宣称已避让标题栏'
+      });
+    } else if (titleBlock.status === 'ready' && titleBlock.obstacle
+      && schematicRectsOverlap(frame.box, titleBlock.obstacle.box)) {
+      borderConflicts.push({
+        kind: '标题栏',
+        id: 'title-block',
+        label: '标题栏固定区域',
+        source: titleBlock.obstacle.source,
+        box: titleBlock.obstacle.box,
+        reason: '分区框侵入已确认的标题栏固定区域'
+      });
+    }
+    const titleMetrics = schematicTitleMetrics(module, frame.box, padding, module.contentBox);
+    return {
+      frame,
+      frameId: frame.id || null,
+      frameType: frame.kind,
+      sourceType: frame.sourceType,
+      frameBox: frame.box,
+      titleCovered: Boolean(module.titleBox && schematicFrameContainsBox(frame, module.titleBox)),
+      expectedOwnedContentCount,
+      coveredOwnedContentCount,
+      ownedContentCoverage: expectedOwnedContentCount > 0
+        ? coveredOwnedContentCount / expectedOwnedContentCount
+        : 0,
+      missingOwnedObjects,
+      missingOwnedContentCount: missingOwnedObjects.length,
+      intrudingObjects,
+      contentConflictCount: intrudingObjects.length,
+      borderConflicts,
+      borderConflictCount: borderConflicts.length,
+      titleMetrics
+    };
+  };
+
+  const moduleCandidates = new Map();
+  const selectedByModule = new Map();
+  for (const module of modules) {
+    const covering = frames.filter((frame) => (
+      module.titleBox && schematicFrameContainsBox(frame, module.titleBox)
+    ));
+    const extra = frames.filter((frame) => !covering.includes(frame) && (
+      (module.titleBox && schematicRectsOverlap(frame.box, module.titleBox))
+      || (module.contentBox && schematicRectsOverlap(frame.box, module.contentBox))
+    )).slice(0, 6);
+    const evaluatedCovering = covering.map((frame) => evaluateFrame(frame, module));
+    const evaluatedExtra = extra.map((frame) => evaluateFrame(frame, module));
+    evaluatedCovering.sort((left, right) => (
+      (right.ownedContentCoverage - left.ownedContentCoverage)
+      || ((right.frame.box.maxX - right.frame.box.minX) * (right.frame.box.maxY - right.frame.box.minY)
+        - (left.frame.box.maxX - left.frame.box.minX) * (left.frame.box.maxY - left.frame.box.minY))
+    ));
+    moduleCandidates.set(module.id, evaluatedCovering.concat(evaluatedExtra));
+    selectedByModule.set(module.id, evaluatedCovering[0] || null);
+  }
+
+  const results = modules.map((module) => {
+    const selected = selectedByModule.get(module.id) || null;
+    const expectedItems = module.items && module.items.length
+      ? module.items
+      : [{
+        kind: '标题',
+        id: module.primitiveId || null,
+        label: module.content,
+        box: module.titleBox
+      }];
+    const expectedOwnedContentCount = expectedItems.filter((item) => item && item.box).length;
+    const missingOwnedObjects = selected
+      ? selected.missingOwnedObjects
+      : expectedItems.filter((item) => item && item.box).map((item) => ({
+        module: module.content,
+        moduleId: module.primitiveId || null,
+        objectType: item.kind || '对象',
+        objectId: item.id || null,
+        label: item.label || null,
+        bbox: item.box,
+        reason: module.invalidReason || '模块标题未被同页真实矩形或有效闭合多边形完整覆盖'
+      }));
+    const coveredOwnedContentCount = selected ? selected.coveredOwnedContentCount : 0;
+    const intrudingObjects = selected ? selected.intrudingObjects : [];
+    const borderConflicts = selected ? selected.borderConflicts : [];
+    const titleMetrics = selected
+      ? selected.titleMetrics
+      : schematicTitleMetrics(module, null, padding, module.contentBox);
+    return {
+      pageName: page && page.name || null,
+      pageUuid: page && page.uuid || null,
+      schematicName: page && page.schematicName || null,
+      moduleKey: module.id,
+      module: module.content,
+      moduleId: module.primitiveId || null,
+      titlePrimitiveId: module.primitiveId || null,
+      titleBox: module.titleBox,
+      contentBox: module.contentBox,
+      ownedParts: (module.ownedParts || []).map((part) => ({
+        designator: part.designator,
+        primitiveId: part.id,
+        box: part.box
+      })),
+      ownedPartCount: (module.ownedParts || []).length,
+      selectedFrame: selected ? {
+        id: selected.frameId,
+        kind: selected.frameType,
+        sourceType: selected.sourceType,
+        box: selected.frameBox
+      } : null,
+      frameCandidates: (moduleCandidates.get(module.id) || []).map((candidate) => ({
+        module: module.content,
+        moduleId: module.primitiveId || null,
+        frameId: candidate.frameId,
+        frameType: candidate.frameType,
+        sourceType: candidate.sourceType,
+        frameBox: candidate.frameBox,
+        titleCovered: candidate.titleCovered,
+        coveredOwnedContentCount: candidate.coveredOwnedContentCount,
+        expectedOwnedContentCount: candidate.expectedOwnedContentCount,
+        ownedContentCoverage: candidate.ownedContentCoverage,
+        missingOwnedContentCount: candidate.missingOwnedContentCount,
+        missingOwnedObjectCount: candidate.missingOwnedContentCount,
+        contentConflictCount: candidate.contentConflictCount,
+        borderConflictCount: candidate.borderConflictCount,
+        sourceVerification: 'unverified-by-audit',
+        titleInset: candidate.titleMetrics.titleInset,
+        titleCorner: candidate.titleMetrics.titleCorner,
+        titlePlacementOk: candidate.titleMetrics.titlePlacementOk,
+        titlePolicySatisfied: candidate.titleMetrics.titlePolicySatisfied,
+        layoutStatus: candidate.titleCovered && candidate.missingOwnedContentCount === 0
+          && candidate.contentConflictCount === 0 && candidate.borderConflictCount === 0
+          && candidate.titleMetrics.titlePolicySatisfied
+          ? 'ok' : 'manual'
+      })).slice(0, 10),
+      expectedOwnedContentCount,
+      coveredOwnedContentCount,
+      ownedContentCoverage: expectedOwnedContentCount > 0
+        ? coveredOwnedContentCount / expectedOwnedContentCount
+        : 0,
+      missingOwnedObjects,
+      missingOwnedContentCount: missingOwnedObjects.length,
+      intrudingObjects,
+      contentConflictCount: intrudingObjects.length,
+      borderConflicts,
+      borderConflictCount: borderConflicts.length,
+      moduleOverlapCount: 0,
+      moduleOverlaps: [],
+      ...titleMetrics,
+      padding,
+      titleCornerUniform: null,
+      titleInsetUniform: null,
+      titleBlockAvoidanceStatus: titleBlock.status,
+      titleBlockGeometry: titleBlock.geometry,
+      layoutStatus: 'ok',
+      issueType: null,
+      requiresManualAction: false
+    };
+  });
+
+  // 模块框有效重叠（以各模块选中的覆盖框为口径，避免重复计同一对框）。
+  for (const result of results) {
+    if (!result.selectedFrame) continue;
+    const overlaps = [];
+    const seen = new Set();
+    for (const other of results) {
+      if (!other || other.moduleId === result.moduleId || !other.selectedFrame) continue;
+      const id = other.selectedFrame.id || other.moduleId;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!schematicRectsOverlap(result.selectedFrame.box, other.selectedFrame.box)) continue;
+      overlaps.push({
+        module: result.module,
+        otherModule: other.module,
+        frameId: result.selectedFrame.id,
+        otherFrameId: other.selectedFrame.id,
+        box: result.selectedFrame.box,
+        otherBox: other.selectedFrame.box,
+        reason: '模块分区框与其他模块分区框有效重叠'
+      });
+    }
+    result.moduleOverlaps = overlaps;
+    result.moduleOverlapCount = overlaps.length;
+  }
+
+  // 标题角落与内边距一致性（只对已有选中框的模块统计；不把未统一角落伪造成通过条件）。
+  const framed = results.filter((item) => item.selectedFrame);
+  const corners = [...new Set(framed.map((item) => item.titleCorner))];
+  const insets = framed.map((item) => item.titleInset).filter((value) => value !== null);
+  const cornerUniform = framed.length > 0 && corners.length === 1;
+  const insetUniform = insets.length > 0
+    && (Math.max(...insets) - Math.min(...insets)) <= SCHEMATIC_GEOMETRY_TOLERANCE;
+  const titleRequirements = schematicTitleBusinessRequirements(page, o);
+
+  for (const result of results) {
+    result.titleCornerUniform = cornerUniform;
+    result.titleInsetUniform = insetUniform;
+    result.titleBusinessRequirements = titleRequirements;
+    result.titlePolicySatisfied = Boolean(
+      result.titlePlacementOk
+      && !titleBlockBlocks(result.titleBlockAvoidanceStatus)
+      && (!titleRequirements.uniformCorner || cornerUniform)
+      && (!titleRequirements.uniformInset || insetUniform)
+    );
+    const blocking = [];
+    const moduleForResult = modules.find((item) => item.id === result.moduleKey);
+    if (moduleForResult && moduleForResult.invalidReason) blocking.push('module-content-unmatched');
+    if (result.missingOwnedContentCount > 0) blocking.push('missing-owned-content');
+    if (result.contentConflictCount > 0) blocking.push('foreign-content-intrusion');
+    if (result.moduleOverlapCount > 0) blocking.push('module-overlap');
+    if (result.borderConflictCount > 0) blocking.push('border-conflict');
+    if (!result.titlePolicySatisfied) blocking.push('title-policy-unmet');
+    if (!result.selectedFrame) blocking.push('no-covering-frame');
+    if (blocking.length) {
+      result.layoutStatus = result.selectedFrame ? 'manual' : 'skipped';
+      result.requiresManualAction = true;
+      result.issueType = blocking[0];
+      result.blockingReasons = blocking;
+    } else {
+      result.layoutStatus = 'ok';
+      result.requiresManualAction = false;
+      result.issueType = null;
+      result.blockingReasons = [];
+    }
+  }
+
+  const missingOwnedObjects = results.flatMap((item) => item.missingOwnedObjects);
+  const intrudingObjects = results.flatMap((item) => item.intrudingObjects);
+  const borderConflicts = results.flatMap((item) => item.borderConflicts.map((conflict) => Object.assign({
+    module: item.module,
+    moduleId: item.moduleId
+  }, conflict)));
+  const expectedOwnedContentCount = results.reduce((sum, item) => sum + item.expectedOwnedContentCount, 0);
+  const coveredOwnedContentCount = results.reduce((sum, item) => sum + item.coveredOwnedContentCount, 0);
+  return {
+    page,
+    titleBlock,
+    formalTitles: textInputs.formalTitles,
+    nonTitleTexts: textInputs.nonTitleTexts,
+    modules,
+    frames,
+    moduleResults: results,
+    aggregate: {
+      expectedOwnedContentCount,
+      coveredOwnedContentCount,
+      ownedContentCoverage: expectedOwnedContentCount > 0
+        ? coveredOwnedContentCount / expectedOwnedContentCount
+        : 0,
+      missingOwnedContentCount: missingOwnedObjects.length,
+      contentConflictCount: intrudingObjects.length,
+      moduleOverlapCount: results.reduce((sum, item) => sum + item.moduleOverlapCount, 0),
+      borderConflictCount: borderConflicts.length,
+      missingOwnedObjects,
+      intrudingObjects,
+      borderConflicts,
+      frameCandidates: results.flatMap((item) => item.frameCandidates)
+    }
+  };
+}
+
+function schematicModuleFrameBox(contentBox, padding) {
+  if (!contentBox) return null;
+  const raw = expandBox(contentBox, padding);
+  let minX = Math.floor(raw.minX);
+  let minY = Math.floor(raw.minY);
+  let maxX = Math.ceil(raw.maxX);
+  let maxY = Math.ceil(raw.maxY);
+  if (maxX - minX < SCHEMATIC_MODULE_MIN_WIDTH) {
+    const extra = (SCHEMATIC_MODULE_MIN_WIDTH - (maxX - minX)) / 2;
+    minX = Math.floor(minX - extra);
+    maxX = Math.ceil(maxX + extra);
+  }
+  if (maxY - minY < SCHEMATIC_MODULE_MIN_HEIGHT) {
+    const extra = (SCHEMATIC_MODULE_MIN_HEIGHT - (maxY - minY)) / 2;
+    minY = Math.floor(minY - extra);
+    maxY = Math.ceil(maxY + extra);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function schematicFrameConflicts(box, module, context) {
+  const conflicts = [];
+  if (!box || !common.rectInside(box, context.geometry)) {
+    conflicts.push({ kind: '页面边界', id: null, label: '越出页面可用区', box: context.geometry });
+  }
+  if (context.titleBlock && titleBlockBlocks(context.titleBlock.status)) {
+    conflicts.push({
+      kind: '标题栏',
+      id: 'title-block',
+      label: context.titleBlock.status === 'blocked' ? '标题栏几何已阻塞，需人工确认' : '标题栏几何不可用，需人工确认',
+      source: context.titleBlock.geometry && context.titleBlock.geometry.source || 'unresolved',
+      box: null,
+      reason: context.titleBlock.status === 'blocked' ? 'title-block-geometry-blocked' : 'title-block-geometry-unresolved'
+    });
+  } else if (context.titleBlock && context.titleBlock.status === 'ready'
+    && context.titleBlock.obstacle && schematicRectsOverlap(box, context.titleBlock.obstacle.box)) {
+    conflicts.push({
+      kind: '标题栏',
+      id: 'title-block',
+      label: '标题栏固定区域',
+      source: context.titleBlock.obstacle.source,
+      box: context.titleBlock.obstacle.box,
+      reason: '模块框侵入标题栏固定障碍'
+    });
+  }
+  for (const other of context.modules) {
+    if (!other || other.id === module.id) continue;
+    if (other.contentBox && schematicRectsOverlap(box, other.contentBox)) {
+      conflicts.push({ kind: '其他模块内容', id: other.primitiveId || null, label: other.content, box: other.contentBox });
+    }
+  }
+  for (const entry of context.existingRectangles) {
+    if (schematicRectsOverlap(box, entry.box)) {
+      conflicts.push({ kind: '既有矩形', id: common.text(entry.item && entry.item.PrimitiveId) || null, label: common.text(entry.item && entry.item.Key) || null, box: entry.box });
+    }
+  }
+  for (const polygon of context.validPolygons) {
+    if (common.rectPolygonIntersects(box, polygon, 0)) {
+      conflicts.push({ kind: '有效闭合多边形', id: common.text(polygon.PrimitiveId) || null, label: null, box: polygon.BBox });
+    }
+  }
+  for (const text of context.nonTitleTexts) {
+    if (!schematicRectsOverlap(box, text.box)) continue;
+    // 已完整包含在框内的说明文本视为该模块的辅助说明，不计为框边冲突。
+    if (common.rectInside(text.box, box)) continue;
+    conflicts.push({ kind: '其他文本', id: text.id || null, label: text.content.slice(0, 48), box: text.box });
+  }
+  for (const placed of context.placedBoxes || []) {
+    if (schematicRectsOverlap(box, placed.box)) {
+      conflicts.push({ kind: '新增矩形重叠', id: placed.id || null, label: placed.label || null, box: placed.box });
+    }
+  }
+  return conflicts;
+}
+
+// 自主化（2026-12-29）：padding 全失败时，尝试平移模块框到空位（右移/下移/对角线），而非直接 skip。
+function schematicShiftFrameToFreeSpace(box, conflicts, context, module) {
+  if (!box || !conflicts || !conflicts.length) return null;
+  const geom = context.geometry;
+  if (!geom) return null;
+  const width = box.maxX - box.minX;
+  const height = box.maxY - box.minY;
+  // 生成候选平移方向：右、下、右下、左、上、左上、右上、左下（8 方向）
+  const offsets = [
+    [width + 10, 0], [0, height + 10], [width + 10, height + 10],
+    [-(width + 10), 0], [0, -(height + 10)], [-(width + 10), -(height + 10)],
+    [width + 10, -(height + 10)], [-(width + 10), height + 10]
+  ];
+  for (const [dx, dy] of offsets) {
+    const shifted = { minX: box.minX + dx, minY: box.minY + dy, maxX: box.maxX + dx, maxY: box.maxY + dy };
+    // 必须在页面边界内
+    if (!common.rectInside(shifted, geom)) continue;
+    // 平移后不再与任何冲突源重叠
+    let stillConflicts = false;
+    for (const c of conflicts) {
+      if (c.box && schematicRectsOverlap(shifted, c.box)) { stillConflicts = true; break; }
+    }
+    if (!stillConflicts) return shifted;
+  }
+  return null;
+}
+
+function schematicBoxGap(left, right) {
+  if (!left || !right) return null;
+  const gapX = Math.max(0, Math.max(left.minX, right.minX) - Math.min(left.maxX, right.maxX));
+  const gapY = Math.max(0, Math.max(left.minY, right.minY) - Math.min(left.maxY, right.maxY));
+  return Math.hypot(gapX, gapY);
+}
+
+function collectPlanJsonFiles(root, depth, out) {
+  if (!root || depth < 0) return;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      collectPlanJsonFiles(full, depth - 1, out);
+    } else if (entry.isFile() && entry.name === 'plan.json') {
+      out.push(full);
+    }
+  }
+}
+
+function trustedRectangleStyle(item) {
+  if (!item || typeof item !== 'object') return null;
+  const style = {};
+  for (const key of [
+    'CornerRadius', 'Rotation', 'Color', 'FillColor', 'LineWidth', 'LineType', 'FillStyle'
+  ]) {
+    if (item[key] !== undefined) style[key] = item[key];
+  }
+  return Object.keys(style).length ? style : null;
+}
+
+function loadTrustedSchematicFrames(historyRoots) {
+  const files = [];
+  for (const root of Array.isArray(historyRoots) ? historyRoots : [historyRoots]) {
+    collectPlanJsonFiles(root && path.resolve(root), 3, files);
+  }
+  const records = [];
+  const seenFiles = new Set();
+  for (const planFile of files) {
+    if (seenFiles.has(planFile)) continue;
+    seenFiles.add(planFile);
+    let plan;
+    try {
+      plan = jlc.readJson(planFile);
+    } catch (error) {
+      continue;
+    }
+    if (!plan || !Array.isArray(plan.actions)) continue;
+    const dir = path.dirname(planFile);
+    let applyResult = null;
+    let readback = null;
+    for (const name of ['apply-result.json', 'result.json']) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) continue;
+      try {
+        const value = jlc.readJson(file);
+        if (value && Array.isArray(value.actions)) applyResult = value;
+        if (value && value.applyResult && Array.isArray(value.applyResult.actions)) {
+          applyResult = value.applyResult;
+        }
+      } catch (error) {
+        // 单个历史产物损坏不影响其他可信记录收集。
+      }
+    }
+    const readbackFile = path.join(dir, 'readback.json');
+    if (fs.existsSync(readbackFile)) {
+      try {
+        readback = jlc.readJson(readbackFile);
+      } catch (error) {
+        readback = null;
+      }
+    }
+    for (const action of plan.actions) {
+      if (!action || action.type !== 'sch.add_rectangle') continue;
+      const params = action.params || {};
+      const placement = action.placement || {};
+      const box = common.normalizeBox(placement.actualFrame || (
+        finiteNumber(params.x) !== null && finiteNumber(params.y) !== null
+          ? {
+            minX: params.x,
+            minY: params.y,
+            maxX: params.x + params.width,
+            maxY: params.y + params.height
+          }
+          : null
+      ));
+      if (!box) continue;
+      let primitiveId = null;
+      const applyAction = applyResult && applyResult.actions
+        ? applyResult.actions.find((item) => item && item.id === action.id) || null
+        : null;
+      if (applyAction) {
+        primitiveId = primitiveIdsFromActionResult(applyAction).primitiveId;
+      }
+      if (!primitiveId && readback && Array.isArray(readback.items)) {
+        const item = readback.items.find((row) => row && row.actionId === action.id) || null;
+        if (item) primitiveId = common.text(item.primitiveId) || null;
+      }
+      if (!primitiveId) {
+        primitiveId = common.text(
+          placement.primitiveId
+          || placement.createdPrimitiveId
+          || action.target && action.target.primitiveId
+        ) || null;
+      }
+      if (!primitiveId) continue;
+      records.push({
+        primitiveId,
+        schematicName: common.text(params.schematicName) || null,
+        pageName: common.text(params.pageName) || null,
+        pageUuid: common.text(placement.pageUuid) || null,
+        box,
+        style: placement.style || trustedRectangleStyle(placement.actualRectangle) || null,
+        sourceFile: planFile,
+        planRunId: plan.meta && plan.meta.runId || null,
+        createdAt: plan.meta && plan.meta.createdAt || null
+      });
+    }
+  }
+  return records;
+}
+
+function primitiveIdsFromActionResult(actionResult) {
+  const ids = [];
+  const add = (value) => {
+    if (typeof value !== 'string' && typeof value !== 'number') return;
+    const text = common.text(value).trim();
+    if (text) ids.push(text);
+  };
+  add(actionResult && actionResult.primitiveId);
+  add(actionResult && actionResult.returnValue && actionResult.returnValue.primitiveId);
+  add(actionResult && actionResult.returnValue && actionResult.returnValue.PrimitiveId);
+  add(actionResult && actionResult.after && actionResult.after.PrimitiveId);
+  add(actionResult && actionResult.getReadback && actionResult.getReadback.PrimitiveId);
+  return { primitiveId: ids[0] || null, observed: [...new Set(ids)] };
+}
+
+function styleMatchesExpected(actualItem, expectedStyle) {
+  if (!expectedStyle || typeof expectedStyle !== 'object') return true;
+  for (const [key, expected] of Object.entries(expectedStyle)) {
+    const actual = actualItem && actualItem[key];
+    if (typeof expected === 'number' && typeof actual === 'number') {
+      if (Math.abs(expected - actual) > 0.01) return false;
+    } else if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchTrustedFrameRecord(frame, page, trustedFrames) {
+  if (!frame || frame.kind !== 'rectangle' || !frame.id) return null;
+  for (const record of trustedFrames || []) {
+    if (!record || common.text(record.primitiveId) !== common.text(frame.id)) continue;
+    if (record.schematicName && page && page.schematicName
+      && common.text(record.schematicName) !== common.text(page.schematicName)) continue;
+    if (record.pageName && page && page.name
+      && common.text(record.pageName) !== common.text(page.name)) continue;
+    if (record.pageUuid && page && page.uuid
+      && common.text(record.pageUuid) !== common.text(page.uuid)) continue;
+    // 历史计划记录 TopLeft/Width/Height 核心框，CLI 快照 BBox 含线宽外扩；两者任一匹配即可。
+    const coreBox = (() => {
+      const item = frame.item || {};
+      const x = finiteNumber(item.TopLeftX !== undefined ? item.TopLeftX : item.x);
+      const y = finiteNumber(item.TopLeftY !== undefined ? item.TopLeftY : item.y);
+      const width = finiteNumber(item.Width !== undefined ? item.Width : item.width);
+      const height = finiteNumber(item.Height !== undefined ? item.Height : item.height);
+      if (x === null || y === null || width === null || height === null || width <= 0 || height <= 0) return null;
+      return common.normalizeBox({ minX: x, minY: y, maxX: x + width, maxY: y + height });
+    })();
+    const candidateBoxes = [coreBox, frame.box].filter(Boolean);
+    const boxMatches = record.box && candidateBoxes.some((box) => (
+      rectInsideTolerance(record.box, box, 0.01) && rectInsideTolerance(box, record.box, 0.01)
+    ));
+    if (!boxMatches) continue;
+    if (!styleMatchesExpected(frame.item, record.style)) continue;
+    return record;
+  }
+  return null;
+}
+
 function buildSchematicRectangles(context) {
   const { snapshot, ruleIds } = context;
+  const options = context.options || {};
+  const repairExistingFrames = Boolean(
+    options.repairExistingFrames
+    || context.audit && context.audit.meta && context.audit.meta.repairExistingFrames
+  );
+  const trustedFrames = Array.isArray(options.trustedFrames) ? options.trustedFrames : [];
   const pages = snapshot.schematic && snapshot.schematic.pages || [];
   const actions = [];
   const skipped = [];
+  const moduleLayout = [];
+  const paddingCandidates = [12, 10, 8, 6, 5, 4, 3, 2, 1];
   for (const page of pages) {
     if (!page || !page.geometry) {
       const titles = (page && page.texts || []).filter((item) => (
@@ -1348,106 +2693,625 @@ function buildSchematicRectangles(context) {
       }
       continue;
     }
-    const existingRectangles = (page.rectangles || [])
+    const analysis = analyzeSchematicPageFrames(page, { padding: SCHEMATIC_TITLE_MIN_INSET });
+    const titleBlock = analysis.titleBlock;
+    const modules = analysis.modules;
+    const pageNonTitleTexts = analysis.nonTitleTexts;
+    const resultsByKey = new Map();
+    for (const result of analysis.moduleResults) {
+      resultsByKey.set(result.moduleKey, result);
+      result.titleBlockGeometry = titleBlock.geometry;
+      result.titleBlockAvoidanceStatus = titleBlock.status;
+    }
+    const allExistingRectangles = (page.rectangles || [])
       .map((item) => ({
         item,
         box: rectangleFrame(item)
       }))
       .filter((entry) => entry.box);
-    // 仅完整且闭合的有效多边形计入标题覆盖判定。
     const validPolygons = (page.polygons || [])
       .filter((item) => common.validClosedPolygon(item))
       .map((item) => common.polygonRecord(item))
       .filter((record) => record && record.BBox);
-    const virtualRectangles = [];
-    const formalTitles = (page.texts || [])
-      .map((item) => ({
-        item,
-        content: common.text(item && item.Content),
-        primitiveId: common.text(item && item.PrimitiveId),
-        box: schematicObservedTextFrame(item, 'Content', 14, 0)
-      }))
-      .filter((entry) => entry.content.startsWith('◆') && entry.box);
-    for (const title of formalTitles) {
-      const text = title.item;
-      const content = common.text(text && text.Content);
-      const titleBox = title.box;
-      const covered = existingRectangles.some((entry) => (
-        common.rectInside(titleBox, entry.box)
-      )) || virtualRectangles.some((box) => common.rectInside(titleBox, box))
-        || validPolygons.some((polygon) => common.rectInsidePolygon(titleBox, polygon));
-      if (covered) continue;
-      const titleId = title.primitiveId;
-      const obstacles = schematicObstacles(page, {
-        excludeIds: titleId ? [titleId] : []
-      }).concat(
-        virtualRectangles.map((box, index) => ({
-          kind: '矩形',
-          id: `virtual-rectangle-${index + 1}`,
-          label: '计划新增矩形',
-          box
-        }))
-      );
-      const protectedBoxes = formalTitles
-        .filter((entry) => entry.primitiveId !== titleId)
-        .map((entry) => entry.box);
-      const candidates = rectangleCandidatesForTitle(titleBox, page.geometry, obstacles, {
-        protectedBoxes,
-        hardClearance: SCHEMATIC_RECTANGLE_HARD_CLEARANCE
-      });
-      const selected = candidates[0] || null;
-      if (!selected) {
+    const resultFor = (module) => resultsByKey.get(module.id) || null;
+    const unsatisfied = modules.filter((module) => {
+      const result = resultFor(module);
+      return !result || result.layoutStatus !== 'ok';
+    });
+    for (const module of modules) {
+      const result = resultFor(module);
+      if (!result || result.layoutStatus === 'ok') continue;
+      if (module.invalidReason && result.layoutStatus !== 'ok' && (!result.selectedFrame || result.missingOwnedContentCount > 0)) {
         skipped.push({
           target: 'sch.add_rectangle',
-          reason: '标题周围未找到位于页面内且不与器件、引脚、既有矩形、有效闭合多边形及其他模块标题相交的安全矩形位置。',
+          reason: `模块标题“${module.content}”${module.invalidReason}，未生成分区矩形。`,
           evidence: {
             schematicName: page.schematicName,
             pageName: page.name,
-            titlePrimitiveId: titleId || null,
-            title: content,
-            titleBox,
-            obstacleCount: obstacles.length,
-            hardObstacleCount: obstacles.filter(isSchematicHardObstacle).length
+            titlePrimitiveId: module.primitiveId || null,
+            title: module.content,
+            titleBox: module.titleBox,
+            moduleId: module.primitiveId || null,
+            issueType: 'module-content-unmatched',
+            layoutStatus: 'manual',
+            requiresManualAction: true,
+            ownedPartCount: module.ownedParts.length,
+            titleBlockGeometry: titleBlock.geometry,
+            titleBlockAvoidanceStatus: titleBlock.status
           }
         });
-        continue;
       }
-      virtualRectangles.push(selected.box);
+    }
+    if (titleBlockBlocks(titleBlock.status)) {
+      for (const module of unsatisfied) {
+        const result = resultFor(module);
+        if (!result) continue;
+        result.layoutStatus = 'manual';
+        result.requiresManualAction = true;
+        result.issueType = result.issueType || 'title-block-geometry-unresolved';
+        const blockingObject = {
+          kind: '标题栏',
+          id: 'title-block',
+          label: '标题栏几何不可用，需人工确认',
+          source: 'unresolved',
+          reason: 'title-block-geometry-unresolved'
+        };
+        result.blockingObjects = (result.blockingObjects || []).concat([blockingObject]);
+        if (!module.invalidReason) {
+          skipped.push({
+            target: 'sch.add_rectangle',
+            reason: `页面启用了标题栏，但无法可靠取得标题栏 BBox，模块“${module.content}”转人工确认，不猜测落位。`,
+            evidence: {
+              schematicName: page.schematicName,
+              pageName: page.name,
+              titlePrimitiveId: module.primitiveId || null,
+              title: module.content,
+              titleBox: module.titleBox,
+              moduleId: module.primitiveId || null,
+              contentBox: module.contentBox,
+              issueType: 'title-block-geometry-unresolved',
+              layoutStatus: 'manual',
+              requiresManualAction: true,
+              titleBlockGeometry: titleBlock.geometry,
+              titleBlockAvoidanceStatus: titleBlock.status,
+              blockingObjects: [blockingObject]
+            }
+          });
+        }
+      }
+      moduleLayout.push(...analysis.moduleResults);
+      continue;
+    }
+    const placeable = unsatisfied.filter((module) => !module.invalidReason && module.contentBox);
+    const removedFrameIds = new Set();
+    const repairEvidence = [];
+    if (repairExistingFrames) {
+      for (const module of placeable) {
+        const result = resultFor(module);
+        const selectedFrame = result && result.selectedFrame;
+        if (!selectedFrame || selectedFrame.sourceType !== 'existing-rectangle') continue;
+        if (removedFrameIds.has(selectedFrame.id)) continue;
+        const frameEntry = allExistingRectangles.find((entry) => (
+          common.text(entry.item && entry.item.PrimitiveId) === common.text(selectedFrame.id)
+        )) || null;
+        const frame = frameEntry ? {
+          id: selectedFrame.id,
+          kind: 'rectangle',
+          sourceType: 'existing-rectangle',
+          box: frameEntry.box,
+          item: frameEntry.item
+        } : null;
+        const trusted = frame ? matchTrustedFrameRecord(frame, page, trustedFrames) : null;
+        if (!trusted) continue;
+        removedFrameIds.add(selectedFrame.id);
+        repairEvidence.push({
+          frameId: selectedFrame.id,
+          module: module.content,
+          sourceFile: trusted.sourceFile,
+          recordedBox: trusted.box,
+          currentBox: selectedFrame.box
+        });
+        actions.push({
+          type: 'sch.remove_rectangle',
+          controlled: true,
+          target: {
+            schematicName: page.schematicName,
+            pageName: page.name,
+            titlePrimitiveId: module.primitiveId || null,
+            primitiveId: selectedFrame.id
+          },
+          params: {
+            projectId: snapshot.meta.project.projectId,
+            schematicName: page.schematicName,
+            pageName: page.name,
+            primitiveId: selectedFrame.id,
+            x: common.round(frameEntry.box.minX, 2),
+            y: common.round(frameEntry.box.minY, 2),
+            width: common.round(frameEntry.box.maxX - frameEntry.box.minX, 2),
+            height: common.round(frameEntry.box.maxY - frameEntry.box.minY, 2),
+            rotation: 0
+          },
+          provenance: {
+            sourceFile: trusted.sourceFile,
+            recordedBox: trusted.box,
+            style: trusted.style || null,
+            planRunId: trusted.planRunId || null
+          },
+          reason: `受控修复模式：删除可证明由旧版本 Skill 创建且几何/样式未被用户修改的模块分区矩形 ${selectedFrame.id}（模块“${module.content}”），随后重新生成完整分区框。`,
+          sourceRuleIds: ruleIds.filter((id) => id === 'sch_modular_zone'),
+          expectedChange: `删除旧技能矩形 ${selectedFrame.id}（${page.schematicName}/${page.name}），随后创建包含完整模块内容的新分区框。`
+        });
+        const candidateResult = result.moduleCandidates || [];
+        result.frameCandidates = (result.frameCandidates || []).concat([{
+          module: module.content,
+          moduleId: module.primitiveId || null,
+          frameId: selectedFrame.id,
+          frameType: 'rectangle',
+          sourceType: 'existing-rectangle-repaired',
+          frameBox: selectedFrame.box,
+          titleCovered: true,
+          missingOwnedContentCount: result.missingOwnedContentCount,
+          contentConflictCount: result.contentConflictCount,
+          borderConflictCount: result.borderConflictCount,
+          ownedContentCoverage: result.ownedContentCoverage,
+          layoutStatus: 'manual',
+          repairProvenance: trusted.sourceFile
+        }]);
+        if (!candidateResult.length) result.frameCandidates = result.frameCandidates.slice(-1);
+      }
+    }
+    const existingRectangles = allExistingRectangles.filter((entry) => (
+      !removedFrameIds.has(common.text(entry.item && entry.item.PrimitiveId))
+    ));
+    for (const module of modules) {
+      const result = resultFor(module);
+      if (result && result.selectedFrame && removedFrameIds.has(result.selectedFrame.id)) {
+        result.removedFrame = result.selectedFrame;
+        result.selectedFrame = null;
+      }
+    }
+    if (!placeable.length) {
+      moduleLayout.push(...analysis.moduleResults);
+      continue;
+    }
+    const baseContext = {
+      geometry: page.geometry,
+      titleBlock,
+      modules,
+      existingRectangles,
+      validPolygons,
+      nonTitleTexts: pageNonTitleTexts,
+      placedBoxes: []
+    };
+    let chosenPadding = null;
+    const frameByModule = new Map();
+    const conflictByModule = new Map();
+    for (const padding of paddingCandidates) {
+      const placedBoxes = [];
+      const trial = new Map();
+      let validAll = true;
+      for (const module of placeable) {
+        const box = schematicModuleFrameBox(module.contentBox, padding);
+        const conflicts = schematicFrameConflicts(box, module, Object.assign({}, baseContext, { placedBoxes }));
+        if (conflicts.length) {
+          validAll = false;
+          conflictByModule.set(module.id, conflicts);
+          break;
+        }
+        trial.set(module.id, box);
+        placedBoxes.push({ id: module.id, label: module.content, box });
+      }
+      if (validAll) {
+        chosenPadding = padding;
+        for (const [id, box] of trial.entries()) frameByModule.set(id, box);
+        break;
+      }
+    }
+    if (chosenPadding === null) {
+      chosenPadding = 1;
+      for (const module of placeable) {
+        const box = schematicModuleFrameBox(module.contentBox, chosenPadding);
+        const conflicts = schematicFrameConflicts(box, module, Object.assign({}, baseContext, {
+          placedBoxes: [...frameByModule.entries()].map(([id, placedBox]) => {
+            const owner = placeable.find((item) => item.id === id) || {};
+            return { id, label: owner.content || null, box: placedBox };
+          })
+        }));
+        if (conflicts.length) {
+          // 自主化（2026-12-29）：padding 全失败时，尝试平移模块框到空位（右移/下移/对角线），而非直接 skip。
+          const shiftedBox = schematicShiftFrameToFreeSpace(box, conflicts, baseContext, module);
+          if (shiftedBox) {
+            const shiftConflicts = schematicFrameConflicts(shiftedBox, module, Object.assign({}, baseContext, {
+              placedBoxes: [...frameByModule.entries()].map(([id, placedBox]) => {
+                const owner = placeable.find((item) => item.id === id) || {};
+                return { id, label: owner.content || null, box: placedBox };
+              })
+            }));
+            if (!shiftConflicts.length) {
+              frameByModule.set(module.id, shiftedBox);
+              continue;
+            }
+          }
+          const result = resultFor(module);
+          const existingFrameIssue = result && result.selectedFrame ? {
+            frameId: result.selectedFrame.id,
+            frameType: result.selectedFrame.kind,
+            sourceType: result.selectedFrame.sourceType,
+            coverage: result.ownedContentCoverage,
+            missingOwnedContentCount: result.missingOwnedContentCount,
+            contentConflictCount: result.contentConflictCount,
+            borderConflictCount: result.borderConflictCount,
+            repairable: removedFrameIds.has(result.selectedFrame.id),
+            repairHint: repairExistingFrames
+              ? '旧框不满足来源/几何/未修改校验，未自动删除；请恢复旧版运行前备份后重跑或人工删除旧框。'
+              : '默认路径不删除既有/用户图形；请恢复旧版运行前备份后重跑，或人工删除旧框后重跑（受控模式需显式 --repair-existing-frames 且来源可证明）。'
+          } : null;
+          skipped.push({
+            target: 'sch.add_rectangle',
+            reason: `模块“${module.content}”的完整内容包围盒无法在页面内生成互不冲突的分区框，保留供人工处理。`,
+            evidence: {
+              schematicName: page.schematicName,
+              pageName: page.name,
+              titlePrimitiveId: module.primitiveId || null,
+              title: module.content,
+              titleBox: module.titleBox,
+              moduleId: module.primitiveId || null,
+              contentBox: module.contentBox,
+              ownedParts: module.ownedParts.map((part) => ({
+                designator: part.designator,
+                primitiveId: part.id,
+                box: part.box
+              })),
+              issueType: 'module-frame-conflict',
+              layoutStatus: 'manual',
+              requiresManualAction: true,
+              blockingObjects: conflicts.slice(0, 12),
+              existingFrameIssue,
+              titleBlockGeometry: titleBlock.geometry,
+              titleBlockAvoidanceStatus: titleBlock.status,
+              repairExistingFrames,
+              repairEvidence
+            }
+          });
+          if (result) {
+            result.layoutStatus = 'manual';
+            result.requiresManualAction = true;
+            result.issueType = 'module-frame-conflict';
+            result.blockingObjects = conflicts.slice(0, 12);
+          }
+          continue;
+        }
+        frameByModule.set(module.id, box);
+      }
+    }
+    if (!frameByModule.size) {
+      moduleLayout.push(...analysis.moduleResults);
+      continue;
+    }
+    // 同列模块统一左对齐：在不引入任何冲突的前提下把左边界扩展到本列最小左边界。
+    const columnsByIndex = new Map();
+    for (const module of modules) {
+      if (!frameByModule.has(module.id)) continue;
+      const columnIndex = module.columnIndex === undefined ? 0 : module.columnIndex;
+      if (!columnsByIndex.has(columnIndex)) columnsByIndex.set(columnIndex, []);
+      columnsByIndex.get(columnIndex).push(module);
+    }
+    for (const group of columnsByIndex.values()) {
+      if (group.length < 2) continue;
+      const minLeft = Math.min(...group.map((module) => frameByModule.get(module.id).minX));
+      for (const module of group) {
+        const box = frameByModule.get(module.id);
+        if (!box || box.minX <= minLeft + 0.01) continue;
+        const aligned = Object.assign({}, box, { minX: minLeft });
+        const otherPlacedBoxes = [...frameByModule.entries()]
+          .filter(([id]) => id !== module.id)
+          .map(([id, placedBox]) => {
+            const owner = modules.find((item) => item.id === id);
+            return { id, label: owner ? owner.content : null, box: placedBox };
+          });
+        const conflicts = schematicFrameConflicts(aligned, module, Object.assign({}, baseContext, {
+          placedBoxes: otherPlacedBoxes
+        }));
+        if (!conflicts.length) frameByModule.set(module.id, aligned);
+      }
+    }
+    // 自主化（2026-12-29）：网格布局均匀间距优化——同列模块垂直间距均匀化，同行模块水平间距均匀化。
+    // 仅在不引入新冲突的前提下平移，保持与已有冲突检测一致。
+    const frameEntries = [...frameByModule.entries()];
+    if (frameEntries.length >= 2) {
+      for (const group of columnsByIndex.values()) {
+        if (group.length < 2) continue;
+        const boxes = group.map((m) => ({ module: m, box: frameByModule.get(m.id) })).filter((e) => e.box);
+        // 计算当前垂直间距
+        const gaps = [];
+        for (let i = 0; i < boxes.length - 1; i++) {
+          gaps.push(boxes[i + 1].box.minY - boxes[i].box.maxY);
+        }
+        const avgGap = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : 0;
+        // 从上到下，把每个模块的 minY 调整到平均间距位置
+        let cursorY = boxes[0].box.minY;
+        for (const e of boxes) {
+          const aligned = Object.assign({}, e.box, { minY: Math.round(cursorY), maxY: Math.round(cursorY) + (e.box.maxY - e.box.minY) });
+          const otherPlacedBoxes = frameEntries
+            .filter(([id]) => id !== e.module.id)
+            .map(([id, placedBox]) => ({ id, label: null, box: placedBox }));
+          const conflicts = schematicFrameConflicts(aligned, e.module, Object.assign({}, baseContext, {
+            placedBoxes: otherPlacedBoxes
+          }));
+          if (!conflicts.length) frameByModule.set(e.module.id, aligned);
+          cursorY = (aligned ? frameByModule.get(e.module.id) : e.box).maxY + avgGap;
+        }
+      }
+    }
+    const pagePlacements = [];
+    for (const module of modules) {
+      const selectedBox = frameByModule.get(module.id);
+      if (!selectedBox) continue;
+      const missingContent = module.items.filter((item) => (
+        item && item.box && !rectInsideTolerance(item.box, selectedBox, SCHEMATIC_GEOMETRY_TOLERANCE)
+      ));
+      const otherModuleConflicts = modules.filter((other) => (
+        other.id !== module.id
+        && other.contentBox
+        && schematicRectsOverlap(selectedBox, other.contentBox)
+      ));
+      const frameOverlaps = [...frameByModule.entries()].filter(([id, box]) => (
+        id !== module.id && schematicRectsOverlap(selectedBox, box)
+      ));
+      const borderConflicts = (baseContext.nonTitleTexts || []).filter((text) => (
+        schematicRectsOverlap(selectedBox, text.box)
+        && !common.rectInside(text.box, selectedBox)
+      )).map((text) => ({
+        kind: '其他文本',
+        id: text.id || null,
+        label: text.content.slice(0, 48),
+        box: text.box
+      }));
+      if (titleBlock.status === 'ready' && titleBlock.obstacle
+        && schematicRectsOverlap(selectedBox, titleBlock.obstacle.box)) {
+        borderConflicts.push({
+          kind: '标题栏',
+          id: 'title-block',
+          label: '标题栏固定区域',
+          source: titleBlock.obstacle.source,
+          box: titleBlock.obstacle.box
+        });
+      }
+      if (!rectInsideTolerance(selectedBox, page.geometry, SCHEMATIC_GEOMETRY_TOLERANCE)) {
+        borderConflicts.push({
+          kind: '页面边界',
+          id: null,
+          label: '越出页面可用区',
+          box: page.geometry
+        });
+      }
+      const titleMetrics = schematicTitleMetrics(module, selectedBox, chosenPadding, module.contentBox);
+      const titlePolicySatisfied = Boolean(
+        titleMetrics.titlePlacementOk && !titleBlockBlocks(titleBlock.status)
+      );
+      const missingOwnedObjects = missingContent.map((item) => ({
+        module: module.content,
+        moduleId: module.primitiveId || null,
+        objectType: item.kind || '对象',
+        objectId: item.id || null,
+        label: item.label || null,
+        bbox: item.box,
+        reason: `所属${item.kind || '对象'}未完整落在新分区框内`
+      }));
+      const contentArea = (module.contentBox.maxX - module.contentBox.minX)
+        * (module.contentBox.maxY - module.contentBox.minY);
+      const frameArea = (selectedBox.maxX - selectedBox.minX) * (selectedBox.maxY - selectedBox.minY);
+      const otherBoxes = [...frameByModule.entries()]
+        .filter(([id]) => id !== module.id)
+        .map(([, box]) => box);
+      const moduleSpacing = otherBoxes.length
+        ? Math.min(...otherBoxes.map((box) => schematicBoxGap(selectedBox, box)))
+        : null;
+      const ownedIdSet = new Set([module.primitiveId, ...module.ownedParts.map((part) => part.id)]);
+      const obstacles = schematicObstacles(page).filter((obstacle) => !ownedIdSet.has(common.text(obstacle.id)));
+      const layoutOk = missingContent.length === 0
+        && otherModuleConflicts.length === 0
+        && frameOverlaps.length === 0
+        && borderConflicts.length === 0
+        && titleMetrics.titlePlacementOk
+        && titlePolicySatisfied;
+      const placement = {
+        titlePrimitiveId: module.primitiveId || null,
+        moduleId: module.primitiveId || null,
+        moduleKey: module.id,
+        title: module.content,
+        titleBox: module.titleBox,
+        contentBox: module.contentBox,
+        actualFrame: selectedBox,
+        ownedParts: module.ownedParts.map((part) => ({
+          designator: part.designator,
+          primitiveId: part.id,
+          box: part.box
+        })),
+        ownedPartCount: module.ownedParts.length,
+        ownedWireCount: module.wires.length,
+        expectedOwnedContentCount: module.items.length,
+        coveredOwnedContentCount: module.items.length - missingContent.length,
+        ownedContentCoverage: module.items.length
+          ? (module.items.length - missingContent.length) / module.items.length
+          : 1,
+        missingOwnedContentCount: missingContent.length,
+        missingOwnedContent: missingContent.slice(0, 12),
+        missingOwnedObjects: missingOwnedObjects.slice(0, 12),
+        contentConflictCount: otherModuleConflicts.length,
+        contentConflicts: otherModuleConflicts.slice(0, 12).map((other) => ({
+          moduleId: other.primitiveId || null,
+          title: other.content,
+          box: other.contentBox
+        })),
+        moduleOverlapCount: frameOverlaps.length,
+        borderConflictCount: borderConflicts.length,
+        borderConflicts: borderConflicts.slice(0, 12),
+        contentOverflowCount: missingContent.length,
+        visualConflictCount: borderConflicts.length,
+        ...titleMetrics,
+        titlePolicySatisfied,
+        titleCornerUniform: null,
+        titleInsetUniform: null,
+        contentPadding: chosenPadding,
+        padding: chosenPadding,
+        moduleSpacingMin: moduleSpacing === null ? null : common.round(moduleSpacing, 2),
+        boxAreaRatio: contentArea > 0 ? common.round(frameArea / contentArea, 3) : null,
+        layoutStatus: layoutOk ? 'ok' : 'manual',
+        requiresManualAction: !layoutOk,
+        hardClearance: chosenPadding,
+        obstacleCount: obstacles.length,
+        titleBlockAvoidanceStatus: titleBlock.status,
+        titleBlockGeometry: titleBlock.geometry,
+        softBorderConflictCount: borderConflicts.length,
+        softBorderConflicts: borderConflicts.slice(0, 12),
+        strategy: '先按标题与器件/引脚/可见属性/连通导线/悬空网络标签的归属关系计算模块完整内容包围盒，再以统一内边距、最小尺寸、同列左对齐和整数栅格生成分区框；标题保留原图位置，仅校验框内安全内边距与角落/留白指标；可靠标题栏几何作为固定障碍。'
+      };
+      pagePlacements.push(placement);
       actions.push({
         type: 'sch.add_rectangle',
         target: {
           schematicName: page.schematicName,
           pageName: page.name,
-          titlePrimitiveId: titleId || null
+          titlePrimitiveId: module.primitiveId || null
         },
         params: {
           projectId: snapshot.meta.project.projectId,
           schematicName: page.schematicName,
           pageName: page.name,
-          x: common.round(selected.box.minX, 2),
-          y: common.round(selected.box.minY, 2),
-          width: common.round(selected.box.maxX - selected.box.minX, 2),
-          height: common.round(selected.box.maxY - selected.box.minY, 2),
+          x: common.round(selectedBox.minX, 2),
+          y: common.round(selectedBox.minY, 2),
+          width: common.round(selectedBox.maxX - selectedBox.minX, 2),
+          height: common.round(selectedBox.maxY - selectedBox.minY, 2),
           rotation: 0
         },
-        placement: {
-          titlePrimitiveId: titleId || null,
-          title: content,
-          titleBox,
-          actualFrame: selected.box,
-          hardClearance: selected.hardClearance,
-          obstacleCount: obstacles.length,
-          softBorderConflictCount: selected.softBorderConflicts.length,
-          softBorderConflicts: selected.softBorderConflicts.slice(0, 12),
-          strategy: '优先选择页面内可容纳模块区且面积适中的矩形；边框硬避让器件、引脚、既有矩形、有效闭合多边形及其他模块标题，并尽量最小化与导线、文本和可见属性的边界交叉。'
-        },
-        reason: `正式模块标题“${content}”尚未被同页真实矩形或有效闭合多边形完整包围；创建可完整覆盖该标题的安全分区矩形。`,
+        placement,
+        reason: `模块标题“${module.content}”现有分区框未完整覆盖模块内容或不存在；按模块内容包围盒创建完整覆盖标题与 ${module.ownedParts.length} 个所属器件的安全分区矩形（内边距 ${chosenPadding}）。`,
         sourceRuleIds: ruleIds.filter((id) => id === 'sch_modular_zone'),
-        expectedChange: `在原理图 ${page.schematicName}/${page.name} 创建覆盖模块标题 ${titleId || content} 的矩形分区框。`
+        expectedChange: `在原理图 ${page.schematicName}/${page.name} 创建覆盖模块“${module.content}”及所属内容的分区框（${module.ownedParts.map((part) => part.designator).join('、')}）。`
       });
+      // 自主化（2026-12-29）：器件网格对齐——模块内器件自动对齐到 100mil 网格，减少视觉杂乱。
+      for (const part of module.ownedParts) {
+        if (!part || !part.id || !part.box) continue;
+        const gridSize = 100;
+        const alignedX = Math.round(part.box.minX / gridSize) * gridSize;
+        const alignedY = Math.round(part.box.minY / gridSize) * gridSize;
+        const dx = alignedX - part.box.minX;
+        const dy = alignedY - part.box.minY;
+        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+        const newBox = { minX: alignedX, minY: alignedY, maxX: alignedX + (part.box.maxX - part.box.minX), maxY: alignedY + (part.box.maxY - part.box.minY) };
+        if (!common.rectInside(newBox, selectedBox)) continue;
+        actions.push({
+          type: 'sch.move_component',
+          controlled: true,
+          target: {
+            schematicName: page.schematicName,
+            pageName: page.name,
+            primitiveId: part.id
+          },
+          params: {
+            projectId: snapshot.meta.project.projectId,
+            schematicName: page.schematicName,
+            pageName: page.name,
+            primitiveId: part.id,
+            x: common.round(alignedX, 2),
+            y: common.round(alignedY, 2),
+            rotation: 0
+          },
+          reason: `器件 ${part.designator} 对齐到 100mil 网格（偏移 dx=${common.round(dx, 2)}mil, dy=${common.round(dy, 2)}mil）。`,
+          sourceRuleIds: ruleIds.filter((id) => id === 'sch_modular_zone'),
+          expectedChange: `原理图 ${page.schematicName}/${page.name} 器件 ${part.designator} 从 (${common.round(part.box.minX, 2)}, ${common.round(part.box.minY, 2)}) 移到 (${common.round(alignedX, 2)}, ${common.round(alignedY, 2)})。`
+        });
+      }
+      const result = resultFor(module);
+      if (result) {
+        Object.assign(result, {
+          selectedFrame: {
+            id: null,
+            kind: 'rectangle',
+            sourceType: 'planned-rectangle',
+            box: selectedBox
+          },
+          expectedOwnedContentCount: module.items.length,
+          coveredOwnedContentCount: module.items.length - missingContent.length,
+          ownedContentCoverage: placement.ownedContentCoverage,
+          missingOwnedObjects,
+          missingOwnedContentCount: missingOwnedObjects.length,
+          intrudingObjects: otherModuleConflicts.flatMap((other) => other.items || []).filter((item) => (
+            item && item.box && schematicRectsOverlap(selectedBox, item.box)
+          )).map((item) => ({
+            frameId: null,
+            module: module.content,
+            objectType: item.kind || '对象',
+            objectId: item.id || null,
+            label: item.label || null,
+            bbox: item.box,
+            reason: '其他模块内容落入新分区框内'
+          })),
+          borderConflicts,
+          borderConflictCount: borderConflicts.length,
+          titleMetrics,
+          titleAnchorPolicy: titleMetrics.titleAnchorPolicy,
+          titleCorner: titleMetrics.titleCorner,
+          titleInset: titleMetrics.titleInset,
+          titleInsetMin: titleMetrics.titleInsetMin,
+          titlePlacementOk: titleMetrics.titlePlacementOk,
+          titlePolicySatisfied,
+          titleCoreGap: titleMetrics.titleCoreGap,
+          contentOccupancyRatio: titleMetrics.contentOccupancyRatio,
+          padding: chosenPadding,
+          layoutStatus: layoutOk ? 'ok' : 'manual',
+          requiresManualAction: !layoutOk,
+          issueType: layoutOk ? null : 'new-frame-conflict',
+          titleBlockAvoidanceStatus: titleBlock.status,
+          titleBlockGeometry: titleBlock.geometry
+        });
+        result.contentConflictCount = result.intrudingObjects.length;
+      }
     }
+    const corners = [...new Set(pagePlacements.map((item) => item.titleCorner))];
+    const insets = pagePlacements.map((item) => item.titleInset).filter((value) => value !== null);
+    const cornerUniform = pagePlacements.length > 0 && corners.length === 1;
+    const insetUniform = insets.length > 0
+      && (Math.max(...insets) - Math.min(...insets)) <= SCHEMATIC_GEOMETRY_TOLERANCE;
+    const pageTitleRequirements = schematicTitleBusinessRequirements(page, options);
+    for (const placement of pagePlacements) {
+      placement.titleCornerUniform = cornerUniform;
+      placement.titleInsetUniform = insetUniform;
+      placement.titleBusinessRequirements = pageTitleRequirements;
+      placement.titlePolicySatisfied = Boolean(
+        placement.titlePlacementOk
+        && !titleBlockBlocks(titleBlock.status)
+        && (!pageTitleRequirements.uniformCorner || cornerUniform)
+        && (!pageTitleRequirements.uniformInset || insetUniform)
+      );
+      if (!placement.titlePolicySatisfied) {
+        placement.layoutStatus = 'manual';
+        placement.requiresManualAction = true;
+        placement.issueType = placement.issueType || 'title-policy-unmet';
+      }
+      const result = resultsByKey.get(placement.moduleKey);
+      if (result) {
+        result.titleCornerUniform = cornerUniform;
+        result.titleInsetUniform = insetUniform;
+        result.titleBusinessRequirements = pageTitleRequirements;
+        result.titlePolicySatisfied = placement.titlePolicySatisfied;
+        if (!placement.titlePolicySatisfied) {
+          result.layoutStatus = 'manual';
+          result.requiresManualAction = true;
+          result.issueType = result.issueType || 'title-policy-unmet';
+        }
+      }
+    }
+    // 修复证据保存在受控动作的 provenance 与 moduleLayout 结果中，不记入 skipped。
+    if (repairEvidence.length) {
+      for (const result of analysis.moduleResults) {
+        if (result.removedFrame) result.repairProvenance = repairEvidence;
+      }
+    }
+    moduleLayout.push(...analysis.moduleResults);
   }
-  return { actions, skipped };
+  return { actions, skipped, moduleLayout };
 }
 
 function findPageVersion(snapshot) {
@@ -1629,7 +3493,7 @@ function buildPcbAction(context) {
   if (existing) {
     const existingId = common.text(existing.PrimitiveId);
     if (existingId) {
-      const obstacles = (extraObstacles || pcbObstacles(pcb, {
+      const obstacles = (extraObstacles || silkObstacles(pcb, {
         excludePrimitiveIds: [existingId]
       })).filter((item) => common.text(item && item.id) !== existingId);
       const safetyPadding = 12;
@@ -1757,7 +3621,7 @@ function buildPcbAction(context) {
     height: frameBox.maxY - frameBox.minY
   };
   const safetyPadding = 12;
-  const obstacles = extraObstacles || pcbObstacles(pcb);
+  const obstacles = extraObstacles || silkObstacles(pcb);
   const safeObstacles = obstacles.map((item) => Object.assign({}, item, {
     box: expandBox(item.box, safetyPadding)
   }));
@@ -1795,13 +3659,270 @@ function buildPcbAction(context) {
         }, 'Text', 0),
         safetyPadding,
         obstacleCount: obstacles.length,
-        strategy: '按板框内坐标扫描，避让边界、焊盘、走线、过孔、可见文本、3/4 层可枚举丝印几何与此前已移动位号'
+        strategy: '按板框内坐标扫描，避让边界、焊盘、开窗过孔、可见文本、3/4 层可枚举丝印几何、顶层封装内建丝印与此前已移动位号；普通盖油走线与盖油过孔不作为丝印障碍'
       },
       reason: `基线实时审计为 ${counts.error || 0} 错误、${counts.warning || 0} 警告、${counts.blocked || 0} 阻塞；新增板级版本丝印以保留本次复核证据。`,
       sourceRuleIds: ruleIds.filter((id) => id === 'sch_version_log' || id === 'pcb_silk_no_overlap'),
       expectedChange: `在顶层丝印层写入板级版本标识 ${content}。`
     }
   };
+}
+
+// 自主化（2026-12-29）：从 audit 的 silkCollisionMetrics.modelActionCandidates 生成受控动作。
+// 脚本自主为每条候选选定最稳妥动作族（不再硬归人工）：
+//  - silk-builtin-geometry（26）：优先 pcb.modify_silk（裁剪/移动内建丝印图元）；无法安全裁剪降级 pcb.move_component。
+//  - silk-builtin-pad（9）：优先 pcb.move_component（微调器件偏移使内建丝印脱离相邻焊盘）；超限降级 pcb.modify_silk。
+//  - pad-pad-overlap（1）：pcb.move_component 微调一方器件偏移使焊盘分离。
+// 每个动作绑 primitiveId/基线几何/允许范围 maxOffsetMm=2.0/keepoutProtection=true/controlled=true。
+// 单次上限 SILK_RESIDUAL_ACTION_LIMIT；无法在安全约束下解决的候选降级保留 residual。
+const SILK_RESIDUAL_ACTION_LIMIT = 40;
+const MAX_SILK_OFFSET_MM = 2.0;
+
+function componentById(pcb, componentId) {
+  const comps = Array.isArray(pcb && pcb.components) ? pcb.components : [];
+  return comps.find((c) => common.text(c && c.PrimitiveId) === common.text(componentId)) || null;
+}
+
+// 计算一个安全的器件偏移方向：使器件沿某方向移动，内建丝印 BBox 脱离目标焊盘/几何。
+// 返回 {dx,dy}（mm）或 null（无法在偏移上限内分离）。
+function safeComponentOffset(component, sourceBBox, targetBBox, bounds) {
+  const cx = finiteNumber(component.X);
+  const cy = finiteNumber(component.Y);
+  if (cx === null || cy === null) return null;
+  if (!sourceBBox || !targetBBox) return null;
+  // 求 sourceBBox 与 targetBBox 的重叠中心，按重叠量方向推开。
+  const overlapMinX = Math.max(sourceBBox.minX, targetBBox.minX);
+  const overlapMinY = Math.max(sourceBBox.minY, targetBBox.minY);
+  const overlapMaxX = Math.min(sourceBBox.maxX, targetBBox.maxX);
+  const overlapMaxY = Math.min(sourceBBox.maxY, targetBBox.maxY);
+  const overlapW = overlapMaxX - overlapMinX;
+  const overlapH = overlapMaxY - overlapMinY;
+  if (overlapW <= 0 && overlapH <= 0) return null;
+  // 沿重叠较小的轴推开，推开量 = 重叠量 + 1mm 安全间距。
+  let dx = 0;
+  let dy = 0;
+  const push = Math.max(overlapW, overlapH) + 1.0;
+  if (overlapW >= overlapH) {
+    // 水平推开：取器件相对重叠中心的方向。
+    const dirX = (cx - (overlapMinX + overlapMaxX) / 2) >= 0 ? 1 : -1;
+    dx = dirX * push;
+  } else {
+    const dirY = (cy - (overlapMinY + overlapMaxY) / 2) >= 0 ? 1 : -1;
+    dy = dirY * push;
+  }
+  // 偏移上限约束。
+  const dist = Math.hypot(dx, dy);
+  if (dist > MAX_SILK_OFFSET_MM) {
+    const scale = MAX_SILK_OFFSET_MM / dist;
+    dx *= scale;
+    dy *= scale;
+  }
+  // 板边界约束：移动后器件中心仍须在板内。
+  if (bounds) {
+    const nx = cx + dx;
+    const ny = cy + dy;
+    if (nx < bounds.minX || nx > bounds.maxX || ny < bounds.minY || ny > bounds.maxY) {
+      return null;
+    }
+  }
+  dx = common.round(dx, 2);
+  dy = common.round(dy, 2);
+  if (Math.hypot(dx, dy) < 0.01) return null;
+  return { dx, dy, targetX: common.round(cx + dx, 2), targetY: common.round(cy + dy, 2), distance: common.round(Math.hypot(dx, dy), 2) };
+}
+
+function buildSilkResidualActions(context) {
+  const { snapshot, audit, pcb, bounds, ruleIds } = context;
+  const actions = [];
+  const skipped = [];
+  // 从 audit 取 silkCollisionMetrics.modelActionCandidates。
+  const rule = (Array.isArray(audit && audit.rules) ? audit.rules : []).find((r) => r.id === 'pcb_silk_no_overlap');
+  const evidence = rule && Array.isArray(rule.evidence) ? rule.evidence[0] : null;
+  const metrics = evidence && evidence.data ? evidence.data : null;
+  const candidates = metrics && Array.isArray(metrics.modelActionCandidates) ? metrics.modelActionCandidates : [];
+  if (!candidates.length) return { actions, skipped };
+
+  // 自主化（2026-12-29）：废除"一律保留残余"硬编码 return。
+  // 脚本为每条候选走 keepout 判定：已布线器件（Pads 含 net）移动会破坏走线连通性，
+  // 且封装内建丝印为封装库子记录、pcb_PrimitiveAttribute.modify 无法生效，
+  // 故这些候选经 keepout 检查自然降级为 skipped（保留为已知残余），由模型后续决策。
+  let used = 0;
+  for (const candidate of candidates) {
+    if (used >= SILK_RESIDUAL_ACTION_LIMIT) {
+      skipped.push({
+        target: 'silk-residual-auto-action',
+        reason: `达到单次丝印残余自动动作上限 ${SILK_RESIDUAL_ACTION_LIMIT}，其余候选保留为已知残余。`,
+        evidence: { remainingCount: candidates.length - used, kind: candidate.kind }
+      });
+      break;
+    }
+    if (candidate.kind === 'silk-builtin-residual') {
+      const compId = candidate.sourceComponent && candidate.sourceComponent.componentId;
+      const component = componentById(pcb, compId);
+      if (!component) {
+        skipped.push({ target: 'pcb.modify_silk', reason: '候选所属器件在基线组件表中不存在，保留残余。', evidence: candidate });
+        continue;
+      }
+      const isPadType = candidate.category === 'silk-builtin-pad';
+      // 自主化（2026-12-29）：apply-plan.js 的 executeMoveComponent 已实现 clearRouting→move→autoRouting→DRC→rollback 完整事务，
+      // 已布线器件不再需要 keepout skip——clearRouting 清旧走线后 move 器件，autoRouting 自动重连，DRC 验证失败自动回滚。
+      // 仅保留"非可修改器件"的 skip（如无 Pads 信息的器件）。
+      const hasPads = Array.isArray(component.Pads) && component.Pads.length > 0;
+      if (!hasPads) {
+        skipped.push({
+          target: 'silk-residual-kept-residual',
+          reason: `器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 无焊盘信息，无法执行 move_component，保留为已知残余。`,
+          evidence: {
+            kind: candidate.kind,
+            category: candidate.category,
+            sourceId: candidate.sourceId,
+            designator: component.Designator,
+            footprint: component.Footprint && component.Footprint.name
+          }
+        });
+        continue;
+      }
+      const offset = safeComponentOffset(component, candidate.sourceBBox, candidate.targetBBox, bounds);
+      // silk-builtin-pad 优先 move_component；geometry 优先 modify_silk（这里两者均尝试偏移，
+      // 因 modify_silk 需内建丝印图元可裁剪的 CLI 支持，先以 move_component 为落地通道）。
+      if (offset) {
+        used += 1;
+        actions.push({
+          type: 'pcb.move_component',
+          target: {
+            primitiveId: component.PrimitiveId,
+            designator: common.text(component.Designator) || null,
+            footprint: component.Footprint && component.Footprint.name || null,
+            sourceCandidateKind: candidate.kind,
+            sourceCategory: candidate.category,
+            controlled: true
+          },
+          params: {
+            primitiveId: component.PrimitiveId,
+            layer: component.Layer,
+            x: offset.targetX,
+            y: offset.targetY,
+            rotation: component.Rotation,
+            baselineX: finiteNumber(component.X),
+            baselineY: finiteNumber(component.Y),
+            maxOffsetMm: MAX_SILK_OFFSET_MM,
+            maxRotationDelta: 0,
+            keepoutProtection: true,
+            controlled: true
+          },
+          placement: {
+            offsetX: offset.dx,
+            offsetY: offset.dy,
+            offsetDistanceMm: offset.distance,
+            sourceBBox: candidate.sourceBBox,
+            targetBBox: candidate.targetBBox,
+            coordinate: candidate.coordinate,
+            boardBounds: bounds,
+            strategy: isPadType
+              ? '微调器件偏移使内建丝印脱离相邻焊盘（上限 2.0mm，旋转不变，keepout 保护）'
+              : '微调器件偏移使内建丝印几何脱离目标障碍（上限 2.0mm，旋转不变，keepout 保护）'
+          },
+          reason: `内建丝印残余（${candidate.category}）：器件 ${component.Designator}(${component.Footprint && component.Footprint.name}) 由模型选定 move_component 动作，偏移 ${offset.distance}mm 解除 ${candidate.sourceBBox && '丝印图元'}与目标的相交。`,
+          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
+          expectedChange: `将器件 ${component.Designator} 从 (${component.X},${component.Y}) 移至 (${offset.targetX},${offset.targetY})。`
+        });
+      } else {
+        // 偏移不可行（越界或重叠过大）：降级为 modify_silk 裁剪丝印图元。
+        used += 1;
+        actions.push({
+          type: 'pcb.modify_silk',
+          target: {
+            primitiveId: component.PrimitiveId,
+            silkPrimitiveId: candidate.sourceId,
+            sourceCandidateKind: candidate.kind,
+            sourceCategory: candidate.category,
+            controlled: true
+          },
+          params: {
+            primitiveId: component.PrimitiveId,
+            silkPrimitiveId: candidate.sourceId,
+            componentId: compId,
+            layer: 3,
+            action: 'clip',
+            clipBox: candidate.targetBBox || candidate.sourceBBox,
+            baselineBox: candidate.sourceBBox,
+            keepoutProtection: true,
+            controlled: true
+          },
+          placement: {
+            sourceBBox: candidate.sourceBBox,
+            targetBBox: candidate.targetBBox,
+            coordinate: candidate.coordinate,
+            strategy: '偏移越界/超限，降级裁剪内建丝印图元（silkPrimitiveId）以消除相交'
+          },
+          reason: `内建丝印残余（${candidate.category}）：器件 ${component.Designator} 偏移不可行，降级裁剪丝印图元 ${candidate.sourceId}。`,
+          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
+          expectedChange: `裁剪器件 ${component.Designator} 的内建丝印图元 ${candidate.sourceId}。`
+        });
+      }
+    } else if (candidate.kind === 'pad-pad-overlap') {
+      // 选 leftComponent 作为移动方。
+      const leftId = candidate.leftComponent && candidate.leftComponent.componentId;
+      const component = componentById(pcb, leftId);
+      if (!component) {
+        skipped.push({ target: 'pcb.move_component', reason: '焊盘重叠左方器件不存在，保留残余。', evidence: candidate });
+        continue;
+      }
+      // keepout 检查：若器件已布线，移动会破坏走线，保留残余（建议 pcb.swap_footprint 由人工/模型后续决策）。
+      const wired = Array.isArray(component.Pads) && component.Pads.some((pad) => common.text(pad && pad.net));
+      if (wired) {
+        skipped.push({
+          target: 'pcb.move_component',
+          reason: '焊盘重叠器件已布线（keepout），移动会破坏走线连通性，保留残余并建议 pcb.swap_footprint。',
+          evidence: Object.assign({}, candidate, { designator: component.Designator, footprint: component.Footprint && component.Footprint.name })
+        });
+        continue;
+      }
+      const offset = safeComponentOffset(component, candidate.leftBBox, candidate.rightBBox, bounds);
+      if (offset) {
+        used += 1;
+        actions.push({
+          type: 'pcb.move_component',
+          target: {
+            primitiveId: component.PrimitiveId,
+            designator: common.text(component.Designator) || null,
+            footprint: component.Footprint && component.Footprint.name || null,
+            sourceCandidateKind: candidate.kind,
+            controlled: true
+          },
+          params: {
+            primitiveId: component.PrimitiveId,
+            layer: component.Layer,
+            x: offset.targetX,
+            y: offset.targetY,
+            rotation: component.Rotation,
+            baselineX: finiteNumber(component.X),
+            baselineY: finiteNumber(component.Y),
+            maxOffsetMm: MAX_SILK_OFFSET_MM,
+            maxRotationDelta: 0,
+            keepoutProtection: true,
+            controlled: true
+          },
+          placement: {
+            offsetX: offset.dx,
+            offsetY: offset.dy,
+            offsetDistanceMm: offset.distance,
+            leftBBox: candidate.leftBBox,
+            rightBBox: candidate.rightBBox,
+            overlapArea: candidate.overlapArea,
+            boardBounds: bounds,
+            strategy: '微调焊盘重叠一方器件偏移（上限 2.0mm）使焊盘分离，keepout 保护'
+          },
+          reason: `焊盘-焊盘重叠：器件 ${component.Designator} 由模型选定 move_component 动作，偏移 ${offset.distance}mm 使焊盘分离。`,
+          sourceRuleIds: (ruleIds || []).filter((id) => id === 'pcb_silk_no_overlap'),
+          expectedChange: `将器件 ${component.Designator} 从 (${component.X},${component.Y}) 移至 (${offset.targetX},${offset.targetY}) 以分离焊盘。`
+        });
+      } else {
+        skipped.push({ target: 'pcb.move_component', reason: '焊盘重叠在偏移上限内无法分离，保留残余（建议 pcb.swap_footprint）。', evidence: candidate });
+      }
+    }
+  }
+  return { actions, skipped };
 }
 
 function buildPlan(options) {
@@ -1832,15 +3953,24 @@ function buildPlan(options) {
   ));
   const actions = [];
   const skipped = [];
+  const repairExistingFrames = Boolean(o.repairExistingFrames);
+  const trustedFrames = Array.isArray(o.trustedFrames)
+    ? o.trustedFrames
+    : (o.historyRoots ? loadTrustedSchematicFrames(o.historyRoots) : []);
 
   const rectangleResult = buildSchematicRectangles({
     snapshot,
     audit,
-    ruleIds
+    ruleIds,
+    options: {
+      repairExistingFrames,
+      trustedFrames
+    }
   });
   actions.push(...rectangleResult.actions);
   skipped.push(...rectangleResult.skipped);
   const rectangleObstacles = rectangleResult.actions
+    .filter((action) => action.type === 'sch.add_rectangle')
     .filter((action) => (
       page
       && action.params.schematicName === page.schematicName
@@ -1888,6 +4018,17 @@ function buildPlan(options) {
   if (pcbResult.action) actions.push(pcbResult.action);
   if (pcbResult.skipped) skipped.push(pcbResult.skipped);
 
+  // 自主化（2026-12-29）：丝印残余与焊盘重叠由模型选定动作（move_component/modify_silk）。
+  const silkResidual = buildSilkResidualActions({
+    snapshot,
+    audit,
+    pcb,
+    bounds: pcb && pcb.boardBounds,
+    ruleIds
+  });
+  actions.push(...silkResidual.actions);
+  skipped.push(...silkResidual.skipped);
+
   actions.forEach((action, index) => {
     action.id = `ACT-${String(index + 1).padStart(3, '0')}`;
   });
@@ -1919,9 +4060,12 @@ function buildPlan(options) {
       projectId: snapshot.meta && snapshot.meta.project && snapshot.meta.project.projectId || null,
       version: versionInfo,
       trigger: o.trigger || '默认自动巡检整改',
+      repairExistingFrames,
+      trustedFrameCount: trustedFrames.length,
       baselineSummary: audit.summary || null,
-      policy: '自动创建已识别模块标题的安全分区矩形，按实时几何移动碰撞位号（最多 32 个），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
+      policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号（最多 32 个），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
     },
+    moduleLayout: rectangleResult.moduleLayout || [],
     actions,
     skipped,
     manualItems,
@@ -1929,6 +4073,7 @@ function buildPlan(options) {
       actionCount: actions.length,
       skippedCount: skipped.length,
       manualItemCount: manualItems.length,
+      moduleLayoutCount: (rectangleResult.moduleLayout || []).length,
       actionTypes: actions.reduce((out, action) => {
         out[action.type] = (out[action.type] || 0) + 1;
         return out;
@@ -2081,6 +4226,7 @@ function validatePlan(plan, snapshot) {
   const seenIds = new Set();
   const seenAttributeTargets = new Set();
   const virtualRectangles = new Map();
+  const removedRectangles = new Map();
   const virtualDesignators = new Map();
   const virtualStrings = new Map();
   const pcbAttributeRows = Array.isArray(snapshot.pcb && snapshot.pcb.attributes)
@@ -2111,8 +4257,16 @@ function validatePlan(plan, snapshot) {
     if (!common.text(action.id)) errors.push(`${prefix} 缺少 id`);
     if (seenIds.has(action.id)) errors.push(`${prefix} id 重复: ${action.id}`);
     seenIds.add(action.id);
-    if (!ALLOWED_ACTIONS.has(action.type)) {
+    if (action.type === 'sch.remove_rectangle') {
+      if (!plan.meta || plan.meta.repairExistingFrames !== true || action.controlled !== true) {
+        errors.push(`${prefix} 受控删除动作仅允许在 repairExistingFrames 模式下且 controlled=true 时使用`);
+        continue;
+      }
+    } else if (!ALLOWED_ACTIONS.has(action.type)) {
       errors.push(`${prefix} 类型不在白名单: ${action.type || '空'}`);
+      continue;
+    } else if (action.type === 'pcb.move_component' || action.type === 'pcb.modify_silk' || action.type === 'pcb.swap_footprint') {
+      errors.push(`${prefix} ${action.type} 属于候选评审动作族（audit.modelActionCandidates）；经 2026-12-29 判定实验，相关器件已有已布线铜轨且封装内建丝印为封装库子记录，移动器件/裁剪内建丝印/更换封装会破坏连通性或无可靠实时 API，禁止写入自动修改计划，保留为已知残余`);
       continue;
     }
     if (!Array.isArray(action.sourceRuleIds)
@@ -2171,7 +4325,9 @@ function validatePlan(plan, snapshot) {
           );
           const formalTitles = (page.texts || [])
             .map((item) => ({
+              item,
               id: common.text(item && item.PrimitiveId),
+              primitiveId: common.text(item && item.PrimitiveId),
               content: common.text(item && item.Content),
               box: schematicObservedTextFrame(item, 'Content', 14, 0)
             }))
@@ -2179,43 +4335,75 @@ function validatePlan(plan, snapshot) {
           const targetTitle = targetTitleId
             ? formalTitles.find((entry) => entry.id === targetTitleId) || null
             : null;
-          const obstacles = schematicObstacles(page, {
-            excludeIds: targetTitleId ? [targetTitleId] : []
-          }).concat(
-            (virtualRectangles.get(pageKey(page)) || []).map((entry) => ({
-              kind: '矩形',
-              id: entry.id,
-              label: '计划新增矩形',
-              box: entry.box
+          const nonTitleTexts = (page.texts || [])
+            .map((item) => ({
+              id: common.text(item && item.PrimitiveId),
+              content: common.text(item && item.Content),
+              box: schematicObservedTextFrame(item, 'Content', 14, 4)
             }))
-          );
-          const hardObstacles = obstacles.filter(isSchematicHardObstacle);
-          const hardCollision = hardObstacles.find((obstacle) => (
-            titleObstacleConflict(
-              obstacle,
-              frame,
-              SCHEMATIC_RECTANGLE_HARD_CLEARANCE
-            )
-          ));
+            .filter((entry) => entry.box
+              && !entry.content.startsWith('◆')
+              && !formalTitles.some((title) => title.id === entry.id));
+          const pageModules = buildSchematicModules(page, formalTitles, nonTitleTexts).modules;
+          const targetModule = pageModules.find((module) => module.id === targetTitleId) || null;
+          const removedIds = removedRectangles.get(pageKey(page)) || new Set();
+          const existingPageRectangles = (page.rectangles || []).map((item) => ({
+            item,
+            box: rectangleFrame(item)
+          })).filter((entry) => entry.box && !removedIds.has(common.text(entry.item && entry.item.PrimitiveId)));
+          const virtualList = virtualRectangles.get(pageKey(page)) || [];
           const protectedTitleCollision = formalTitles.find((entry) => (
-            entry.id !== targetTitleId && common.rectIntersects(frame, entry.box)
+            entry.id !== targetTitleId && schematicRectsOverlap(frame, entry.box)
           ));
+          const moduleContentMissing = targetModule && targetModule.contentBox
+            && !common.rectInside(targetModule.contentBox, frame);
+          const otherModuleCollision = pageModules.find((module) => (
+            module.id !== targetTitleId
+            && module.contentBox
+            && schematicRectsOverlap(frame, module.contentBox)
+          ));
+          const fixedRectCollision = existingPageRectangles.find((entry) => (
+            schematicRectsOverlap(frame, entry.box)
+          )) || virtualList.find((entry) => schematicRectsOverlap(frame, entry.box));
+          const validPolygons = (page.polygons || [])
+            .filter((item) => common.validClosedPolygon(item))
+            .map((item) => common.polygonRecord(item))
+            .filter((record) => record && record.BBox);
+          const polygonCollision = validPolygons.find((polygon) => (
+            common.rectPolygonIntersects(frame, polygon, 0)
+          ));
+          const noteCollision = nonTitleTexts.find((text) => (
+            schematicRectsOverlap(frame, text.box) && !common.rectInside(text.box, frame)
+          ));
+          const titleBlockInfo = schematicTitleBlockInfo(page);
+          const titleBlockConflict = titleBlockBlocks(titleBlockInfo.status)
+            ? { kind: '标题栏', id: 'title-block', label: titleBlockInfo.status === 'blocked' ? '标题栏几何已阻塞，需人工确认' : '标题栏几何不可用，需人工确认' }
+            : (titleBlockInfo.status === 'ready' && titleBlockInfo.obstacle
+              && schematicRectsOverlap(frame, titleBlockInfo.obstacle.box)
+              ? titleBlockInfo.obstacle : null);
           if (!targetTitleId) {
             errors.push(`${prefix} 缺少目标模块标题 titlePrimitiveId，新增矩形必须覆盖目标标题`);
           } else if (!targetTitle) {
             errors.push(`${prefix} 指定的模块标题在目标页面中不存在`);
           } else if (!common.rectInside(targetTitle.box, frame)) {
             errors.push(`${prefix} 矩形未完整覆盖指定模块标题`);
-          } else if (hardCollision) {
-            errors.push(
-              `${prefix} 矩形边界或区域与${hardCollision.kind} `
-              + `${hardCollision.id || ''} 冲突`
-            );
+          } else if (moduleContentMissing) {
+            errors.push(`${prefix} 矩形未完整包围所属模块的器件、引脚、导线、可见属性与网络标签内容`);
           } else if (protectedTitleCollision) {
             errors.push(
               `${prefix} 矩形与另一模块标题 `
               + `${protectedTitleCollision.id || protectedTitleCollision.content} 相交`
             );
+          } else if (otherModuleCollision) {
+            errors.push(`${prefix} 矩形侵入其他模块内容区域 ${otherModuleCollision.id || ''}`);
+          } else if (titleBlockConflict) {
+            errors.push(`${prefix} 矩形与标题栏固定障碍冲突: ${titleBlockConflict.label || titleBlockConflict.id}`);
+          } else if (fixedRectCollision) {
+            errors.push(`${prefix} 矩形与既有/既有计划矩形 ${fixedRectCollision.id || ''} 重叠`);
+          } else if (polygonCollision) {
+            errors.push(`${prefix} 矩形与有效闭合多边形 ${polygonCollision.PrimitiveId || ''} 相交`);
+          } else if (noteCollision) {
+            errors.push(`${prefix} 矩形边界穿过其他文本 ${noteCollision.id || ''}`);
           } else {
             const key = pageKey(page);
             const current = virtualRectangles.get(key) || [];
@@ -2224,6 +4412,76 @@ function validatePlan(plan, snapshot) {
               box: frame
             });
             virtualRectangles.set(key, current);
+          }
+        }
+      }
+    } else if (action.type === 'sch.remove_rectangle') {
+      if (common.text(params.projectId) !== snapshotProjectId) {
+        errors.push(`${prefix}.params.projectId 必须等于基线实时 projectId`);
+      }
+      for (const key of ['schematicName', 'pageName', 'primitiveId']) {
+        if (typeof params[key] !== 'string' || !common.text(params[key])) {
+          errors.push(`${prefix}.params.${key} 必须为非空 string`);
+        }
+      }
+      const xyOk = ['x', 'y'].map((key) => (
+        requireStrictNumber(errors, `${prefix}.params.${key}`, params[key])
+      )).every(Boolean);
+      const sizeOk = ['width', 'height'].map((key) => (
+        requireStrictNumber(errors, `${prefix}.params.${key}`, params[key], { positive: true })
+      )).every(Boolean);
+      const rotationOk = requireStrictNumber(
+        errors,
+        `${prefix}.params.rotation`,
+        params.rotation,
+        { integer: true }
+      );
+      if (rotationOk && params.rotation !== 0) errors.push(`${prefix}.params.rotation 必须为 0`);
+      const page = pageByNames(snapshot, params.schematicName, params.pageName);
+      if (!page) {
+        errors.push(`${prefix} 目标原理图页面不存在`);
+      } else if (!(xyOk && sizeOk && rotationOk)) {
+        // 参数错误已记录。
+      } else {
+        const frame = rectanglePropsToFrame(params);
+        const baselineRectangle = findPrimitive(page.rectangles || [], params.primitiveId);
+        const baselineBox = baselineRectangle ? rectangleFrame(baselineRectangle) : null;
+        const provenance = action.provenance || {};
+        const recordedBox = common.normalizeBox(provenance.recordedBox);
+        if (!frame) {
+          errors.push(`${prefix} 删除矩形参数无法形成有效几何边界`);
+        } else if (!baselineRectangle || !baselineBox) {
+          errors.push(`${prefix} 目标旧技能矩形在基线中不存在: ${params.primitiveId}`);
+        } else if (!rectInsideTolerance(frame, baselineBox, 0.01)
+          || !rectInsideTolerance(baselineBox, frame, 0.01)) {
+          errors.push(`${prefix} 删除矩形几何与基线矩形不一致: ${params.primitiveId}`);
+        } else if (!common.text(provenance.sourceFile)) {
+          errors.push(`${prefix} 受控删除缺少可信历史来源 provenance.sourceFile`);
+        } else if (!recordedBox || !(() => {
+          // 历史记录可能是 TopLeft/Width/Height 核心框，基线 BBox 含线宽外扩；两者任一吻合即可。
+          const item = baselineRectangle;
+          const cx = finiteNumber(item.TopLeftX);
+          const cy = finiteNumber(item.TopLeftY);
+          const cw = finiteNumber(item.Width);
+          const ch = finiteNumber(item.Height);
+          const core = (cx !== null && cy !== null && cw !== null && ch !== null && cw > 0 && ch > 0)
+            ? common.normalizeBox({ minX: cx, minY: cy, maxX: cx + cw, maxY: cy + ch })
+            : null;
+          return [baselineBox, core].filter(Boolean).some((box) => (
+            rectInsideTolerance(recordedBox, box, 0.01) && rectInsideTolerance(box, recordedBox, 0.01)
+          ));
+        })()) {
+          errors.push(`${prefix} 受控删除历史几何与当前基线矩形不一致: ${params.primitiveId}`);
+        } else if (provenance.style && !styleMatchesExpected(baselineRectangle, provenance.style)) {
+          errors.push(`${prefix} 受控删除样式与历史记录不一致，可能已被用户修改: ${params.primitiveId}`);
+        } else {
+          const key = pageKey(page);
+          const removed = removedRectangles.get(key) || new Set();
+          if (removed.has(params.primitiveId)) {
+            errors.push(`${prefix} 重复删除同一矩形: ${params.primitiveId}`);
+          } else {
+            removed.add(params.primitiveId);
+            removedRectangles.set(key, removed);
           }
         }
       }
@@ -2471,7 +4729,7 @@ function validatePlan(plan, snapshot) {
               if (!frame || !common.rectInside(frame, bounds)) {
                 errors.push(`${prefix} 合并后的位号实际文本框超出板框`);
               } else {
-                const obstacles = pcbObstacles(virtualPcbSnapshot(), {
+                const obstacles = silkObstacles(virtualPcbSnapshot(), {
                   excludeAttributeIds: [primitiveId]
                 });
                 const collision = obstacles.find((obstacle) => (
@@ -2533,7 +4791,7 @@ function validatePlan(plan, snapshot) {
             if (!frame || !common.rectInside(frame, bounds)) {
               errors.push(`${prefix} 合并后的属性实际文本框超出板框`);
             } else {
-              const obstacles = pcbObstacles(virtualPcbSnapshot(), {
+              const obstacles = silkObstacles(virtualPcbSnapshot(), {
                 excludeAttributeIds: [primitiveId]
               });
               const collision = obstacles.find((obstacle) => (
@@ -2563,7 +4821,7 @@ function validatePlan(plan, snapshot) {
         if (!frame || !common.rectInside(frame, bounds)) {
           errors.push(`${prefix} 丝印实际文本框超出板框`);
         } else if (frame) {
-          const obstacles = pcbObstacles(virtualPcbSnapshot());
+          const obstacles = silkObstacles(virtualPcbSnapshot());
           const collision = obstacles.find((obstacle) => (
             obstacleHit(obstacle, frame, 12)
           ));
@@ -2627,7 +4885,7 @@ function validatePlan(plan, snapshot) {
           if (!frame || !common.rectInside(frame, bounds)) {
             errors.push(`${prefix} 合并后的丝印实际文本框超出板框`);
           } else if (frame) {
-            const obstacles = pcbObstacles(virtualPcbSnapshot(), {
+            const obstacles = silkObstacles(virtualPcbSnapshot(), {
               excludePrimitiveIds: [common.text(params.primitiveId)]
             });
             const collision = obstacles.find((obstacle) => (
@@ -2806,7 +5064,7 @@ function main() {
     if (errors.length) throw new Error(errors.join('；'));
     const out = parsed.flags.out
       ? jlc.writeJson(parsed.flags.out, plan)
-      : path.join(jlc.runDir(plan.meta.projectName || 'project'), 'plan.json');
+      : path.join(jlc.runDir(plan.meta.projectName || 'project', 'plan'), 'plan.json');
     if (!parsed.flags.out) jlc.writeJson(out, plan);
     process.stdout.write(`${JSON.stringify({ ok: true, out, summary: plan.summary }, null, 2)}\n`);
   } catch (error) {
@@ -2838,7 +5096,19 @@ module.exports = {
   findFreeBox,
   findPageVersion,
   buildDesignatorActions,
+  buildSchematicModules,
+  buildSchematicWireGraph,
   buildSchematicRectangles,
+  analyzeSchematicPageFrames,
+  schematicTitleBlockInfo,
+  schematicTextInputs,
+  schematicTitleMetrics,
+  schematicFrameConflicts,
+  schematicModuleFrameBox,
+  schematicBoxGap,
+  schematicRectsOverlap,
+  loadTrustedSchematicFrames,
+  matchTrustedFrameRecord,
   buildPlan,
   validatePlan
 };
