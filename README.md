@@ -18,7 +18,7 @@
 - **铺铜四通道判定**（2026-12-29 晚新增）：融合 `pours/poured/fills/regions` 实时采集与 `collectionStatus` 置信度，输出 `present/absent/unknown` 三态；仅四通道成功且确认空时才报告“确认无铺铜”，采集不完整一律 `unknown`，杜绝把“采不到”误报成“没有覆铜”。
 - **原理图模块框自动布局**（2026-12-29 自主化）：技能戳豁免+标签实测 BBox→padding 递减找无冲突尺寸→角部空重叠单边自动收缩→冲突时 8 方向平移避让→同列左对齐→垂直间距均匀化→模块内器件原点对齐 100mil 网格（原理图 1 坐标单位=10mil，网格=10 单位）。
 - **证据链**：修改前后设计文件指纹、动作日志、独立新会话回读（逐项核对动作与字段）、CLI 会话残留审计、结构化产物与 `result.json`；报告如实记录失败阶段与未取得项，DFM 等结果保留原始 `status` / `available` / `reason` 字段。
-- **安全边界**：修改前强制创建工程级备份（工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`）；任一动作、保存、回读、指纹或会话审计失败即停止后续修改并以非零退出码结束；仅关闭本 Skill 自建会话；支持 `--cli <lceda-pro.exe>` 显式指定 CLI，参数兼容 `--key value` 与 `--key=value`。
+- **安全边界**：修改前强制创建工程级备份（工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`）；普通动作、保存、回读、指纹或会话审计失败即停止后续修改并以非零退出码结束，唯独 `pcb.move_component`（含 `pcb.modify_silk` 降级路径）采用失败隔离——DRC 不过时自动回滚原位、记 `isolatedFailure`/`rolledBack`，不阻断同轮其他动作，整轮仍可 `ok=true`；仅关闭本 Skill 自建会话；支持 `--cli <lceda-pro.exe>` 显式指定 CLI，参数兼容 `--key value` 与 `--key=value`。
 
 ## 目录结构
 
@@ -64,7 +64,17 @@ jlc-eda-live/
 node scripts/run.js <工程.eprj3> --mode modify
 ```
 
-其他用法（只读巡检、自定义产物目录、应用外部计划）见 `SKILL.md`。
+其他用法（只读巡检、自定义产物目录、应用外部计划、`--silk-moves-per-run` 迭代节奏）见 `SKILL.md`。
+
+### 回归测试
+
+```powershell
+npm test
+# 或
+node test/test-title-block-geometry.cjs
+```
+
+当前套件 50 项，不依赖嘉立创 EDA CLI；其中 3 项真实快照回放用例读取本机 `D:\编程\tmp\e2e\...` 产物，文件缺失时自动跳过（不计失败）。
 
 ## 说明
 

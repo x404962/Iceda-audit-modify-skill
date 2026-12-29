@@ -2,6 +2,9 @@
   "name": "jlc-eda-live-skill",
   "private": true,
   "type": "commonjs",
+  "scripts": {
+    "test": "node test/test-title-block-geometry.cjs"
+  },
   "engines": {
     "node": ">=18"
   }
