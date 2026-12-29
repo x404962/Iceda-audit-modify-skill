@@ -1,0 +1,711 @@
+'use strict';
+
+// 标题栏几何受控解析、显式 BBox、校准启用、丝印/DRC 口径与旧框来源闭环回归测试。
+// 运行：node test/test-title-block-geometry.cjs
+// 不依赖嘉立创 EDA CLI；全部使用真实 .esch2 样本与派生夹具、隔离演练产物 JSON。
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const assert = require('assert');
+
+const tb = require('../scripts/title-block-geometry.js');
+const integrity = require('../scripts/project-integrity.js');
+const provenance = require('../scripts/old-frame-provenance.js');
+const builder = require('./fixtures/esch2-builder.cjs');
+
+const RESULTS_ROOT = 'D:\\编程\\tmp\\e2e\\drill-20261229';
+const AFTER_AUDIT = path.join(RESULTS_ROOT, 'out-modify', 'after-audit.json');
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    process.stdout.write(`PASS ${name}\n`);
+  } catch (error) {
+    failed += 1;
+    failures.push({ name, message: String(error && error.message || error) });
+    process.stdout.write(`FAIL ${name}: ${error && error.message || error}\n`);
+  }
+}
+
+function makeProject(projectRoot, pageText) {
+  const schDir = path.join(projectRoot, 'sch', 'Schematic1');
+  fs.mkdirSync(schDir, { recursive: true });
+  fs.writeFileSync(path.join(schDir, 'P1.esch2'), pageText);
+}
+
+function drillPage(overrides) {
+  return Object.assign({
+    name: 'P1',
+    uuid: '34aaa26477482f04',
+    schematicName: 'Schematic1',
+    parentSchematicUuid: '491625c02122c151',
+    showTitleBlock: true,
+    geometry: { minX: 0, minY: 0, maxX: 1170, maxY: 825, width: 1170, height: 825 }
+  }, overrides || {});
+}
+
+function sha256Text(text) {
+  const crypto = require('crypto');
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// 基于当前隔离项目 P1.esch2 实际源哈希构造的合法显式记录。
+function validExplicitRecord(sourceSha256, extra) {
+  return Object.assign({
+    schema: tb.EXPLICIT_TITLE_BLOCK_SCHEMA,
+    unit: 'mm',
+    projectId: '4dfc9dac871b4b4f7c76d47ae4060866aea96a1c848eb93e19d745bc5c5c7f72',
+    projectName: '555锂电呼吸灯',
+    schematicName: 'Schematic1',
+    pageName: 'P1',
+    pageKey: '34aaa26477482f04',
+    sourceFile: 'sch/Schematic1/P1.esch2',
+    sourceSha256,
+    pageBounds: { minX: 0, minY: 0, maxX: 1170, maxY: 825 },
+    titleBlockBox: { minX: 460, minY: 13, maxX: 1160, maxY: 193 },
+    method: 'rendered-title-block-outline',
+    coordinateBasis: '人工按真实渲染量测确认的标题栏外框',
+    confirmedBy: 'fixture-approver',
+    confirmedAt: '2026-12-29T15:00:00+08:00',
+    reason: '隔离副本演练夹具',
+    evidenceFile: 'evidence.md'
+  }, extra || {});
+}
+
+function writeEvidence(dir, content) {
+  fs.writeFileSync(path.join(dir, 'evidence.md'), content || '# 证据\n');
+}
+
+// ---------- 1. 解析器结构异常 ----------
+
+test('解析器：真实样本解析成功且首个记录为 DOCHEAD', () => {
+  const parsed = tb.parseEsch2RecordStream(builder.loadRealSample());
+  assert.strictEqual(parsed.ok, true);
+  assert.ok(parsed.recordCount > 1000);
+  assert.strictEqual(parsed.records[0].header.type, 'DOCHEAD');
+});
+
+test('解析器：截断文件 -> blocked 级失败（truncated-json/truncated-record）', () => {
+  const text = builder.loadRealSample();
+  const parsed = tb.parseEsch2RecordStream(text.slice(0, Math.floor(text.length / 2)));
+  assert.strictEqual(parsed.ok, false);
+  assert.ok(parsed.failureReasons.some((f) => /truncated/.test(f.code)), JSON.stringify(parsed.failureReasons[0]));
+});
+
+test('解析器：坏 JSON -> blocked', () => {
+  const parsed = tb.parseEsch2RecordStream('{"type":"DOCHEAD"}||{"a":}\n');
+  assert.strictEqual(parsed.ok, false);
+  assert.ok(parsed.failureReasons.some((f) => /json-syntax|unexpected-token|truncated/.test(f.code)));
+});
+
+test('解析器：空流 -> empty-stream 失败', () => {
+  const parsed = tb.parseEsch2RecordStream('');
+  assert.strictEqual(parsed.ok, false);
+  assert.ok(parsed.failureReasons.some((f) => f.code === 'empty-stream'));
+});
+
+test('解析器：重复记录 ID -> duplicate-record-id 失败', () => {
+  const dupId = '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE"}|\n{"type":"META","id":"m1"}||{"title":"P1"}|\n{"type":"META","id":"m1"}||{"title":"P2"}|\n';
+  const parsed = tb.parseEsch2RecordStream(dupId);
+  assert.strictEqual(parsed.ok, false);
+  assert.ok(parsed.failureReasons.some((f) => f.code === 'duplicate-record-id'), JSON.stringify(parsed.failureReasons));
+});
+
+test('解析器：文档内无记录 -> 结构失败（empty-document）', () => {
+  const text = '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE"}\n{"type":"DOCHEAD"}||{"docType":"FOOTPRINT"}\n';
+  const parsed = tb.parseEsch2RecordStream(text);
+  assert.strictEqual(parsed.ok, false);
+  assert.ok((parsed.failureReasons || []).length > 0);
+});
+
+// ---------- 2. 真实样本 + 旋转/镜像/缩放放置变体 ----------
+
+function classifyWithTempProject(pageText, overrides, ctxOverrides) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, pageText);
+  const page = drillPage(overrides);
+  const ctx = Object.assign({ projectRoot: dir, calibration: null }, ctxOverrides || {});
+  const result = tb.classifyPageTitleBlock(page, ctx);
+  return { result, dir, page };
+}
+
+test('真实样本：默认 manual，未校准候选展示歧义（2 候选落入页面但可靠=false）', () => {
+  const { result, dir } = classifyWithTempProject(builder.loadRealSample());
+  assert.strictEqual(result.status, 'manual');
+  assert.strictEqual(result.reliable, false);
+  assert.strictEqual(result.source, 'unresolved');
+  assert.ok((result.failureReasons || []).includes('template-uncalibrated'));
+  assert.ok(Array.isArray(result.candidateTitleBlockBoxes));
+  const inside = result.candidateTitleBlockBoxes.filter((c) => c.insidePage);
+  assert.ok(inside.length >= 2, `期望 >=2 个页面内候选，实际 ${inside.length}`);
+  // 候选歧义保留：不择优升级（4 个约定候选，其中 >=2 个落入页面）。
+  assert.strictEqual(result.candidateTitleBlockBoxes.length, 4, '未校准时必须保留全部 4 个约定候选');
+  assert.strictEqual(result.titleBlockBox, null, '未校准时不得输出确定 titleBlockBox');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('真实样本：页面源哈希与模板/组件定位完整记录在证据链', () => {
+  const { result, dir } = classifyWithTempProject(builder.loadRealSample());
+  assert.ok(result.pageIdentity && result.pageIdentity.sourceSha256, '缺少源 SHA-256');
+  assert.ok(/^[0-9a-f]{64}$/.test(result.pageIdentity.sourceSha256));
+  assert.strictEqual(result.pageIdentity.sourceFile, 'sch/Schematic1/P1.esch2');
+  assert.ok(result.template && result.template.documentUuid, '缺少模板文档 UUID');
+  assert.ok(result.placement && result.placement.componentUuid, '缺少放置组件 UUID');
+  assert.ok(result.evidenceDigest, '缺少 evidenceDigest');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('旋转 90° 放置变体：解析成功且保持 manual（不择优旋转方向）', () => {
+  const rotated = builder.variantByPlacement(builder.loadRealSample(), (body) => { body.rotation = 90; });
+  const parsed = tb.parseEsch2RecordStream(rotated);
+  assert.strictEqual(parsed.ok, true);
+  const { result, dir } = classifyWithTempProject(rotated);
+  assert.strictEqual(result.status, 'manual');
+  assert.strictEqual(result.reliable, false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('镜像放置变体：解析成功且保持 manual（镜像轴未登记）', () => {
+  const mirrored = builder.variantByPlacement(builder.loadRealSample(), (body) => { body.isMirror = true; });
+  const parsed = tb.parseEsch2RecordStream(mirrored);
+  assert.strictEqual(parsed.ok, true);
+  const { result, dir } = classifyWithTempProject(mirrored);
+  assert.strictEqual(result.status, 'manual');
+  assert.strictEqual(result.reliable, false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('放置缩放到页面外的变体：推导候选越界（outside-page 语义保留为候选而非 ready）', () => {
+  // 平移放置到页面右下角外，候选 BBox 应不落入页面。
+  const shifted = builder.variantByPlacement(builder.loadRealSample(), (body) => {
+    body.x = 1500; body.y = 1000;
+  });
+  const { result, dir } = classifyWithTempProject(shifted);
+  assert.strictEqual(result.status, 'manual');
+  assert.strictEqual(result.reliable, false);
+  const inside = (result.candidateTitleBlockBoxes || []).filter((c) => c.insidePage);
+  assert.strictEqual(inside.length, 0, '放置越界后不应有页面内候选');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- 3. 缺模板 / 重复模板 / 重复页面组件 / 多主表 ----------
+
+test('缺模板（无 docType=20 文档）：manual，原因 template-document-missing', () => {
+  const noTemplate = builder.variantWithoutTemplateDoc(builder.loadRealSample());
+  const { result, dir } = classifyWithTempProject(noTemplate);
+  assert.strictEqual(result.status, 'manual');
+  assert.ok((result.failureReasons || []).includes('template-document-missing'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('重复模板文档（2 个 docType=20）：manual，原因 template-document-duplicate', () => {
+  const dup = builder.variantDuplicateTemplateDoc(builder.loadRealSample());
+  const { result, dir } = classifyWithTempProject(dup);
+  assert.strictEqual(result.status, 'manual');
+  assert.ok((result.failureReasons || []).includes('template-document-duplicate'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('重复页面组件（模板放置 2 个实例）：manual，原因 template-placement-duplicate', () => {
+  const dup = builder.variantDuplicatePlacement(builder.loadRealSample());
+  const { result, dir } = classifyWithTempProject(dup);
+  assert.strictEqual(result.status, 'manual');
+  assert.ok((result.failureReasons || []).includes('template-placement-duplicate'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('主 TABLE 非法行列尺寸（负尺寸）：manual，原因 template-table-missing/ambiguous 之一', () => {
+  const bad = builder.variantByTable(builder.loadRealSample(), (body) => { body.colSizes = [10, -50]; });
+  const parsed = tb.parseEsch2RecordStream(bad);
+  assert.strictEqual(parsed.ok, true);
+  const { result, dir } = classifyWithTempProject(bad);
+  assert.strictEqual(result.status, 'manual');
+  assert.ok((result.failureReasons || []).some((c) => /template-table/.test(c)), JSON.stringify(result.failureReasons));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- 4. 页面身份冲突 -> blocked ----------
+
+test('页面 UUID 冲突：blocked', () => {
+  const { result, dir } = classifyWithTempProject(builder.loadRealSample(), { uuid: '1111111111111111' });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).includes('page-uuid-mismatch'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('所属原理图 UUID 冲突：blocked', () => {
+  const { result, dir } = classifyWithTempProject(builder.loadRealSample(), { parentSchematicUuid: '2222222222222222' });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).includes('schematic-uuid-mismatch'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- 5. 显式 BBox 兜底：合法 ready / 哈希失效 / 越界 / 缺元数据 ----------
+
+test('显式 BBox：合法记录 -> ready（explicit-confirmed）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const sourceSha = sha256Text(builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord(sourceSha);
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: null,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'ready');
+  assert.strictEqual(result.source, 'explicit-page-box');
+  assert.strictEqual(result.reliable, true);
+  assert.strictEqual(result.confidence, 'explicit-confirmed');
+  assert.deepStrictEqual(result.titleBlockBox, { minX: 460, minY: 13, maxX: 1160, maxY: 193, width: 700, height: 180 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('显式 BBox：源哈希不匹配 -> blocked 且不沿用旧 BBox', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord('0'.repeat(64));
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: null,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.reliable, false);
+  assert.ok((result.failureReasons || []).includes('explicit-source-hash-mismatch'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('显式 BBox：titleBlockBox 越出页面 -> blocked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const sourceSha = sha256Text(builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord(sourceSha, { titleBlockBox: { minX: 100, minY: 100, maxX: 2000, maxY: 900 } });
+  const result = tb.classifyPageTitleBlock(drillPage(), {
+    projectRoot: dir,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).includes('explicit-box-outside-page'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('显式 BBox：缺确认人/时间/依据元数据 -> blocked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const sourceSha = sha256Text(builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord(sourceSha);
+  delete record.confirmedBy;
+  delete record.confirmedAt;
+  const result = tb.classifyPageTitleBlock(drillPage(), {
+    projectRoot: dir,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).includes('explicit-metadata-missing'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('显式 BBox：源文件路径越出工程（..）-> blocked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const sourceSha = sha256Text(builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord(sourceSha, { sourceFile: '../evil.esch2' });
+  const result = tb.classifyPageTitleBlock(drillPage(), {
+    projectRoot: dir,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).some((c) => /explicit-source/.test(c)));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('页面 showTitleBlock=false 且显式记录冲突 -> blocked（not_applicable 不得由冲突产生）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const sourceSha = sha256Text(builder.loadRealSample());
+  writeEvidence(dir);
+  const record = validExplicitRecord(sourceSha);
+  const result = tb.classifyPageTitleBlock(drillPage({ showTitleBlock: false }), {
+    projectRoot: dir,
+    explicitRecords: [record],
+    explicitFileDir: dir
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.ok((result.failureReasons || []).includes('explicit-conflicts-show-title-block-false'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('页面 showTitleBlock=false 且无模板 -> not_applicable（唯一合法降级）', () => {
+  // 用“无模板”变体 + showTitleBlock=false 构造 not_applicable 场景。
+  const noTemplate = builder.variantWithoutTemplateDoc(builder.loadRealSample());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, noTemplate);
+  const result = tb.classifyPageTitleBlock(drillPage({ showTitleBlock: false }), { projectRoot: dir });
+  assert.strictEqual(result.status, 'not_applicable');
+  assert.strictEqual(result.reliable, false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- 6. 校准启用：显式 enable 且匹配校准规则才 ready ----------
+
+function calibrationRegistry(tableDigest) {
+  return {
+    schema: tb.TITLE_BLOCK_CALIBRATION_SCHEMA,
+    entries: [{
+      id: 'fixture-a4-rule',
+      templateTitle: 'Drawing-Symbol_A4',
+      templateDocUuid: 'cb19255975b8e1e3',
+      tableDigest,
+      verified: true,
+      verifiedBy: 'fixture-approver',
+      verifiedAt: '2026-12-29T15:00:00+08:00',
+      referenceMethod: 'rendered-title-block-outline',
+      referenceEvidence: 'fixture',
+      referenceBox: { minX: 460, minY: 13, maxX: 1160, maxY: 193 },
+      transform: {
+        columnDirection: 'positive-x',
+        rowDirection: 'negative-y',
+        scale: 1,
+        mirrorAxis: 'x',
+        pageAxis: 'up',
+        templateAxis: 'up'
+      }
+    }]
+  };
+}
+
+test('已校准（无模型选定）-> ready（calibrated），不再要求显式启用推导（人工门禁已废除）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const located = tb.locateTemplateContext(tb.parseEsch2RecordStream(builder.loadRealSample()), page);
+  const registry = calibrationRegistry(located.template.table.digest);
+  const result = tb.classifyPageTitleBlock(page, { projectRoot: dir, calibration: registry });
+  assert.strictEqual(result.status, 'ready');
+  assert.strictEqual(result.reliable, true);
+  assert.strictEqual(result.confidence, 'calibrated');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('大模型自主选定页面内候选 -> ready（model-selected-candidate/model-decision）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: null,
+    modelSelectedConvention: 'positive-x/negative-y'
+  });
+  assert.strictEqual(result.status, 'ready');
+  assert.strictEqual(result.reliable, true);
+  assert.strictEqual(result.source, 'model-selected-candidate');
+  assert.strictEqual(result.confidence, 'model-decision');
+  assert.deepStrictEqual(result.titleBlockBox, { minX: 460, minY: 13, maxX: 1160, maxY: 193, width: 700, height: 180 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('大模型选定不存在的约定 -> blocked/manual（model-selection-not-a-candidate）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: null,
+    modelSelectedConvention: 'diagonal-skew'
+  });
+  assert.notStrictEqual(result.status, 'ready');
+  assert.strictEqual(result.reliable, false);
+  assert.ok((result.failureReasons || []).includes('model-selection-not-a-candidate'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('大模型选定越界约定 -> manual（model-selection-outside-page）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: null,
+    modelSelectedConvention: 'negative-x/positive-y'
+  });
+  assert.strictEqual(result.status, 'manual');
+  assert.strictEqual(result.reliable, false);
+  assert.ok((result.failureReasons || []).includes('model-selection-outside-page'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('无模型选定且无校准 -> manual 但输出 >=1 个页面内候选证据（供下一轮模型选定）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const result = tb.classifyPageTitleBlock(page, { projectRoot: dir, calibration: null });
+  assert.strictEqual(result.status, 'manual');
+  const inside = result.candidateTitleBlockBoxes.filter((c) => c.insidePage);
+  assert.ok(inside.length >= 1);
+  assert.ok(inside.every((c) => c.deviation && typeof c.deviation.left === 'number'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('已校准且显式启用推导 -> ready（calibrated）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const located = tb.locateTemplateContext(tb.parseEsch2RecordStream(builder.loadRealSample()), page);
+  const registry = calibrationRegistry(located.template.table.digest);
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: registry,
+    enableTemplateDerivation: true
+  });
+  assert.strictEqual(result.status, 'ready');
+  assert.strictEqual(result.source, 'embedded-template-geometry');
+  assert.strictEqual(result.reliable, true);
+  assert.strictEqual(result.confidence, 'calibrated');
+  assert.deepStrictEqual(result.titleBlockBox, { minX: 460, minY: 13, maxX: 1160, maxY: 193, width: 700, height: 180 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('校准规则未登记（verified!==true）-> 拒绝使用，保持 manual', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-test-'));
+  makeProject(dir, builder.loadRealSample());
+  const page = drillPage();
+  const located = tb.locateTemplateContext(tb.parseEsch2RecordStream(builder.loadRealSample()), page);
+  const registry = calibrationRegistry(located.template.table.digest);
+  registry.entries[0].verified = false;
+  const parsed = tb.readCalibrationRegistry(registry);
+  assert.strictEqual(parsed.ok, false, '未验证条目应使注册整体不可用');
+  const result = tb.classifyPageTitleBlock(page, {
+    projectRoot: dir,
+    calibration: parsed,
+    enableTemplateDerivation: true
+  });
+  assert.strictEqual(result.status, 'manual');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- 7. 丝印 / DRC 报告口径（基于隔离演练 after-audit） ----------
+
+function silkRule() {
+  const audit = JSON.parse(fs.readFileSync(AFTER_AUDIT, 'utf8'));
+  const rules = Array.isArray(audit.rules) ? audit.rules : Object.values(audit);
+  return rules.find((r) => r.id === 'pcb_silk_no_overlap');
+}
+
+function drcRule() {
+  const audit = JSON.parse(fs.readFileSync(AFTER_AUDIT, 'utf8'));
+  const rules = Array.isArray(audit.rules) ? audit.rules : Object.values(audit);
+  return rules.find((r) => r.id === 'pcb_drc');
+}
+
+test('丝印口径：26 几何类 + 9 焊盘类 = 35 残余，自动可修复=0，焊盘重叠 1 对独立', () => {
+  const rule = silkRule();
+  assert.ok(rule, '缺少 pcb_silk_no_overlap 规则');
+  const data = rule.evidence && rule.evidence[0] && rule.evidence[0].data || {};
+  assert.strictEqual(data.silkBuiltinGeometryResidualCount, 26, '几何类残余');
+  assert.strictEqual(data.silkBuiltinPadResidualCount, 9, '焊盘类残余');
+  assert.strictEqual(data.silkBuiltinViaResidualCount, 0, '过孔类残余');
+  assert.strictEqual(data.silkBuiltinResidualCount, 35, '内建残余总数');
+  assert.strictEqual(data.silkAutoFixableCount, 0, '自动可修复数必须为 0');
+  assert.strictEqual(data.actionableAutoCollisionCount, 0);
+  assert.strictEqual(data.padPadRiskCount, 1, '焊盘-焊盘重叠独立诊断项');
+  assert.strictEqual(rule.status, 'warning', '丝印遗留保持 warning/manual');
+});
+
+test('DRC 口径：官方 DRC 违规 0', () => {
+  const rule = drcRule();
+  assert.ok(rule, '缺少 pcb_drc 规则');
+  const data = rule.evidence && rule.evidence[0] && rule.evidence[0].data || {};
+  assert.strictEqual(data.officialDrcViolationCount, 0);
+  assert.strictEqual(data.totalCount, 0);
+});
+
+test('报告口径：精确铜距 6.02 mil 与 DRC=0 文案来自 report.js（无过期硬编码）', () => {
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(reportSrc.includes('6.02 mil'), 'report.js 必须保留精确铜距 6.02 mil 说明');
+  assert.ok(/官方 DRC/.test(reportSrc), 'report.js 应区分官方 DRC');
+});
+
+// ---------- 7b. 自主化改造：丝印残余/焊盘重叠生成结构化自动修复候选（实时重跑审计） ----------
+
+function liveSilkMetrics() {
+  const auditLib = require('../scripts/audit.js');
+  const snapshot = JSON.parse(fs.readFileSync(path.join(RESULTS_ROOT, 'out-modify', 'after-snapshot.json'), 'utf8'));
+  const out = auditLib.auditSnapshot(snapshot);
+  const rules = Array.isArray(out.rules) ? out.rules : Object.values(out);
+  const rule = rules.find((r) => r.id === 'pcb_silk_no_overlap');
+  return rule.evidence[0].data;
+}
+
+test('自主化：内建丝印残余输出结构化自动修复候选（含 pcb.modify_silk/move_component/swap_footprint 动作族）', () => {
+  const data = liveSilkMetrics();
+  assert.ok(Array.isArray(data.modelActionCandidates), '缺少 modelActionCandidates');
+  assert.strictEqual(data.modelActionCandidateCount, data.modelActionCandidates.length);
+  // 26 geometry + 9 pad + 1 padPad = 36 候选。
+  assert.strictEqual(data.modelActionCandidateCount, 36);
+  const silkResidual = data.modelActionCandidates.filter((c) => c.kind === 'silk-builtin-residual');
+  assert.strictEqual(silkResidual.length, 35);
+  const padPad = data.modelActionCandidates.filter((c) => c.kind === 'pad-pad-overlap');
+  assert.strictEqual(padPad.length, 1);
+  // 每个候选至少含一个受控动作族。
+  for (const c of data.modelActionCandidates) {
+    assert.ok(Array.isArray(c.actionFamilies) && c.actionFamilies.length >= 1, `候选 ${c.kind} 缺动作族`);
+    const actions = c.actionFamilies.map((a) => a.action);
+    assert.ok(actions.some((a) => ['pcb.move_component', 'pcb.modify_silk', 'pcb.swap_footprint'].includes(a)), `候选动作族非法: ${actions.join(',')}`);
+  }
+  // 焊盘重叠候选含 move_component。
+  assert.ok(padPad[0].actionFamilies.some((a) => a.action === 'pcb.move_component'), '焊盘重叠候选应含 move_component');
+});
+
+test('自主化：plan.js 动作白名单含新增受控动作 pcb.move_component/pcb.modify_silk/pcb.swap_footprint', () => {
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(planSrc.includes("'pcb.move_component'"), 'plan.js 缺 pcb.move_component 白名单');
+  assert.ok(planSrc.includes("'pcb.modify_silk'"), 'plan.js 缺 pcb.modify_silk 白名单');
+  assert.ok(planSrc.includes("'pcb.swap_footprint'"), 'plan.js 缺 pcb.swap_footprint 白名单');
+});
+
+// ---------- 8. 旧框来源闭环 / 手工框保护 / 回滚 ----------
+
+function fakeSnapshotPage(rectangles) {
+  return {
+    name: 'P1',
+    uuid: '34aaa26477482f04',
+    schematicName: 'Schematic1',
+    rectangles
+  };
+}
+
+function fakeSnapshot(pages) {
+  return { schematic: { pages } };
+}
+
+test('旧框来源：可信旧技能框匹配成功（trusted-old-skill-frame）', () => {
+  // 构造一个历史目录：plan.json 含 sch.add_rectangle + apply-result 回执 primitiveId。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-hist-'));
+  fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({
+    meta: { runId: 'hist-1', createdAt: '2026-12-28T22:55:41+08:00' },
+    actions: [{
+      id: 'A1',
+      type: 'sch.add_rectangle',
+      params: { schematicName: 'Schematic1', pageName: 'P1', x: 58, y: 439, width: 559, height: 345 },
+      placement: { pageUuid: '34aaa26477482f04' }
+    }]
+  }));
+  fs.writeFileSync(path.join(dir, 'apply-result.json'), JSON.stringify({
+    actions: [{ id: 'A1', primitiveId: 'oldframe0001' }]
+  }));
+  const page = fakeSnapshotPage([{
+    PrimitiveId: 'oldframe0001',
+    TopLeftX: 58, TopLeftY: 439, Width: 559, Height: 345, Rotation: 0,
+    Color: 0, FillColor: 0, LineWidth: 1, LineType: 0, FillStyle: 0, CornerRadius: 0
+  }]);
+  const result = provenance.collectOldFrameProvenance({
+    snapshot: fakeSnapshot([page]),
+    historyRoots: [dir]
+  });
+  assert.strictEqual(result.trustedFrameCount, 1);
+  assert.strictEqual(result.trustedMatchedCount, 1);
+  assert.strictEqual(result.unknownCount, 0);
+  assert.strictEqual(result.repairAllowed, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('旧框来源：手工框（无可信历史）保持 unknown，禁止删除', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-hist-'));
+  const page = fakeSnapshotPage([{
+    PrimitiveId: 'handdrawn01',
+    TopLeftX: 100, TopLeftY: 100, Width: 200, Height: 100, Rotation: 0
+  }]);
+  const result = provenance.collectOldFrameProvenance({
+    snapshot: fakeSnapshot([page]),
+    historyRoots: [dir]
+  });
+  assert.strictEqual(result.unknownCount, 1);
+  assert.strictEqual(result.repairAllowed, false, '存在手工框时 repairAllowed 必须 false');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('旧框来源：ID 相同但几何不匹配 -> trusted-id-mismatch，禁止删除', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-hist-'));
+  fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({
+    meta: { runId: 'hist-2', createdAt: '2026-12-28T22:55:41+08:00' },
+    actions: [{
+      id: 'A1',
+      type: 'sch.add_rectangle',
+      params: { schematicName: 'Schematic1', pageName: 'P1', x: 58, y: 439, width: 559, height: 345 },
+      placement: { pageUuid: '34aaa26477482f04' }
+    }]
+  }));
+  fs.writeFileSync(path.join(dir, 'apply-result.json'), JSON.stringify({
+    actions: [{ id: 'A1', primitiveId: 'sameid00001' }]
+  }));
+  const page = fakeSnapshotPage([{
+    PrimitiveId: 'sameid00001',
+    TopLeftX: 999, TopLeftY: 999, Width: 559, Height: 345, Rotation: 0
+  }]);
+  const result = provenance.collectOldFrameProvenance({
+    snapshot: fakeSnapshot([page]),
+    historyRoots: [dir]
+  });
+  assert.strictEqual(result.trustedIdMismatchCount, 1);
+  assert.strictEqual(result.repairAllowed, false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('回滚校验：备份与恢复目录逐文件一致 -> ok=true', () => {
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-backup-'));
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-restore-'));
+  fs.writeFileSync(path.join(backupDir, 'P1.esch2'), builder.loadRealSample());
+  fs.writeFileSync(path.join(restoreDir, 'P1.esch2'), builder.loadRealSample());
+  const result = integrity.verifyRollback({ backupDir, restoredDir: restoreDir });
+  assert.strictEqual(result.ok, true);
+  fs.rmSync(backupDir, { recursive: true, force: true });
+  fs.rmSync(restoreDir, { recursive: true, force: true });
+});
+
+test('回滚校验：恢复目录缺文件 -> ok=false（rollback-mismatch）', () => {
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-backup-'));
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-restore-'));
+  fs.writeFileSync(path.join(backupDir, 'P1.esch2'), builder.loadRealSample());
+  fs.writeFileSync(path.join(backupDir, 'extra.json'), '{}');
+  fs.writeFileSync(path.join(restoreDir, 'P1.esch2'), builder.loadRealSample());
+  const result = integrity.verifyRollback({ backupDir, restoredDir: restoreDir });
+  assert.strictEqual(result.ok, false);
+  assert.ok(result.failureReasons.includes('rollback-mismatch'));
+  fs.rmSync(backupDir, { recursive: true, force: true });
+  fs.rmSync(restoreDir, { recursive: true, force: true });
+});
+
+test('备份缺失：无备份目录时 verifyBackup 返回失败', () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-proj-'));
+  const missing = path.join(os.tmpdir(), 'tb-backup-missing-' + Date.now());
+  const result = integrity.verifyBackup({ backupDir: missing, projectDir });
+  assert.strictEqual(result.ok, false);
+  assert.ok(result.failureReasons.includes('backup-unreadable'));
+  fs.rmSync(projectDir, { recursive: true, force: true });
+});
+
+// ---------- 汇总 ----------
+
+process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);
+if (failed) {
+  process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');
+  process.exitCode = 1;
+}

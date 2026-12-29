@@ -2,10 +2,12 @@
 
 完整流程由 `scripts/report.js` 生成 Markdown 报告。报告面向人工复核，必须能追溯工程、CLI、指纹、会话、动作、规则证据和失败阶段。
 
-## 唯一路径与基本结构
+## 固定路径与基本结构
 
-- 报告路径在流程开始时冻结：目标已存在时追加 `-2`、`-3` 等唯一后缀，保留 `.md` 扩展名。
-- 写入报告前再次执行唯一路径检查；不得覆盖旧报告。
+- 报告路径在流程开始时确定：同一工程、同一模式、同一 `--out` 固定目录复用同一路径；默认报告名为 `report.md`，不得自动追加 `-2`、`-3` 等唯一后缀。
+- 报告与 JSON 产物采用“同目录临时文件写完再原子替换”的方式覆盖写入；写入中断或失败时保留上一版完整文件或明确的失败状态，不留下截断文件。
+- 运行开始可清理上次留下的中间产物（快照、审计、计划、回读等），但不得在写出新报告前删除上一份完整报告；需要保留历史版本时只能通过显式 `--keep-history` 选项。
+- 原理图分区框的 `placement` 须保留 `ownedContentCoverage / missingOwnedContentCount / contentConflictCount / moduleOverlapCount / borderConflictCount / titlePlacementOk / padding / layoutStatus` 等质量字段；`softBorderConflictCount` 仅作兼容诊断项，不得单独据此宣称布局合理。
 - 标题按模式输出“巡检报告”或“修改报告”，并包含工程名。
 - 报告头部保留模式、运行 ID、执行结果、当前或失败阶段、开始时间和完成时间。
 - 工程环境章节必须列出工程入口、目录、`projectId`、CLI 路径与版本、产物目录、报告路径和备份路径。
@@ -67,7 +69,20 @@ DFM 必须原样保留并展示：
 
 未执行或被跳过的动作也要保留条目和原因，不能只展示成功动作。
 
-`pcb.modify_attribute` 动作须展示属性原/新值与身份字段核对结果，涉及位号时同时展示位号原/新位置与文本框、运动前后碰撞和越界核验结果；`sch.add_rectangle` 须展示从左上角起的 8 字段参数、页面范围、创建前后矩形 ID 集合恰好新增一个的证据、独立 `get()` 回读结果，以及与器件、引脚、导线、文本、既有矩形和有效闭合多边形的避让证据。两类动作均须通过强制新会话按 `PrimitiveId` 回读全部声明字段，且 `pcb.modify_attribute` 须确认 `PrimitiveId/ParentPrimitiveId` 未变化。
+`pcb.modify_attribute` 动作须展示属性原/新值与身份字段核对结果，涉及位号时同时展示位号原/新位置与文本框、运动前后碰撞和越界核验结果；`sch.add_rectangle` 须展示从左上角起的 8 字段参数、页面范围、创建前后矩形 ID 集合恰好新增一个的证据、独立 `get()` 回读结果，以及完整内容覆盖/冲突/标题策略/标题栏障碍避让证据；受控 `sch.remove_rectangle` 须展示来源历史文件、记录几何/样式、目标旧框实时读回、删除前后 ID 集合变化、独立回读与强制新会话回读结果。两类动作均须通过强制新会话按 `PrimitiveId` 回读全部声明字段，且 `pcb.modify_attribute` 须确认 `PrimitiveId/ParentPrimitiveId` 未变化。
+
+## 模块布局结论
+
+报告在动作执行日志之后、38 条规则证据之前插入 `## 模块布局结论` 章节：
+
+- 表格展示每个模块的模块名、`layoutStatus`、覆盖率（覆盖对象数/应覆盖对象数）、缺失数、内容侵入数、模块重叠数、边界冲突数、`titleAnchorPolicy`、`titlePlacementOk`、`titlePolicySatisfied` 和单模块结论；值来自本次审计/计划同一口径，不得用预设结论补全。
+- 展示 `### 标题栏几何与避让状态` 表格：页面、`showTitleBlock`、`titleBlockAvoidanceStatus`、`titleBlockGeometry.source`（含 `model-selected-candidate`）、`reliable`、`confidence`（含 `model-decision`）、`derivation`；`manual/blocked` 时明确写"标题栏几何不可用/来源校验失败，列出全部候选证据供大模型自主选定"，禁止伪造已避让。其下 `#### 标题栏几何证据链（原始与变换 BBox / 模板与组件定位 / 文件指纹）` 必须逐页展示：页面身份（pageKey、sourceFile 相对路径、SHA-256、size、mtime）、页面边界/标题栏 BBox/候选 BBox（含页面内外/与页面边界偏差）、模板定位（name、documentUuid、deviceUuid、recordId、start、rotation、rowSizes、colSizes、tableWidth/Height、tableDigest）、组件放置（componentUuid、partId、x、y、rotation、isMirror）、候选约定及是否落入页面、大模型自主选定的约定与最终 BBox（modelSelectedConvention/modelSelectedBox）、校准规则（matchedEntryId、verified、referenceBox、transform）、显式 BBox 元数据（可选）、保存后 `lineage` 血缘（前后 SHA-256 与一致证据）、失败/阻塞原因与 `evidenceDigest`。
+- 报告在模块布局结论之后增加 `## 已知残余风险与 DRC 口径`：使用实时重算的 `silkAutoFixableCount`、`silkBuiltinResidualCount`（细分为 `silk-builtin-geometry` / `silk-builtin-pad` / `silk-builtin-via`）、`padPadRiskCount`、`connectorOverhangCount`、`builtinSilkOutsideBoardCount`、`modelActionCandidateCount`、`manualReviewCount`，声明真实碰撞总数＝自动可修复＋封装内建遗留（对去重），并列出 `modelActionCandidates`（每处冲突器件对/封装/类型/坐标/动作族），由调用的大模型依据证据自主选定动作；不得用移动位号/删除图形/改阈值伪装修复；官方 DRC 输出 state、违规数与 Clearance Error 组；精确铜距单独注明上一版独立焊盘形状级复核值 `6.02 mil`（VBUS / J2.1，历史来源），本轮不重新执行焊盘形状级铜距重算且不重提旧 D001 包围盒近似误报。
+- `--mode preflight` 报告标题为"预检报告"，并在模块布局结论前输出 `## 预检结论与门禁`：是否满足真实工程正式修改门禁（`readyForRealExecution` 表示门禁通过，由调用的大模型依据 preflight.json 自主决定是否执行真实修改，脚本侧安全网——备份/隔离演练/回读/回滚——仍为硬证据门禁，不再需用户逐项批准）、6 项门禁表、备份与指纹校验（选中备份、候选数、参考指纹、与工程/指纹逐文件结果）、旧框来源闭环与自主路径（历史目录、可信记录数、既有矩形分类计数、未知样本、闭环成立自主重建/无法闭环自主从干净备份恢复重跑）、计划预览（有效/动作数/动作类型/跳过项/动作 ID 清单，不落地）。
+- 只有存在模块结果、全部 `layoutStatus=ok`、`ownedContentCoverage >= 1 - 0.01`（容差 0.01）、缺失/内容侵入/模块重叠/边界冲突均为 0、`titlePlacementOk && titlePolicySatisfied` 为真、无标题栏 `manual`、无 `manual/unknown/blocked` 模块阻塞项且无相关计划跳过项时，总论才可写“模块布局合理”；否则写“模块布局未完成，不能判定为合理”，并列出缺失对象（模块/对象类型/对象 ID/原因）、侵入对象、阻塞对象（含标题栏/既有框/来源）、计划跳过项的阻塞对象与人工处理建议。
+- 报告注明标题策略为 `preserve-original`，不强制统一角落/统一 inset；并展示标题角落/内边距是否一致；若业务显式要求统一而未满足则不得判合理，提示人工处理。
+
+`## 未完成、跳过与需工程判断项` 的“需工程判断事项”表后增加 `#### 丝印遗留项与人工确认分类（pcb_silk_no_overlap）`：展示真实碰撞总数=自动可修复项+封装内建布局遗留项的等式、内建越界单列计数、连接器悬出、焊盘-焊盘诊断对数、`silkCoverage.complete`/范围/忽略计数、按类别聚合表（分类、类别、数量、严重度、可处理方式、涉及器件/封装、典型样本含坐标）、高发器件 offenders、去重忽略样本样例及焊盘-焊盘重叠样本；封装内建遗留项不得建议通过移动位号规避。
 
 ## 38 条规则证据
 
@@ -77,7 +92,7 @@ DFM 必须原样保留并展示：
 - `not_applicable` 只表示当前工程不适用；
 - 高风险拓扑、防反接、地分割、差分、高速布线、重布线与制造包保留工程判断。
 
-每条证据应说明数据来源和具体观测，不使用与本次快照无关的预设描述。`pcb_silk_no_overlap` 必须原样展示 `silkCoverage.complete`、覆盖范围说明、位号/字符串/丝印几何/内建丝印计数、完整枚举状态和碰撞样本；`sch_modular_zone` 必须展示正式模块标题数量、被矩形或闭合多边形覆盖数量、未覆盖样本、页面矩形数、多边形数、闭合数、解析不完整数和读取状态。
+每条证据应说明数据来源和具体观测，不使用与本次快照无关的预设描述。`pcb_silk_no_overlap` 必须原样展示 `silkCoverage.complete`、覆盖范围说明、位号/字符串/丝印几何/内建丝印计数、`actionableAutoCollisionCount/builtinLayoutResidualCount/totalCollisionCount` 等式、内建越界单列计数、`connectorOverhangCount`、`padPadOverlapCount`、`collisionGroups`、`residualOffenders`、`ignoredSamples` 与去重碰撞样本；`sch_modular_zone` 必须展示正式模块标题数量、完整内容覆盖率/缺失对象/内容侵入/模块重叠/边界与标题栏冲突、模块框候选与既有框状态、标题策略指标、标题栏几何 `source/reliable/derivation/status` 及读取状态。
 
 ## 失败阶段与缺失项
 

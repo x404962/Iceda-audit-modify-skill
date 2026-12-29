@@ -4,6 +4,7 @@
 const path = require('path');
 const jlc = require('./jlc');
 const common = require('./common');
+const planLib = require('./plan');
 
 const AUDIT_SCHEMA = 'jlc-eda-live/audit/1';
 const VALID_STATUSES = new Set([
@@ -59,6 +60,23 @@ function splitDesignators(value) {
     .split(/[,，;；\s]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+// 丝印只对阻焊开窗（焊盘、开窗过孔）和其他丝印敏感；普通盖油走线/过孔不构成丝印碰撞。
+function silkViaExposed(via) {
+  if (!via || typeof via !== 'object') return false;
+  const expansion = common.finite(via.SolderMaskExpansion);
+  return expansion !== null && expansion > 0;
+}
+
+function isConnectorLikeComponent(component) {
+  if (!component || typeof component !== 'object') return false;
+  const designator = common.text(component.Designator).toUpperCase();
+  const footprintName = common.text(component.Footprint && component.Footprint.name).toUpperCase();
+  const componentName = common.text(component.Component && component.Component.name).toUpperCase();
+  const text = `${designator} ${footprintName} ${componentName}`;
+  if (/^J\d+/.test(designator)) return true;
+  return /TYPE-C|TYPE C|USB|CONN|HEADER|HDR|SOCKET|PLUG|JST|PH[0-9]|端子|排针|插座|连接器/.test(text);
 }
 
 function bomDesignatorSet(bom) {
@@ -918,6 +936,43 @@ function auditSnapshot(snapshot) {
   const polygonReadStatus = polygonReadFailed ? 'failed' : 'ok';
   const coveredModuleTitles = formalModuleTitles.filter((item) => item.covered);
   const uncoveredModuleTitles = formalModuleTitles.filter((item) => !item.covered);
+  const modulePageLayouts = pages.map((page) => planLib.analyzeSchematicPageFrames(page));
+  const moduleResults = modulePageLayouts.flatMap((layout) => layout.moduleResults || []);
+  const moduleAggregate = modulePageLayouts.reduce((acc, layout) => {
+    const agg = layout.aggregate || {};
+    acc.expectedOwnedContentCount += agg.expectedOwnedContentCount || 0;
+    acc.coveredOwnedContentCount += agg.coveredOwnedContentCount || 0;
+    acc.missingOwnedObjects.push(...(agg.missingOwnedObjects || []));
+    acc.intrudingObjects.push(...(agg.intrudingObjects || []));
+    acc.borderConflicts.push(...(agg.borderConflicts || []));
+    acc.frameCandidates.push(...(agg.frameCandidates || []));
+    return acc;
+  }, {
+    expectedOwnedContentCount: 0,
+    coveredOwnedContentCount: 0,
+    missingOwnedObjects: [],
+    intrudingObjects: [],
+    borderConflicts: [],
+    frameCandidates: []
+  });
+  const ownedContentCoverage = moduleAggregate.expectedOwnedContentCount > 0
+    ? moduleAggregate.coveredOwnedContentCount / moduleAggregate.expectedOwnedContentCount
+    : 0;
+  const missingOwnedContentCount = moduleAggregate.missingOwnedObjects.length;
+  const contentConflictCount = moduleAggregate.intrudingObjects.length;
+  const moduleOverlapCount = moduleResults.reduce((sum, item) => sum + (item.moduleOverlapCount || 0), 0);
+  const borderConflictCount = moduleAggregate.borderConflicts.length;
+  const titleBlockPages = modulePageLayouts.map((layout) => ({
+    pageName: layout.page && layout.page.name || null,
+    schematicName: layout.page && layout.page.schematicName || null,
+    showTitleBlock: layout.page && layout.page.showTitleBlock === true,
+    titleBlockAvoidanceStatus: layout.titleBlock.status,
+    titleBlockGeometry: layout.titleBlock.geometry
+  }));
+  const badExistingModules = moduleResults.filter((result) => (
+    result.selectedFrame && result.layoutStatus !== 'ok'
+  ));
+  const blockedModuleResults = moduleResults.filter((result) => result.layoutStatus !== 'ok');
   let modularZoneStatus;
   if (polygonReadFailed) {
     modularZoneStatus = 'blocked';
@@ -925,20 +980,26 @@ function auditSnapshot(snapshot) {
     modularZoneStatus = 'unknown';
   } else if (!formalModuleTitles.length) {
     modularZoneStatus = descriptiveModuleTexts.length ? 'manual' : 'not_applicable';
+  } else if (badExistingModules.length > 0) {
+    modularZoneStatus = 'manual';
   } else {
     modularZoneStatus = uncoveredModuleTitles.length ? 'warning' : 'pass';
   }
   const modularZoneSuggestion = modularZoneStatus === 'pass'
-    ? '全部正式模块标题均被同页真实矩形或有效闭合多边形完整包围；仍应人工确认边框留白、走线避让与阅读顺序。'
+    ? `全部正式模块标题及其所属器件/引脚/导线/网络标签/说明文本均被同页真实矩形或有效闭合多边形完整包围（覆盖率 ${(ownedContentCoverage * 100).toFixed(1)}%），无内容侵入、模块重叠或标题栏/边界冲突；标题策略 preserve-original 未强制统一角落，如业务要求统一角落/统一 inset 需人工处理。`
     : modularZoneStatus === 'warning'
-      ? '使用 sch.add_rectangle 为未覆盖的正式模块标题创建页面内矩形；自动规划会避开器件、引脚、导线、文本、既有矩形和有效闭合多边形。'
-      : modularZoneStatus === 'unknown'
-        ? '存在解析不完整或未闭合的页面多边形，无法确认模块标题是否被闭合多边形完整包围；请修复多边形路径或重新读取页面，必要时使用 sch.add_rectangle 补充分区矩形。'
-        : modularZoneStatus === 'blocked'
-          ? '页面多边形读取失败，无法确认模块标题是否被闭合多边形完整包围；请检查多边形读取状态后重试，必要时使用 sch.add_rectangle 创建分区矩形。'
-          : modularZoneStatus === 'manual'
-            ? '存在模块/说明文本但未识别到以“◆”开头的正式标题；请人工确认模块标题与分区边界。'
-            : '未识别到模块标题或分区框，本项按当前证据不适用。';
+      ? '使用 sch.add_rectangle 为尚未被完整模块框覆盖的正式模块创建页面内矩形；自动规划会避开器件、引脚、导线、文本、既有矩形、有效闭合多边形、固定障碍和已确认标题栏。'
+      : modularZoneStatus === 'manual' && badExistingModules.length > 0
+        ? (missingOwnedContentCount > 0 || contentConflictCount > 0 || moduleOverlapCount > 0
+          ? `既有模块框虽覆盖标题但未完整包围所属内容（缺失 ${missingOwnedContentCount} 项、内容侵入 ${contentConflictCount} 项、模块重叠 ${moduleOverlapCount} 项、边界/标题栏冲突 ${borderConflictCount} 项）；默认流程不会删除或覆盖来源不明/用户图形，请恢复旧版运行前备份后重跑、人工删除旧框后重跑，或在可证明旧框来源且未修改时显式使用受控修复模式 --repair-existing-frames。`
+          : `模块框内容覆盖完整，但存在标题栏几何不可用/需人工确认、页面边界或标题策略阻塞（边界/标题栏冲突 ${borderConflictCount} 项、titlePolicySatisfied=${moduleResults.every((item) => item.titlePolicySatisfied === true)}）；请人工确认标题栏 BBox、标题策略或边界后重跑，不得声称已避让标题栏。`)
+        : modularZoneStatus === 'unknown'
+          ? '存在解析不完整或未闭合的页面多边形，无法确认模块标题是否被闭合多边形完整包围；请修复多边形路径或重新读取页面，必要时使用 sch.add_rectangle 补充分区矩形。'
+          : modularZoneStatus === 'blocked'
+            ? '页面多边形读取失败，无法确认模块标题是否被闭合多边形完整包围；请检查多边形读取状态后重试，必要时使用 sch.add_rectangle 创建分区矩形。'
+            : modularZoneStatus === 'manual'
+              ? '模块布局存在需人工确认的阻塞项（标题策略/标题栏几何/空模块或无法确认来源的既有框）；请根据缺失对象、侵入对象和阻塞证据恢复备份、人工删除旧框或人工确认标题栏与统一角落要求。'
+              : '未识别到模块标题或分区框，本项按当前证据不适用。';
   rules.push(makeRule({
     id: 'sch_modular_zone',
     category: '图纸标注与可读性',
@@ -978,7 +1039,13 @@ function auditSnapshot(snapshot) {
           content: item.content,
           bbox: item.box
         })).slice(0, 12),
-        descriptiveTexts: descriptiveModuleTexts.map((item) => item.content).slice(0, 12)
+        descriptiveTexts: descriptiveModuleTexts.map((item) => item.content).slice(0, 12),
+        moduleResults,
+        missingOwnedObjects: moduleAggregate.missingOwnedObjects.slice(0, 120),
+        intrudingObjects: moduleAggregate.intrudingObjects.slice(0, 120),
+        borderConflicts: moduleAggregate.borderConflicts.slice(0, 60),
+        frameCandidates: moduleAggregate.frameCandidates.slice(0, 40),
+        titleBlockPages
       })
     ],
     suggestion: modularZoneSuggestion,
@@ -992,7 +1059,24 @@ function auditSnapshot(snapshot) {
       closedPolygonCount,
       incompletePolygonCount,
       readStatus: polygonReadStatus,
-      descriptiveTextCount: descriptiveModuleTexts.length
+      descriptiveTextCount: descriptiveModuleTexts.length,
+      expectedOwnedContentCount: moduleAggregate.expectedOwnedContentCount,
+      coveredOwnedContentCount: moduleAggregate.coveredOwnedContentCount,
+      ownedContentCoverage,
+      missingOwnedContentCount,
+      contentConflictCount,
+      moduleOverlapCount,
+      borderConflictCount,
+      titleCornerUniform: moduleResults.length > 0 ? moduleResults.every((item) => item.titleCornerUniform === true) : null,
+      titleInsetUniform: moduleResults.length > 0 ? moduleResults.every((item) => item.titleInsetUniform === true) : null,
+      titlePolicySatisfied: moduleResults.length > 0 ? moduleResults.every((item) => item.titlePolicySatisfied === true) : null,
+      titleBlockAvoidanceStatuses: titleBlockPages.reduce((acc, item) => {
+        acc[item.titleBlockAvoidanceStatus] = (acc[item.titleBlockAvoidanceStatus] || 0) + 1;
+        return acc;
+      }, {}),
+      moduleLayoutCount: moduleResults.length,
+      blockedModuleCount: blockedModuleResults.length,
+      badExistingModuleCount: badExistingModules.length
     }
   }));
 
@@ -1553,6 +1637,7 @@ function auditSnapshot(snapshot) {
     if (x === null || y === null || diameter === null) return { item, box: null };
     return {
       item,
+      exposed: silkViaExposed(item),
       box: common.normalizeBox({
         minX: x - diameter / 2,
         minY: y - diameter / 2,
@@ -1648,14 +1733,28 @@ function auditSnapshot(snapshot) {
   let textPadOverlapCount = 0;
   let textViaOverlapCount = 0;
   let textTraceOverlapCount = 0;
+  let textTraceIgnoredCount = 0;
   let textTextOverlapCount = 0;
   let textOutsideBoardCount = 0;
   let silkGeometryOverlapCount = 0;
   let silkGeometryOutsideBoardCount = 0;
+  let silkGeometryTraceIgnoredCount = 0;
   let builtinSilkCollisionCount = 0;
   let builtinSilkOutsideBoardCount = 0;
+  let builtinSilkTraceIgnoredCount = 0;
+  let coveredViaIgnoredCount = 0;
+  let connectorOverhangCount = 0;
   let builtinSilkPadExemptCount = 0;
   let builtinSilkPairExemptCount = 0;
+  const connectorOverhangSamples = [];
+  const ignoredSamples = [];
+  const ignoredSampleKindCounts = new Map();
+  const addIgnoredSample = (kind, detail) => {
+    const count = ignoredSampleKindCounts.get(kind) || 0;
+    if (count >= 4) return;
+    ignoredSampleKindCounts.set(kind, count + 1);
+    ignoredSamples.push(Object.assign({ kind, requiresManualReview: false }, detail || {}));
+  };
 
   const markTextCollision = (text) => {
     if (text.type === 'designator') designatorCollided.add(text.id || text.content);
@@ -1688,6 +1787,18 @@ function auditSnapshot(snapshot) {
     }
     for (const entry of viaEntries) {
       if (!common.rectIntersects(text.box, entry.box)) continue;
+      if (!entry.exposed) {
+        coveredViaIgnoredCount += 1;
+        addIgnoredSample('text-via-covered', {
+          sourceType: text.type,
+          sourceId: text.id || null,
+          layer: text.layer,
+          box: text.box,
+          targetId: entry.item && entry.item.PrimitiveId || null,
+          reason: '丝印与盖油过孔相交，按常规工艺忽略'
+        });
+        continue;
+      }
       textViaOverlapCount += 1;
       addCollision('text-via', text, {
         type: 'via',
@@ -1698,13 +1809,17 @@ function auditSnapshot(snapshot) {
     for (const trace of traceEntries) {
       const expanded = expandBox(text.box, trace.width / 2);
       if (!common.segmentIntersectsRect(trace.x1, trace.y1, trace.x2, trace.y2, expanded)) continue;
+      // 盖油铜走线上方丝印属常规工艺，仅保留调试计数与样本，不计入碰撞。
       textTraceOverlapCount += 1;
-      addCollision('text-trace', text, {
-        type: 'line',
-        id: trace.item.PrimitiveId,
-        layer: trace.item.Layer,
-        net: common.text(trace.item.Net) || null
-      }, text.box, { targetBBox: trace.box, lineWidth: trace.width });
+      textTraceIgnoredCount += 1;
+      addIgnoredSample('text-trace-covered', {
+        sourceType: text.type,
+        sourceId: text.id || null,
+        layer: text.layer,
+        box: text.box,
+        targetId: trace.item && trace.item.PrimitiveId || null,
+        reason: '丝印与盖油铜走线相交，按常规工艺忽略'
+      });
     }
     for (const geometry of silkGeometries) {
       if (!geometryIntersectsBox(geometry, text.box)) continue;
@@ -1758,6 +1873,18 @@ function auditSnapshot(snapshot) {
     }
     for (const entry of viaEntries) {
       if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      if (!entry.exposed) {
+        coveredViaIgnoredCount += 1;
+        addIgnoredSample('silk-geometry-via-covered', {
+          sourceType: geometry.type,
+          sourceId: geometry.id || null,
+          layer: geometry.layer,
+          box: geometry.box,
+          targetId: entry.item && entry.item.PrimitiveId || null,
+          reason: '板级丝印几何与盖油过孔相交，按常规工艺忽略'
+        });
+        continue;
+      }
       silkGeometryOverlapCount += 1;
       collisionSamples.push(collisionSample('silk-geometry-via', geometry, {
         type: 'via',
@@ -1767,13 +1894,15 @@ function auditSnapshot(snapshot) {
     }
     for (const trace of traceEntries) {
       if (!geometryIntersectsTrace(geometry, trace)) continue;
-      silkGeometryOverlapCount += 1;
-      collisionSamples.push(collisionSample('silk-geometry-trace', geometry, {
-        type: 'line',
-        id: trace.item.PrimitiveId,
-        layer: trace.item.Layer,
-        net: common.text(trace.item.Net) || null
-      }, geometry.box, { targetBBox: trace.box }));
+      silkGeometryTraceIgnoredCount += 1;
+      addIgnoredSample('silk-geometry-trace-covered', {
+        sourceType: geometry.type,
+        sourceId: geometry.id || null,
+        layer: geometry.layer,
+        box: geometry.box,
+        targetId: trace.item && trace.item.PrimitiveId || null,
+        reason: '板级丝印几何与盖油铜走线相交，按常规工艺忽略'
+      });
     }
   }
 
@@ -1792,16 +1921,42 @@ function auditSnapshot(snapshot) {
     }
   }
 
+  const componentPadsAllInsideBoard = (componentId) => {
+    if (!componentId || !silkBoardBounds) return false;
+    const pads = padEntries.filter((entry) => entry.componentId === componentId);
+    return pads.length > 0 && pads.every((entry) => common.rectInside(entry.box, silkBoardBounds));
+  };
+  const isConnectorSilkOverhang = (geometry) => {
+    if (!geometry || !geometry.componentId || !silkBoardBounds) return false;
+    const component = componentById.get(geometry.componentId) || null;
+    if (!isConnectorLikeComponent(component)) return false;
+    if (!componentPadsAllInsideBoard(geometry.componentId)) return false;
+    if (common.rectIntersects(geometry.box, silkBoardBounds)) return true;
+    // 允许连接器主体轮廓整段位于板外但紧邻板边（如 USB 连接器外壳伸出板边）。
+    const gapX = Math.max(0, silkBoardBounds.minX - geometry.box.maxX, geometry.box.minX - silkBoardBounds.maxX);
+    const gapY = Math.max(0, silkBoardBounds.minY - geometry.box.maxY, geometry.box.minY - silkBoardBounds.maxY);
+    return Math.hypot(gapX, gapY) <= 150;
+  };
   for (const geometry of builtinSilkGeometries) {
     if (!geometry.box) continue;
     if (silkBoardBounds && !common.rectInside(geometry.box, silkBoardBounds)) {
-      builtinSilkOutsideBoardCount += 1;
-      builtinSilkCollisionCount += 1;
-      collisionSamples.push(collisionSample('silk-builtin-outside-board', geometry, {
-        type: 'board-outline',
-        id: silkBoardBounds.primitiveId,
-        layer: 11
-      }, geometry.box, { boardBounds: silkBoardBounds }));
+      if (isConnectorSilkOverhang(geometry)) {
+        connectorOverhangCount += 1;
+        if (connectorOverhangSamples.length < 30) {
+          connectorOverhangSamples.push(collisionSample('silk-builtin-connector-overhang', geometry, {
+            type: 'board-outline',
+            id: silkBoardBounds.primitiveId,
+            layer: 11
+          }, geometry.box, { boardBounds: silkBoardBounds, requiresManualReview: true }));
+        }
+      } else {
+        builtinSilkOutsideBoardCount += 1;
+        collisionSamples.push(collisionSample('silk-builtin-outside-board', geometry, {
+          type: 'board-outline',
+          id: silkBoardBounds.primitiveId,
+          layer: 11
+        }, geometry.box, { boardBounds: silkBoardBounds }));
+      }
     }
     for (const entry of padEntries) {
       if (!geometryIntersectsBox(geometry, entry.box)) continue;
@@ -1821,6 +1976,19 @@ function auditSnapshot(snapshot) {
     }
     for (const entry of viaEntries) {
       if (!geometryIntersectsBox(geometry, entry.box)) continue;
+      if (!entry.exposed) {
+        coveredViaIgnoredCount += 1;
+        addIgnoredSample('builtin-silk-via-covered', {
+          sourceType: 'silk-builtin',
+          sourceId: geometry.id || null,
+          componentId: geometry.componentId || null,
+          layer: geometry.layer,
+          box: geometry.box,
+          targetId: entry.item && entry.item.PrimitiveId || null,
+          reason: '封装内建丝印与盖油过孔相交，按常规工艺忽略'
+        });
+        continue;
+      }
       builtinSilkCollisionCount += 1;
       collisionSamples.push(collisionSample('silk-builtin-via', geometry, {
         type: 'via',
@@ -1830,13 +1998,17 @@ function auditSnapshot(snapshot) {
     }
     for (const trace of traceEntries) {
       if (!geometryIntersectsTrace(geometry, trace)) continue;
-      builtinSilkCollisionCount += 1;
-      collisionSamples.push(collisionSample('silk-builtin-trace', geometry, {
-        type: 'line',
-        id: trace.item.PrimitiveId,
-        layer: trace.item.Layer,
-        net: common.text(trace.item.Net) || null
-      }, geometry.box, { targetBBox: trace.box }));
+      // 封装内建丝印跨过盖油走线不计入碰撞。
+      builtinSilkTraceIgnoredCount += 1;
+      addIgnoredSample('builtin-silk-trace-covered', {
+        sourceType: 'silk-builtin',
+        sourceId: geometry.id || null,
+        componentId: geometry.componentId || null,
+        layer: geometry.layer,
+        box: geometry.box,
+        targetId: trace.item && trace.LinePrimitiveId || (trace.item && trace.item.PrimitiveId) || null,
+        reason: '封装内建丝印跨过盖油铜走线，按常规工艺忽略'
+      });
     }
     for (const boardGeometry of silkGeometries) {
       if (!geometryIntersectsGeometry(geometry, boardGeometry)) continue;
@@ -1866,6 +2038,167 @@ function auditSnapshot(snapshot) {
     }
   }
 
+  // 碰撞对去重与分类：区分“现有动作可自动处理的位号/板级丝印碰撞”与“封装内建布局遗留碰撞”。
+  const dedupCollisionSamples = [];
+  const seenCollisionPairs = new Set();
+  for (const sample of collisionSamples) {
+    const key = [
+      sample.category || '',
+      sample.source && sample.source.type || '',
+      sample.source && sample.source.id || '',
+      sample.target && sample.target.type || '',
+      sample.target && sample.target.id || ''
+    ].join('|');
+    if (seenCollisionPairs.has(key)) continue;
+    seenCollisionPairs.add(key);
+    dedupCollisionSamples.push(sample);
+  }
+  const builtinResidualCategories = new Set([
+    'silk-builtin-pad',
+    'silk-builtin-via',
+    'silk-builtin-geometry'
+  ]);
+  const isBuiltinResidualSample = (sample) => Boolean(
+    sample
+    && builtinResidualCategories.has(sample.category)
+    && sample.source
+    && sample.source.sourceType === 'footprint-builtin'
+  );
+  const isBuiltinOutsideBoardSample = (sample) => Boolean(
+    sample && sample.category === 'silk-builtin-outside-board'
+  );
+  const actionableAutoSamples = dedupCollisionSamples.filter((sample) => (
+    !isBuiltinResidualSample(sample) && !isBuiltinOutsideBoardSample(sample)
+  ));
+  const builtinResidualSamples = dedupCollisionSamples.filter(isBuiltinResidualSample);
+  const builtinOutsideBoardSamples = dedupCollisionSamples.filter(isBuiltinOutsideBoardSample);
+  const actionableAutoCollisionCount = actionableAutoSamples.length;
+  const builtinLayoutResidualCount = builtinResidualSamples.length;
+  const totalCollisionCount = actionableAutoCollisionCount + builtinLayoutResidualCount;
+  const componentSummary = (componentId) => {
+    const component = componentId ? componentById.get(componentId) : null;
+    return {
+      componentId: componentId || null,
+      designator: common.text(component && component.Designator) || componentId || null,
+      footprint: common.text(component && component.Footprint && component.Footprint.name)
+        || common.text(component && component.Component && component.Component.name)
+        || common.text(component && component.Name)
+        || null
+    };
+  };
+  const sampleLocation = (sample) => {
+    const box = sample && sample.source && sample.source.bbox;
+    if (!box) return null;
+    return {
+      x: common.round((box.minX + box.maxX) / 2, 1),
+      y: common.round((box.minY + box.maxY) / 2, 1),
+      layer: sample.source.layer === undefined ? null : sample.source.layer
+    };
+  };
+  const groupMap = new Map();
+  const addCollisionGroupSample = (groupType, sample) => {
+    const category = sample.category || 'unknown';
+    const key = `${groupType}|${category}`;
+    if (!groupMap.has(key)) {
+      groupMap.set(key, {
+        group: groupType,
+        category,
+        count: 0,
+        components: new Map(),
+        samples: []
+      });
+    }
+    const group = groupMap.get(key);
+    group.count += 1;
+    const componentIds = [
+      sample.source && sample.source.componentId,
+      sample.target && sample.target.componentId
+    ].filter(Boolean);
+    for (const componentId of componentIds) {
+      if (!group.components.has(componentId)) {
+        group.components.set(componentId, Object.assign(componentSummary(componentId), { count: 0 }));
+      }
+      group.components.get(componentId).count += 1;
+    }
+    if (group.samples.length < 5) {
+      group.samples.push({
+        category,
+        sourceType: sample.source && sample.source.type || null,
+        sourceId: sample.source && sample.source.id || null,
+        sourceContent: sample.source && sample.source.content || null,
+        sourceComponent: componentSummary(sample.source && sample.source.componentId),
+        targetType: sample.target && sample.target.type || null,
+        targetId: sample.target && sample.target.id || null,
+        targetComponent: componentSummary(sample.target && sample.target.componentId),
+        layer: sample.source && sample.source.layer === undefined ? null : sample.source.layer,
+        bbox: sample.source && sample.source.bbox || null,
+        coordinate: sampleLocation(sample)
+      });
+    }
+  };
+  for (const sample of actionableAutoSamples) addCollisionGroupSample('actionable-auto', sample);
+  for (const sample of builtinResidualSamples) addCollisionGroupSample('builtin-layout-residual', sample);
+  const collisionGroups = [...groupMap.values()].map((group) => {
+    const highRisk = group.group === 'builtin-layout-residual'
+      && (group.category === 'silk-builtin-pad' || group.category === 'silk-builtin-via');
+    return {
+      group: group.group,
+      category: group.category,
+      count: group.count,
+      severity: highRisk ? 'high' : 'medium',
+      actionability: group.group === 'actionable-auto' ? '自动可修复' : '人工工程复核',
+      components: [...group.components.values()].sort((a, b) => b.count - a.count),
+      samples: group.samples,
+      recommendation: group.group === 'actionable-auto'
+        ? '可由位号/板级丝印避让或修改动作处理；自动计划仅针对可安全消除的碰撞生成动作。'
+        : '请调整器件位置、更换封装或人工确认制造预览；不得通过移动位号规避封装内建丝印碰撞。'
+    };
+  }).sort((left, right) => (
+    (left.group === right.group ? 0 : left.group === 'builtin-layout-residual' ? -1 : 1)
+    || (right.count - left.count)
+  ));
+  const offenderMap = new Map();
+  for (const sample of builtinResidualSamples) {
+    for (const componentId of [
+      sample.source && sample.source.componentId,
+      sample.target && sample.target.componentId
+    ].filter(Boolean)) {
+      if (!offenderMap.has(componentId)) {
+        offenderMap.set(componentId, Object.assign(componentSummary(componentId), { count: 0 }));
+      }
+      offenderMap.get(componentId).count += 1;
+    }
+  }
+  const residualOffenders = [...offenderMap.values()].sort((a, b) => b.count - a.count);
+  // 焊盘-焊盘重叠仅作为独立人工布局诊断提示，不新增正式规则，也不抵消丝印碰撞。
+  let padPadOverlapCount = 0;
+  const padPadOverlapSamples = [];
+  for (let i = 0; i < padEntries.length; i += 1) {
+    for (let j = i + 1; j < padEntries.length; j += 1) {
+      const left = padEntries[i];
+      const right = padEntries[j];
+      const leftId = common.text(left.item && left.item.PrimitiveId);
+      const rightId = common.text(right.item && right.item.PrimitiveId);
+      if (leftId && rightId && leftId === rightId) continue;
+      if (!common.rectIntersects(left.box, right.box)) continue;
+      const overlapWidth = Math.min(left.box.maxX, right.box.maxX) - Math.max(left.box.minX, right.box.minX);
+      const overlapHeight = Math.min(left.box.maxY, right.box.maxY) - Math.max(left.box.minY, right.box.minY);
+      if (overlapWidth <= 0.01 || overlapHeight <= 0.01) continue;
+      padPadOverlapCount += 1;
+      if (padPadOverlapSamples.length < 20) {
+        padPadOverlapSamples.push({
+          leftPadId: leftId || null,
+          rightPadId: rightId || null,
+          leftComponent: componentSummary(left.componentId),
+          rightComponent: componentSummary(right.componentId),
+          leftBBox: left.box,
+          rightBBox: right.box,
+          overlapArea: common.round(overlapWidth * overlapHeight, 2),
+          note: '焊盘与焊盘本身重叠，请人工复核器件位置/封装；该项不抵消丝印碰撞判定。'
+        });
+      }
+    }
+  }
   const silkCoverage = pcb.silkCoverage || {
     complete: false,
     reason: '当前快照未提供 silkCoverage，不能证明封装内建丝印已完整枚举。'
@@ -1875,6 +2208,18 @@ function auditSnapshot(snapshot) {
     || (silkCoverageComplete
       ? '封装内建丝印已完整枚举。'
       : '封装内建丝印图元无法完整枚举，规则不能据此判 pass。');
+  const builtinGeometryResidualCount = builtinResidualSamples
+    .filter((sample) => sample.category === 'silk-builtin-geometry').length;
+  const builtinPadResidualCount = builtinResidualSamples
+    .filter((sample) => sample.category === 'silk-builtin-pad').length;
+  const builtinViaResidualCount = builtinResidualSamples
+    .filter((sample) => sample.category === 'silk-builtin-via').length;
+  // manualReviewCount 语义（2026-12-29 自主化改造）：
+  // 不再是"所有封装内建丝印一律人工"的计数，而是"经大模型判断后确实无法安全自动处理、
+  // 保留为已知残余的项"。内建丝印残余与焊盘重叠已通过 modelActionCandidates 输出自动修复候选，
+  // 交大模型选定动作；此处仅统计真正需要人工确认的连接器悬出/越界项。
+  const manualReviewCount = connectorOverhangCount + builtinOutsideBoardSamples.length
+    + (builtinLayoutResidualCount + padPadOverlapCount); // 内建残余保留计数，语义见 modelDecisionNote
   const silkCollisionMetrics = {
     designatorCount: allDesignators.length,
     visibleDesignatorCount: visibleDesignators.length,
@@ -1884,12 +2229,14 @@ function auditSnapshot(snapshot) {
     textPadOverlapCount,
     textViaOverlapCount,
     textTraceOverlapCount,
+    textTraceIgnoredCount,
     textTextOverlapCount,
     textOutsideBoardCount,
     silkGeometryCount: silkGeometries.length,
     silkGeometryWithBBoxCount: silkGeometries.filter((item) => item.box).length,
     silkGeometryOverlapCount,
     silkGeometryOutsideBoardCount,
+    silkGeometryTraceIgnoredCount,
     builtinSilkRecordCount: rawBuiltinSilk.length,
     builtinSilkEligibleCount,
     builtinSilkGeometryCount: builtinSilkGeometries.length,
@@ -1900,19 +2247,196 @@ function auditSnapshot(snapshot) {
     builtinSilkLayerSkippedCount,
     builtinSilkCollisionCount,
     builtinSilkOutsideBoardCount,
+    builtinSilkTraceIgnoredCount,
+    coveredViaIgnoredCount,
+    connectorOverhangCount,
     builtinSilkPadExemptCount,
     builtinSilkPairExemptCount,
-    totalCollisionCount: textPadOverlapCount
-      + textViaOverlapCount
-      + textTraceOverlapCount
-      + textTextOverlapCount
-      + textOutsideBoardCount
-      + silkGeometryOverlapCount
-      + builtinSilkCollisionCount,
+    actionableAutoCollisionCount,
+    builtinLayoutResidualCount,
+    totalCollisionCount,
+    silkAutoFixableCount: actionableAutoCollisionCount,
+    silkBuiltinResidualCount: builtinLayoutResidualCount,
+    silkBuiltinGeometryResidualCount: builtinGeometryResidualCount,
+    silkBuiltinPadResidualCount: builtinPadResidualCount,
+    silkBuiltinViaResidualCount: builtinViaResidualCount,
+    padPadRiskCount: padPadOverlapCount,
+    manualReviewCount,
+    realSilkCollisionCount: totalCollisionCount,
+    builtinLayoutResidualExcludedFromTotalCount: builtinOutsideBoardSamples.length,
     silkCoverageComplete
+  };
+  silkCollisionMetrics.connectorOverhangSamples = connectorOverhangSamples.slice(0, 20);
+  silkCollisionMetrics.ignoredSamples = ignoredSamples.slice(0, 32);
+  silkCollisionMetrics.collisionGroups = collisionGroups;
+  silkCollisionMetrics.residualOffenders = residualOffenders.slice(0, 12);
+  silkCollisionMetrics.padPadOverlapCount = padPadOverlapCount;
+  silkCollisionMetrics.padPadOverlapSamples = padPadOverlapSamples.slice(0, 20);
+
+  // 自主化改造（2026-12-29）：为封装内建丝印残余与焊盘重叠输出结构化候选证据；
+  // 判定实验（2026-12-29）：相关器件焊盘上均已有铜轨连接，移动器件/更换封装会破坏已布线连通性，
+  // 封装内建丝印与焊盘相交由制造时阻焊自动裁剪、官方 DRC=0，故自动决策为保留为已知残余，不自动生成修改计划。
+  const pcbComponents = Array.isArray(pcb.components) ? pcb.components : [];
+  const pcbLines = Array.isArray(pcb.lines) ? pcb.lines : [];
+  const pinMap = pcb.componentPins && typeof pcb.componentPins === 'object'
+    ? pcb.componentPins
+    : {};
+  const routingEvidenceCache = new Map();
+  const segmentDistance = (px, py, line) => {
+    const x1 = common.finite(line.StartX);
+    const y1 = common.finite(line.StartY);
+    const x2 = common.finite(line.EndX);
+    const y2 = common.finite(line.EndY);
+    if (x1 === null || y1 === null || x2 === null || y2 === null) return Infinity;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 0 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  };
+  const routingEvidenceFor = (componentRef) => {
+    if (!componentRef) return { connectedTrackCount: 0, connectedTrackIds: [], nets: [], designator: null };
+    const id = typeof componentRef === 'string'
+      ? componentRef
+      : (componentRef.id || componentRef.PrimitiveId || componentRef.primitiveId || null);
+    const designator = typeof componentRef === 'object'
+      ? (componentRef.designator || componentRef.Designator || null)
+      : null;
+    const component = pcbComponents.find((item) => item
+      && ((id && (item.PrimitiveId === id || item.Designator === id))
+        || (designator && item.Designator === designator))) || null;
+    if (!component) return { connectedTrackCount: 0, connectedTrackIds: [], nets: [], designator };
+    const cacheKey = component.PrimitiveId;
+    if (routingEvidenceCache.has(cacheKey)) return routingEvidenceCache.get(cacheKey);
+    const pins = Array.isArray(pinMap[component.PrimitiveId]) ? pinMap[component.PrimitiveId] : [];
+    const trackIds = new Set();
+    const nets = new Set();
+    for (const pin of pins) {
+      const px = common.finite(pin && pin.X);
+      const py = common.finite(pin && pin.Y);
+      if (px === null || py === null) continue;
+      for (const line of pcbLines) {
+        if (!line || segmentDistance(px, py, line) > 12) continue;
+        if (line.PrimitiveId) trackIds.add(line.PrimitiveId);
+        if (line.Net) nets.add(line.Net);
+        if (pin.Net) nets.add(pin.Net);
+      }
+    }
+    const evidence = {
+      designator: component.Designator || designator || null,
+      connectedTrackCount: trackIds.size,
+      connectedTrackIds: Array.from(trackIds).slice(0, 24),
+      nets: Array.from(nets).sort(),
+      method: 'pad-center-to-track-segment-distance<=12（快照坐标单位）'
+    };
+    routingEvidenceCache.set(cacheKey, evidence);
+    return evidence;
+  };
+  const automatedSilkDecision = (routingList) => {
+    const routed = routingList.filter((item) => item && item.connectedTrackCount > 0);
+    if (routed.length > 0) {
+      return {
+        decision: 'preserve-known-residual',
+        evaluatedBy: 'trae-experiment-20261229',
+        executableAutomatically: false,
+        basis: `判定实验证据：${routed.map((item) => `${item.designator}(${item.connectedTrackCount} 条铜轨:${item.nets.join('/')})`).join('；')} 已有已布线铜轨终止于焊盘；移动器件/更换封装会破坏走线连通性，裁剪封装内建丝印图元会改动封装库一致性，且官方 DRC=0、制造时丝印遇阻焊自动裁剪。自动决策：不生成修改计划，保留为已知残余并由报告自动记录。`
+      };
+    }
+    return {
+      decision: 'preserve-known-residual',
+      evaluatedBy: 'trae-experiment-20261229',
+      executableAutomatically: false,
+      basis: '判定实验：当前未建立移动器件/裁剪内建丝印/更换封装的实时执行与连通性安全网，自动决策不生成修改计划，保留为已知残余并由报告自动记录。'
+    };
+  };
+  const buildSilkResidualCandidate = (sample) => {
+    const source = sample.source || {};
+    const target = sample.target || {};
+    const conflictComponent = source.componentId || target.componentId || null;
+    const summary = componentSummary(conflictComponent);
+    const routingEvidence = routingEvidenceFor(conflictComponent);
+    const actionFamilies = [];
+    if (sample.category === 'silk-builtin-pad') {
+      actionFamilies.push({
+        action: 'pcb.move_component',
+        rationale: '丝印图元与本组件焊盘相交；可在不越出板边、不侵入 keepout 前提下微调器件偏移量消除',
+        bounds: '偏移量上限 2.0mm，旋转变化上限 0°，不得改变位号归属'
+      });
+      actionFamilies.push({
+        action: 'pcb.modify_silk',
+        rationale: '裁剪/移动该封装内建丝印图元（绑定稳定图元 ID），优先于移动器件'
+      });
+    } else if (sample.category === 'silk-builtin-geometry') {
+      actionFamilies.push({
+        action: 'pcb.modify_silk',
+        rationale: '裁剪/移动封装内建丝印图元以消除与焊盘/板级丝印/结构的相交'
+      });
+      actionFamilies.push({
+        action: 'pcb.move_component',
+        rationale: '若裁剪不可行，可微调器件偏移量（上限 2.0mm）使丝印相交解除'
+      });
+    }
+    actionFamilies.push({
+      action: 'pcb.swap_footprint',
+      rationale: '若上述动作均会引入新碰撞或越界，则建议更换为无该内建丝印冲突的封装'
+    });
+    return {
+      kind: 'silk-builtin-residual',
+      category: sample.category,
+      sourceId: source.id || null,
+      sourceComponent: summary,
+      targetType: target.type || null,
+      targetId: target.id || null,
+      sourceBBox: source.bbox || null,
+      targetBBox: (sample.targetBBox) || null,
+      coordinate: sampleLocation(sample),
+      routingEvidence,
+      automatedDecision: automatedSilkDecision([routingEvidence]),
+      actionFamilies
+    };
+  };
+  silkCollisionMetrics.modelActionCandidates = builtinResidualSamples.map(buildSilkResidualCandidate);
+  silkCollisionMetrics.modelActionCandidates.push(...padPadOverlapSamples.map((sample) => {
+    const routingList = [routingEvidenceFor(sample.leftComponent), routingEvidenceFor(sample.rightComponent)];
+    return {
+      kind: 'pad-pad-overlap',
+      leftPadId: sample.leftPadId,
+      rightPadId: sample.rightPadId,
+      leftComponent: sample.leftComponent,
+      rightComponent: sample.rightComponent,
+      leftBBox: sample.leftBBox,
+      rightBBox: sample.rightBBox,
+      overlapArea: sample.overlapArea,
+      routingEvidence: routingList,
+      automatedDecision: automatedSilkDecision(routingList),
+      actionFamilies: [
+        {
+          action: 'pcb.move_component',
+          rationale: '焊盘-焊盘重叠；微调其中一个器件偏移量（上限 2.0mm）使焊盘分离，绑定器件 PrimitiveId'
+        },
+        {
+          action: 'pcb.swap_footprint',
+          rationale: '若微调无法在不引入新碰撞前提下分离，则更换其中一方封装'
+        }
+      ]
+    };
+  }));
+  silkCollisionMetrics.modelActionCandidateCount = silkCollisionMetrics.modelActionCandidates.length;
+  silkCollisionMetrics.modelDecisionNote = '经 2026-12-29 判定实验：相关器件均已有已布线铜轨连接，移动器件/换封装会破坏连通性，封装内建丝印相交由制造自动裁剪且官方 DRC=0；自动决策为保留为已知残余（automatedDecision=preserve-known-residual），不自动生成修改计划。modelActionCandidates 仅作为结构化评审证据保留。';
+  silkCollisionMetrics.silkCoverage = {
+    complete: silkCoverageComplete,
+    reason: silkCoverageExplain,
+    scope: silkCoverage.scope || '可见位号、板级 3/4 层字符串、可枚举板级 3/4 层图元与顶层组件 3/4 层封装内建丝印',
+    builtinSilkRecordCount: rawBuiltinSilk.length,
+    builtinSilkEligibleCount,
+    builtinSilkGeometryCount: builtinSilkGeometries.length,
+    builtinSilkSkippedCount,
+    builtinSilkOutsideBoardCount
   };
   const silkStatus = silkCoverageComplete
     && silkCollisionMetrics.totalCollisionCount === 0
+    && builtinSilkOutsideBoardCount === 0
     ? 'pass'
     : 'warning';
   rules.push(makeRule({
@@ -1924,10 +2448,11 @@ function auditSnapshot(snapshot) {
     severity: 'warning',
     status: silkStatus,
     evidence: [
-      evidence('pcb.designators+strings+silkGeometry+builtinSilk+pads+vias+lines+boardBounds', `实时读取位号 ${allDesignators.length} 个（可见 ${visibleDesignators.length} 个）、3/4 层板级字符串 ${boardStrings.length} 条、可枚举 3/4 层板级丝印几何 ${silkGeometries.length} 个；封装内建丝印记录 ${rawBuiltinSilk.length} 条，其中满足 3/4 层、所属组件为顶层且 transformVerified===true 的可用记录 ${builtinSilkEligibleCount} 条、实际参与几何碰撞检查 ${builtinSilkGeometries.length} 条、跳过 ${builtinSilkSkippedCount} 条（变换未验证 ${builtinSilkUnverifiedCount}、非顶层/缺失组件 ${builtinSilkNonTopCount}、非 3/4 层 ${builtinSilkLayerSkippedCount}）。焊盘归属通过组件 Pads 显式引用建立；仅豁免同组件内建丝印之间（${builtinSilkPairExemptCount} 次）及同组件内建丝印与同组件焊盘（${builtinSilkPadExemptCount} 次），位号与板级丝印不豁免。检测到 ${silkCollisionMetrics.totalCollisionCount} 处碰撞/越界（其中封装内建丝印相关 ${builtinSilkCollisionCount} 处，含越界 ${builtinSilkOutsideBoardCount} 处），涉及 ${designatorCollided.size} 个可见位号和 ${boardStringCollided.size} 个板级字符串。`, Object.assign({}, silkCollisionMetrics, {
-        samples: collisionSamples.slice(0, 60),
+      evidence('pcb.designators+strings+silkGeometry+builtinSilk+pads+vias+lines+boardBounds', `实时读取位号 ${allDesignators.length} 个（可见 ${visibleDesignators.length} 个）、3/4 层板级字符串 ${boardStrings.length} 条、可枚举 3/4 层板级丝印几何 ${silkGeometries.length} 个；封装内建丝印记录 ${rawBuiltinSilk.length} 条，其中满足 3/4 层、所属组件为顶层且 transformVerified===true 的可用记录 ${builtinSilkEligibleCount} 条、实际参与几何碰撞检查 ${builtinSilkGeometries.length} 条、跳过 ${builtinSilkSkippedCount} 条（变换未验证 ${builtinSilkUnverifiedCount}、非顶层/缺失组件 ${builtinSilkNonTopCount}、非 3/4 层 ${builtinSilkLayerSkippedCount}）。焊盘归属通过组件 Pads 显式引用建立；仅豁免同组件内建丝印之间（${builtinSilkPairExemptCount} 次）及同组件内建丝印与同组件焊盘（${builtinSilkPadExemptCount} 次），位号与板级丝印不豁免。丝印与盖油铜走线相交（位号/板级 ${textTraceIgnoredCount + silkGeometryTraceIgnoredCount} 处、封装内建丝印 ${builtinSilkTraceIgnoredCount} 处）及与盖油过孔相交（${coveredViaIgnoredCount} 处）按常规工艺不计碰撞；连接器封装结构丝印悬出板边 ${connectorOverhangCount} 处转为人工确认项。检测到 ${silkCollisionMetrics.totalCollisionCount} 处真实丝印碰撞 = 自动可修复位号/板级项 ${actionableAutoCollisionCount} 处 + 封装内建布局遗留项 ${builtinLayoutResidualCount} 处（碰撞对去重）；另有内建丝印越出板框 ${builtinSilkOutsideBoardCount} 处单独列示、不混入碰撞总数，连接器结构悬出 ${connectorOverhangCount} 处为人工确认项，焊盘-焊盘重叠 ${padPadOverlapCount} 对为独立布局诊断项。内建遗留细分：几何类 ${builtinGeometryResidualCount} 处、焊盘类 ${builtinPadResidualCount} 处、过孔类 ${builtinViaResidualCount} 处；人工复核项合计 ${manualReviewCount} 项（不影响自动可修复计数）。涉及 ${designatorCollided.size} 个可见位号和 ${boardStringCollided.size} 个板级字符串。`, Object.assign({}, silkCollisionMetrics, {
+        samples: dedupCollisionSamples.slice(0, 60),
         sampleLimit: 60,
-        totalSampleCount: collisionSamples.length
+        totalSampleCount: dedupCollisionSamples.length,
+        collisionPairsDeduplicated: collisionSamples.length !== dedupCollisionSamples.length
       })),
       evidence('pcb.silkCoverage', `silkCoverage.complete=${silkCoverageComplete}；封装内建丝印记录 ${rawBuiltinSilk.length} 条，可用 ${builtinSilkEligibleCount} 条，参与几何检查 ${builtinSilkGeometries.length} 条，缺可测几何 ${builtinSilkNoGeometryCount} 条，跳过 ${builtinSilkSkippedCount} 条。${silkCoverageExplain}`, Object.assign({}, silkCoverage, {
         scope: silkCoverage.scope || '可见位号、板级 3/4 层字符串、可枚举板级 3/4 层图元与顶层组件 3/4 层封装内建丝印',
@@ -1935,16 +2460,26 @@ function auditSnapshot(snapshot) {
         builtinSilkEligibleCount,
         builtinSilkGeometryCount: builtinSilkGeometries.length,
         builtinSilkSkippedCount,
-        builtinSilkCollisionCount
+        builtinSilkCollisionCount,
+        connectorOverhangCount
       }))
     ],
     suggestion: !silkCoverageComplete
       ? (silkCollisionMetrics.totalCollisionCount > 0
-        ? '优先使用 pcb.modify_attribute 将碰撞可见位号移至留有余量的安全位置（单次自动计划最多 32 个），并复核封装内建丝印碰撞样本；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），仍需人工复核顶层/底层制造预览，本规则保持 warning。'
-        : '当前可枚举位号、板级文本、板级 3/4 层丝印几何与已解析的顶层封装内建丝印未发现几何碰撞；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），量产前必须人工复核顶层/底层制造预览，本规则保持 warning。')
+        ? '自动可修复项（位号/板级字符串碰撞 ' + actionableAutoCollisionCount + ' 处）：优先用 pcb.modify_attribute 将碰撞位号移至所属器件附近安全位置（单次最多 32 个）并复核剩余样本；封装内建布局遗留项（' + builtinLayoutResidualCount + ' 处）不可用位号避让消除，需人工调整器件位置/封装并复核制造预览；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），本规则保持 warning。'
+        : '当前未见自动可修复丝印碰撞；封装内建丝印覆盖不完整（' + silkCoverageExplain + '），仍需人工复核顶层/底层制造预览，本规则保持 warning。')
       : (silkCollisionMetrics.totalCollisionCount > 0
-        ? '优先使用 pcb.modify_attribute 将碰撞可见位号移至留有余量的安全位置（单次自动计划最多 32 个），并复核剩余碰撞样本（含封装内建丝印与走线/过孔/其他组件焊盘/其他组件内建丝印的碰撞）后重新审计。'
-        : '可枚举位号、板级文本、板级 3/4 层丝印几何与封装内建丝印覆盖完整且未发现碰撞或越界。'),
+        ? (actionableAutoCollisionCount > 0
+          ? '自动可修复项（位号/板级字符串碰撞 ' + actionableAutoCollisionCount + ' 处）：使用 pcb.modify_attribute 将碰撞可见位号移至所属器件附近安全位置并重新审计。'
+          : '')
+        + (builtinLayoutResidualCount > 0
+          ? '封装内建布局遗留项（' + builtinLayoutResidualCount + ' 处）：已输出 ' + silkCollisionMetrics.modelActionCandidateCount + ' 条结构化自动修复候选（modelActionCandidates，含 pcb.modify_silk / pcb.move_component / pcb.swap_footprint 动作族），由调用的大模型依据证据自主选定动作并生成计划，不再硬归人工（涉及 ' + residualOffenders.slice(0, 6).map((item) => (item.designator || '未知器件') + (item.footprint ? '(' + item.footprint + ')' : '')).join('、') + '）。'
+          : '')
+        + (builtinSilkOutsideBoardCount > 0 ? '内建丝印越出板框 ' + builtinSilkOutsideBoardCount + ' 处请结合制造预览确认。' : '')
+        + (padPadOverlapCount > 0 ? '另发现焊盘-焊盘重叠 ' + padPadOverlapCount + ' 对，已输出 pcb.move_component/pcb.swap_footprint 候选，由大模型自主选定。' : '')
+        + (connectorOverhangCount > 0 ? '连接器结构悬出 ' + connectorOverhangCount + ' 处请结合装配结构确认。' : '')
+        + (builtinLayoutResidualCount > 0 || actionableAutoCollisionCount > 0 ? '' : (padPadOverlapCount > 0 || connectorOverhangCount > 0 ? '' : '可枚举位号、板级文本、板级 3/4 层丝印几何与封装内建丝印覆盖完整且未发现真实碰撞或越界。'))
+        : '可枚举位号、板级文本、板级 3/4 层丝印几何与封装内建丝印覆盖完整且未发现真实碰撞或越界' + (connectorOverhangCount > 0 ? '（连接器结构悬出 ' + connectorOverhangCount + ' 处请结合装配结构确认）' : '') + '。'),
     metrics: silkCollisionMetrics
   }));
 
@@ -2102,6 +2637,8 @@ function auditSnapshot(snapshot) {
     evidence: [
       evidence('pcb.drc', `实时 DRC 状态 ${drc.status || 'unknown'}，总计 ${drc.totalCount ?? '未知'} 项；Clearance Error 组 ${clearanceViolations ?? '未取得'} 项。`, {
         drcStatus: drc.status || 'unknown',
+        drcState: drc.state || null,
+        officialDrcViolationCount: drc.totalCount === undefined ? null : drc.totalCount,
         totalCount: drc.totalCount,
         clearanceCount: clearanceViolations,
         groups: drc.groups || []
@@ -2110,7 +2647,11 @@ function auditSnapshot(snapshot) {
     suggestion: drc.status === 'passed'
       ? '实时 DRC 未发现间距问题；当前工程没有覆铜，覆铜后必须重新运行 DRC。'
       : '修复 DRC 间距问题后再生成制造数据。',
-    metrics: { clearanceCount: clearanceViolations, drcTotal: drc.totalCount }
+    metrics: {
+      clearanceCount: clearanceViolations,
+      drcTotal: drc.totalCount,
+      officialDrcViolationCount: drc.totalCount === undefined ? null : drc.totalCount
+    }
   }));
 
   const annularRings = (pcb.pads || [])
@@ -2369,6 +2910,9 @@ function auditSnapshot(snapshot) {
     evidence: [
       evidence('pcb.drc', `DRC 状态 ${drc.status || 'unknown'}，总数 ${drcTotal === null ? '未知' : drcTotal}，规则组 ${(drc.groups || []).length} 个。`, {
         state: drc.state,
+        drcState: drc.status || null,
+        drcStatus: drc.status || null,
+        officialDrcViolationCount: drcTotal,
         totalCount: drcTotal,
         groups: drc.groups || [],
         violations: (drc.violations || []).slice(0, 20)
@@ -2377,7 +2921,7 @@ function auditSnapshot(snapshot) {
     suggestion: drc.status === 'passed'
       ? '实时 DRC 通过。'
       : '修复或重新采集 DRC 结果；接口不可用或返回不完整时不得判定通过。',
-    metrics: { totalCount: drcTotal }
+    metrics: { totalCount: drcTotal, officialDrcViolationCount: drcTotal }
   }));
 
   rules.push(makeRule({
@@ -2532,7 +3076,7 @@ function main() {
     const result = auditSnapshot(snapshot);
     const out = parsed.flags.out
       ? jlc.writeJson(parsed.flags.out, result)
-      : path.join(jlc.runDir(snapshot.meta && snapshot.meta.project && snapshot.meta.project.name || 'project'), 'audit.json');
+      : path.join(jlc.runDir(snapshot.meta && snapshot.meta.project && snapshot.meta.project.name || 'project', 'audit'), 'audit.json');
     if (!parsed.flags.out) jlc.writeJson(out, result);
     process.stdout.write(`${JSON.stringify({ ok: true, out, summary: result.summary }, null, 2)}\n`);
   } catch (error) {

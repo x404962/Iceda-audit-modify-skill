@@ -4,6 +4,7 @@
 const path = require('path');
 const jlc = require('./jlc');
 const common = require('./common');
+const titleBlockGeometry = require('./title-block-geometry');
 
 const SNAPSHOT_SCHEMA = 'jlc-eda-live/snapshot/1';
 
@@ -443,6 +444,133 @@ function __parsePolyPath(path, strokeWidth) {
         points.push(next);
         current = next;
       }
+      continue;
+    }
+
+    // 嘉立创 EDA 折线路径中的圆弧：[起点X, 起点Y, "ARC", 扫掠角度, 终点X, 终点Y]。
+    // 扫掠角以正/负区分旋转方向，按弦长与转角反算圆心，再按不超过 6° 的步长离散为线段。
+    if (operation === 'ARC') {
+      if (!current || !validNumbers || numbers.length < 3) {
+        unresolvedOperations.push({
+          operation,
+          index: operationIndex,
+          raw,
+          reason: !current ? '缺少圆弧起点' : '圆弧参数不是有效的角度与终点坐标'
+        });
+        continue;
+      }
+      const sweep = numbers[0];
+      const end = [numbers[numbers.length - 2], numbers[numbers.length - 1]];
+      const dx = end[0] - current[0];
+      const dy = end[1] - current[1];
+      const chord = Math.hypot(dx, dy);
+      const half = sweep * Math.PI / 360;
+      if (!Number.isFinite(sweep) || Math.abs(sweep) < 0.01 || chord < 1e-9
+        || Math.abs(Math.sin(half)) < 1e-9 || Math.abs(Math.tan(half)) < 1e-9) {
+        unresolvedOperations.push({
+          operation,
+          index: operationIndex,
+          raw,
+          reason: '圆弧角度或起终点退化'
+        });
+        continue;
+      }
+      const radius = chord / (2 * Math.abs(Math.sin(half)));
+      const offset = chord / (2 * Math.tan(half));
+      const normalX = -dy / chord;
+      const normalY = dx / chord;
+      const centerX = (current[0] + end[0]) / 2 + offset * normalX;
+      const centerY = (current[1] + end[1]) / 2 + offset * normalY;
+      const startAngle = Math.atan2(current[1] - centerY, current[0] - centerX);
+      const sweepRad = sweep * Math.PI / 180;
+      const steps = Math.max(3, Math.ceil(Math.abs(sweep) / 6));
+      const samples = [];
+      for (let step = 1; step <= steps; step += 1) {
+        samples.push({ t: step / steps, angle: startAngle + sweepRad * (step / steps) });
+      }
+      // 把 0/90/180/270 度极值点加入采样，保证外接矩形精确。
+      for (const cardinal of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
+        let delta = cardinal - startAngle;
+        while (delta <= 0) delta += Math.PI * 2;
+        while (delta > Math.PI * 2) delta -= Math.PI * 2;
+        if (sweepRad > 0 && delta < sweepRad) {
+          samples.push({ t: delta / sweepRad, angle: cardinal });
+        } else if (sweepRad < 0) {
+          let negative = delta - Math.PI * 2;
+          if (negative > sweepRad) {
+            samples.push({ t: negative / sweepRad, angle: cardinal });
+          }
+        }
+      }
+      samples.sort((left, right) => left.t - right.t);
+      let previous = current;
+      for (const sample of samples) {
+        const isEnd = sample.t >= 1 - 1e-9;
+        const next = isEnd
+          ? end
+          : [centerX + radius * Math.cos(sample.angle), centerY + radius * Math.sin(sample.angle)];
+        if (Math.abs(next[0] - previous[0]) <= 1e-9 && Math.abs(next[1] - previous[1]) <= 1e-9) {
+          continue;
+        }
+        segments.push({
+          operation: 'L',
+          index: operationIndex,
+          startX: previous[0],
+          startY: previous[1],
+          endX: next[0],
+          endY: next[1],
+          start: previous.slice(),
+          end: next.slice()
+        });
+        points.push(next);
+        previous = next;
+      }
+      current = end;
+      continue;
+    }
+
+    // 圆形轮廓：["CIRCLE", 圆心X, 圆心Y, 半径]。
+    if (operation === 'CIRCLE') {
+      if (!validNumbers || numbers.length < 3 || numbers[2] <= 0) {
+        unresolvedOperations.push({
+          operation,
+          index: operationIndex,
+          raw,
+          reason: '圆参数不是有效的圆心与正半径'
+        });
+        continue;
+      }
+      const centerX = numbers[0];
+      const centerY = numbers[1];
+      const radius = numbers[2];
+      const steps = 32;
+      const circleStart = points.length;
+      for (let step = 0; step < steps; step += 1) {
+        const angle = (Math.PI * 2 * step) / steps;
+        const next = [
+          centerX + radius * Math.cos(angle),
+          centerY + radius * Math.sin(angle)
+        ];
+        points.push(next);
+        const following = step + 1 < steps
+          ? [
+            centerX + radius * Math.cos((Math.PI * 2 * (step + 1)) / steps),
+            centerY + radius * Math.sin((Math.PI * 2 * (step + 1)) / steps)
+          ]
+          : points[circleStart].slice();
+        segments.push({
+          operation: 'L',
+          index: operationIndex,
+          startX: next[0],
+          startY: next[1],
+          endX: following[0],
+          endY: following[1],
+          start: next.slice(),
+          end: following.slice()
+        });
+      }
+      points.push(points[circleStart].slice());
+      current = points[circleStart].slice();
       continue;
     }
 
@@ -1345,6 +1473,70 @@ function pageGeometry(page) {
   return null;
 }
 
+// 标题栏固定障碍几何：只有真实 API 结构、经校验的显式 BBox 或经黄金夹具校准且显式启用的内嵌模板推导才能标记 ready；
+// 禁止把 titleBlockData.Width/Height 页面外框或硬编码 A4 猜测当作标题栏区域。
+function titleBlockGeometryInfo(page) {
+  const source = page || {};
+  const provided = source.titleBlockGeometry && typeof source.titleBlockGeometry === 'object'
+    ? source.titleBlockGeometry
+    : null;
+  if (provided && typeof provided.status === 'string') {
+    const box = common.normalizeBox(provided.box || provided.titleBlockBox);
+    const reliable = provided.reliable === true && box && box.width > 0 && box.height > 0;
+    let status = 'manual';
+    if (provided.status === 'not_applicable') status = 'not_applicable';
+    else if (reliable) status = 'ready';
+    else if (provided.status === 'blocked') status = 'blocked';
+    return {
+      titleBlockGeometry: Object.assign({}, provided, {
+        box: status === 'ready' ? box : null,
+        source: common.text(provided.source) || (status === 'not_applicable' ? 'not_applicable' : 'unresolved'),
+        reliable: status === 'ready',
+        derivation: common.text(provided.derivation) || (status === 'not_applicable'
+          ? '页面 showTitleBlock=false，未启用标题栏。'
+          : status === 'blocked'
+            ? '标题栏几何来源校验失败，已阻塞。'
+            : '标题栏几何不可用，需人工确认。')
+      }),
+      titleBlockAvoidanceStatus: status
+    };
+  }
+  if (source.showTitleBlock !== true) {
+    return {
+      titleBlockGeometry: {
+        box: null,
+        source: 'not_applicable',
+        reliable: false,
+        derivation: '页面 showTitleBlock=false，未启用标题栏。'
+      },
+      titleBlockAvoidanceStatus: 'not_applicable'
+    };
+  }
+  if (provided && provided.reliable === true) {
+    const box = common.normalizeBox(provided.box);
+    if (box && box.width > 0 && box.height > 0) {
+      return {
+        titleBlockGeometry: {
+          box,
+          source: common.text(provided.source) || 'explicit-page-box',
+          reliable: true,
+          derivation: common.text(provided.derivation) || '页面提供了可验证的标题栏 BBox。'
+        },
+        titleBlockAvoidanceStatus: 'ready'
+      };
+    }
+  }
+  return {
+    titleBlockGeometry: {
+      box: null,
+      source: 'unresolved',
+      reliable: false,
+      derivation: '实时 CLI 的 getAllSchematicPagesInfo/getSchematicPageInfo 仅暴露 showTitleBlock 与 titleBlockData 字段，未返回标题栏或图框 BBox；不得由 Width/Height 或硬编码模板尺寸猜测。'
+    },
+    titleBlockAvoidanceStatus: 'manual'
+  };
+}
+
 function rectangleFallbackBox(item) {
   if (!item || typeof item !== 'object') return null;
   const x = Number(item.TopLeftX !== undefined ? item.TopLeftX : item.X);
@@ -1384,8 +1576,11 @@ function normalizeSchematic(raw) {
       return Object.assign({}, item, { BBox: fallback });
     });
     const polygons = (Array.isArray(page.polygons) ? page.polygons : []).map(normalizePathRecord);
+    const titleBlockInfo = titleBlockGeometryInfo(page);
     return Object.assign({}, page, {
       geometry: pageGeometry(page),
+      titleBlockGeometry: titleBlockInfo.titleBlockGeometry,
+      titleBlockAvoidanceStatus: titleBlockInfo.titleBlockAvoidanceStatus,
       rectangles,
       polygons
     });
@@ -1699,6 +1894,20 @@ function captureSnapshot(options) {
     || (schematicItems.find((item) => item && item.parentProjectUuid) || {}).parentProjectUuid
     || (pcbItems.find((item) => item && item.parentProjectUuid) || {}).parentProjectUuid
     || null;
+  const normalizedSchematic = normalizeSchematic(raw.schematic);
+  const titleBlockContext = o.titleBlockGeometryContext || {};
+  titleBlockGeometry.enrichSchematic(normalizedSchematic, {
+    projectRoot: o.projectInfo.projectRoot,
+    projectId,
+    projectName: o.projectInfo.name,
+    explicitRecords: titleBlockContext.explicitRecords || [],
+    explicitDefaults: titleBlockContext.explicitDefaults || {},
+    explicitFilePath: titleBlockContext.explicitFilePath || null,
+    calibration: titleBlockContext.calibration || null,
+    calibrationFilePath: titleBlockContext.calibrationFilePath || null,
+    modelSelectedConvention: titleBlockContext.modelSelectedConvention || null,
+    enableTemplateDerivation: o.enableTitleBlockTemplateDerivation === true
+  });
   return {
     schema: SNAPSHOT_SCHEMA,
     meta: {
@@ -1727,7 +1936,7 @@ function captureSnapshot(options) {
       sections: raw.sections || [],
       collectionRetries: raw.collectionRetries || []
     },
-    schematic: normalizeSchematic(raw.schematic),
+    schematic: normalizedSchematic,
     pcb: normalizePcb(raw.pcb),
     collectionStatus: raw.collectionStatus || {}
   };
@@ -1752,7 +1961,7 @@ function main() {
     });
     const out = parsed.flags.out
       ? jlc.writeJson(parsed.flags.out, snapshot)
-      : path.join(jlc.runDir(projectInfo.name), 'snapshot.json');
+      : path.join(jlc.runDir(projectInfo.name, 'snapshot'), 'snapshot.json');
     if (!parsed.flags.out) jlc.writeJson(out, snapshot);
     process.stdout.write(`${JSON.stringify({
       ok: true,
@@ -1773,5 +1982,6 @@ module.exports = {
   captureSnapshot,
   normalizeSchematic,
   normalizePcb,
-  pageGeometry
+  pageGeometry,
+  titleBlockGeometryInfo
 };

@@ -2,26 +2,33 @@
 
 所有实时读取和修改都通过 `scripts/run.js` 调用本机嘉立创 EDA CLI。修改计划只能由当前实时快照生成，或由外部提供并通过同一基线校验；禁止预填属性键、图元 ID、文档 UUID 或坐标。
 
-## 允许的十类动作
+## 允许的动作（基础十类 + 自主化三类）
 
 | 动作类型 | 作用 | 核心约束 |
 | --- | --- | --- |
 | `sch.add_text` | 在原理图页面新增文本 | 页面、几何和文本边界必须匹配基线且位于页面内；禁止重复文本 |
 | `sch.update_component_attribute` | 更新器件属性值、显隐或位置 | 器件、属性键和原值必须存在于实时页面；禁止盲猜属性键 |
-| `sch.add_rectangle` | 在原理图页面新建模块分区矩形 | 参数严格限定为 `projectId/schematicName/pageName/x/y/width/height/rotation` 8 个字段；坐标从左上角起（`minX=x`、`minY=y`、`maxX=x+width`、`maxY=y+height`）；仅轴对齐 `rotation===0`；页面内且避让器件、引脚、导线、文本、既有矩形和有效闭合多边形 |
+| `sch.add_rectangle` | 在原理图页面新建模块分区矩形 | 参数严格限定为 `projectId/schematicName/pageName/x/y/width/height/rotation` 8 个字段；坐标从左上角起（`minX=x`、`minY=y`、`maxX=x+width`、`maxY=y+height`）；仅轴对齐 `rotation===0`；位于页面内；按模块归属完整包围本模块标题+器件+引脚+可见属性+连通导线内容，且互不重叠、不侵入其他模块内容、既有矩形、有效闭合多边形或框外说明文本 |
 | `pcb.create_string` | 新建板级丝印文本 | 文本实际边界必须位于实时板框内；禁止重复文本 |
 | `pcb.modify_string` | 修改既有丝印 | 目标图元必须匹配基线；修改后的完整文本框不得越界 |
 | `pcb.modify_component` | 修改 PCB 器件 | 目标器件必须匹配基线；新位置位于板框内 |
 | `pcb.modify_line` | 修改 PCB 走线 | 目标走线和当前状态必须匹配基线；修改端点位于板框内 |
 | `pcb.create_via` | 新建过孔 | 外径必须大于孔径，过孔外缘位于板框内 |
 | `pcb.create_line` | 新建走线 | 起终点不得重合且位于板框内，参数符合线层与正数校验 |
-| `pcb.modify_attribute` | 修改 PCB 属性（含位号丝印） | 支持完整 16 个可修改字段（`layer/x/y/key/value/keyVisible/valueVisible/fontFamily/fontSize/lineWidth/alignMode/rotation/reverse/expansion/mirror/primitiveLock`），禁止提交 `PrimitiveId/ParentPrimitiveId`；目标必须匹配基线，位号须可见、未锁定、3/4 层、文本框在板框内并避让障碍物；单次自动计划最多移动 32 个位号 |
+| `pcb.modify_attribute` | 修改 PCB 属性（含位号丝印） | 支持完整 16 个可修改字段（`layer/x/y/key/value/keyVisible/valueVisible/fontFamily/fontSize/lineWidth/alignMode/rotation/reverse/expansion/mirror/primitiveLock`），禁止提交 `PrimitiveId/ParentPrimitiveId`；目标必须匹配基线，位号须可见、未锁定、3/4 层、文本框在板框内并避让焊盘、开窗过孔与其他丝印（普通盖油走线/过孔不作为障碍）；自动避让在所属器件附近按最小位移搜索并受 `maxMoveDistance` 限制；单次自动计划最多移动 32 个位号 |
+| `pcb.move_component`（自主化 2026-12-29） | 微调器件偏移使内建丝印脱离相邻焊盘/焊盘重叠 | 受控（`controlled:true`）；绑定 `baselineX/baselineY`、`maxOffsetMm`、`maxRotationDelta` 与 `keepoutProtection`；已布线器件（keepout 命中）禁止移动，降级保留残余并建议 `pcb.swap_footprint` |
+| `pcb.modify_silk`（自主化 2026-12-29） | 裁剪/移动封装内建丝印图元 | 受控；绑定 `silkPrimitiveId/componentId`、`clipBox/baselineBox`；内建丝印为封装库子记录，仅当存在可靠实时 API 时执行，否则保留残余 |
+| `pcb.swap_footprint`（自主化 2026-12-29） | 更换器件封装（如 C0805→C0603、DIP-8→SOIC-8） | 高风险：受控；绑定 `targetFootprintName/targetFootprintId/baselineFootprintName`；换封装后走线断开需重新布线，仅由大模型依据证据自主选定，默认不启用 |
 
 计划动作还必须包含来源规则 ID、原因和预期变化。`scripts/plan.js` 的字段白名单、数值类型、层与尺寸校验不得绕过。
 
-`pcb_silk_no_overlap` 依赖快照中的 `pcb.designators`、`pcb.strings`、板级 3/4 层丝印几何、`pcb.builtinSilk`（仅 3/4 层、组件为顶层、`transformVerified===true`）和 `pcb.silkCoverage` 完整性标记：快照未证明封装内建丝印完整枚举时，规则不得判 `pass`，只能以现有碰撞证据给出 `warning`。焊盘与组件必须通过组件 `Pads` 显式引用建立关联，禁止用 `PrimitiveId.startsWith(componentId)` 猜测；仅豁免同组件内建丝印之间及同组件内建丝印与同组件焊盘，位号不得豁免自身封装内建丝印。
+受控修复选项 `--repair-existing-frames` 额外允许 `sch.remove_rectangle`（不在普通十类动作白名单内，仅当 `plan.meta.repairExistingFrames===true` 且动作为 `controlled:true`）：只能删除从本目录/显式历史计划与回执中证明由本 Skill 旧版本创建、页面/图元 ID/几何/样式与当前基线一致且未被修改的旧模块框；必须先完成备份，再执行前置复核、删除动作独立回读与强制新会话回读；任何不匹配一律拒绝删除。默认流程不删除任何既有/用户矩形。
 
-`sch_modular_zone` 以同页真实矩形或有效闭合多边形是否完整包围正式模块标题（`◆`）为判定依据；有效闭合多边形须满足 `parseStatus.complete===true`、`closed===true` 且 `BBox` 宽高均大于 0。多边形读取失败时规则为 `blocked`，解析不完整时为 `unknown`，证据须列出矩形数、多边形数、闭合数、解析不完整数、读取状态与覆盖数。自动计划使用 `sch.add_rectangle` 创建避让后的分区框。
+`pcb_silk_no_overlap` 依赖快照中的 `pcb.designators`、`pcb.strings`、板级 3/4 层丝印几何、`pcb.builtinSilk`（仅 3/4 层、组件为顶层、`transformVerified===true`）和 `pcb.silkCoverage` 完整性标记：快照未证明封装内建丝印完整枚举时，规则不得判 `pass`，只能以现有碰撞证据给出 `warning`。焊盘与组件必须通过组件 `Pads` 显式引用建立关联，禁止用 `PrimitiveId.startsWith(componentId)` 猜测；仅豁免同组件内建丝印之间及同组件内建丝印与同组件焊盘，位号不得豁免自身封装内建丝印。丝印判定口径：位号/板级丝印/封装内建丝印与焊盘、其他丝印、板边真实碰撞按碰撞对去重计入 `totalCollisionCount = actionableAutoCollisionCount + builtinLayoutResidualCount`；普通盖油走线与盖油过孔不计碰撞（保留 ignored 计数与 `ignoredSamples`）；内建丝印越出板框单独计 `builtinSilkOutsideBoardCount` 且不混入碰撞总数；连接器封装在焊盘位于板内且丝印紧邻/部分伸出板边时为 `connectorOverhangCount` 确认项。自主化（2026-12-29）：内建丝印残余（`builtinLayoutResidualCount`）与焊盘重叠（`padPadOverlapCount`）不再硬归"一律人工"，而是输出结构化自动修复候选 `modelActionCandidates`（每处含冲突器件对/封装/类型/坐标/动作族：`pcb.modify_silk` 裁剪移动内建丝印、`pcb.move_component` 微调器件偏移、`pcb.swap_footprint` 换封装），由调用的大模型依据证据自主选定动作并生成计划；安全网（隔离副本碰撞检测、回读、前后 fingerprint、回滚）仍为硬证据门禁。`collisionGroups` 加分分类数量/severity/组件封装/样本；`silkCoverage.complete` 依赖 `__parsePolyPath` 完整解析 `L/ARC/CIRCLE` 等路径操作；仅 `totalCollisionCount===0 && builtinSilkOutsideBoardCount===0 && complete` 才 `pass`。
+
+`sch_modular_zone` 复用规划模块归属，不仅判断标题是否在框内，还校验模块全部内容是否被完整包围、有无其他模块对象侵入/框重叠/越界/标题栏障碍；标题在框内但缺少任意内容时转 `manual`，证据必须列出缺失对象、侵入对象、阻塞对象与既有框覆盖率/候选框。标题策略默认 `preserve-original`：校验标题在框内且实际内边距≥`titleInsetMin`，记录 `titleCorner/titleInset/titleCoreGap/contentOccupancyRatio/titleCornerUniform/titleInsetUniform/titlePolicySatisfied`；不默认强制统一角落，只有显式业务要求 `uniformCorner/uniformInset` 且未满足时才判策略失败。标题栏几何 `titleBlockGeometry={box,source,reliable,derivation,status,confidence,pageIdentity,pageBounds,template,placement,candidateTitleBlockBoxes,explicit,lineage,failureReasons,evidenceDigest}` 自主化（2026-12-29）：默认输出全部行列方向候选证据（`candidateTitleBlockBoxes` 含页面内外/与页面边界偏差/变换后 BBox/四角），不再因歧义硬停 `manual`；由调用的大模型依据证据自主选定一个页面内候选，经 `modelSelectedConvention` 传入后输出 `ready`（`source=model-selected-candidate`、`confidence=model-decision`），脚本侧结构硬校验（页源指纹/模板唯一/放置唯一/页面内/容差 0.5mm）仍为门禁；`--title-block-geometry-file`（显式 BBox）与 `--title-block-calibration-file`（校准规则）降级为可选输入，不再是 ready 前置；`showTitleBlock=false` 且源文件无标题栏模板为 `not_applicable`；显式 BBox 哈希失效/过期、页面身份冲突、解析损坏、模型选定不存在的约定或越界候选为 `blocked`/`manual`；缺模板/重复模板/多主表/名称不符为 `manual`（`box:null/reliable:false`），不得由 `Width/Height` 页面外框或硬编码 A4 猜测；plan 在 `manual`/`blocked` 时禁止生成新框，在 `ready` 时将其作为固定硬障碍避让并在 apply 前置复核重复校验。内嵌 `.esch2` 解析器按 `{header}||{body}|` 顺序读取并校验重复记录 ID、非有限数值、截断与文档切分，未校准只枚举四种行列方向候选（`candidateTitleBlockBoxes`）；保存后 `carryValidatedGeometryAcrossSave` 仅在页面身份/边界/模板 UUID/主 TABLE 摘要/放置变换完全一致时记录 `lineage` 并沿用生成时显式 BBox。自动计划使用 `sch.add_rectangle` 按完整内容包围盒、统一内边距、最小框尺寸、整数栅格、同列左对齐生成互不重叠的框；默认不删除既有框，坏旧框只报告并提示恢复备份/人工删除；受控模式按历史来源校验后删除并重建。
+
+预检模式 `--mode preflight` 为只读：复用强制新会话快照/审计/前后指纹，校验选定备份（`--backup <dir>`，默认工程父目录 `.jlc-eda-live-backups` 最新备份）与当前工程及历史 `before-fingerprint.json`（`--history-dir <dir>` 可重复/逗号分隔，默认自动发现同级/上级 `jlc-eda-live-*` 目录）逐文件 SHA-256 一致；扫描当前既有矩形来源（`old-frame-provenance.js`），仅当未知/不匹配/非法框为 0 时允许受控删除；输出计划预览（不落地）、标题栏状态与 6 项门禁（工程身份与指纹稳定、备份校验、标题栏 ready/not_applicable、旧框来源闭环、计划有效、无原理图动作阻塞）写入 `preflight.json` 与报告 `## 预检结论与门禁`。`scripts/project-integrity.js` 提供 `verify-backup` / `verify-rollback` / `fingerprint` 离线校验，回滚要求设计文件与非设计文件逐文件 SHA-256 一致；`--keep-history` 额外归档前后快照/审计/指纹、`preflight.json` 与 `apply-result.json`。`sch_modular_zone` 在 `titleBlockGeometry.status=blocked` 时按阻塞保留 `manual` 结论，不得视为已避让标题栏。
 
 ## 实时 API 规则
 
@@ -33,6 +40,7 @@
 - PCB 创建或修改接口返回 `undefined`、`null` 或空对象时按失败处理；不能把“无异常抛出”当作成功。
 - PCB 图元必须使用 `get(id)` 重新读取，并以 `getState_*` 状态核对所有已声明字段。
 - 原理图多边形必须读取并解析为 `parseStatus/closed/BBox/segments`；闭合多边形才参与标题覆盖与碰撞判定。
+- 封装内建丝印路径必须支持 `L/ARC/CIRCLE`：`ARC` 按扫掠角与弦长反算圆心并离散为真实线段（含极值点），`CIRCLE` 生成闭合圆线段，无法解析的退化操作必须计入 `unresolvedOperations`。
 - 文档保存必须返回严格 `true`；`false`、`undefined` 或其他值都视为保存失败。
 - 修改后状态必须从重新打开的文档或独立新会话取得，动作调用前的对象不能代替回读。
 

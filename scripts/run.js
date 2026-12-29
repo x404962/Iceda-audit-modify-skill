@@ -12,10 +12,13 @@ const auditLib = require('./audit');
 const planLib = require('./plan');
 const applyLib = require('./apply-plan');
 const reportLib = require('./report');
+const titleBlockLib = require('./title-block-geometry');
+const projectIntegrity = require('./project-integrity');
+const oldFrameProvenance = require('./old-frame-provenance');
 
 const RUN_SCHEMA = 'jlc-eda-live/run/1';
 const READBACK_TOLERANCE = 0.01;
-const ALLOWED_MODES = new Set(['inspect', 'modify', 'apply']);
+const ALLOWED_MODES = new Set(['inspect', 'modify', 'apply', 'preflight']);
 const TERMINAL_SESSION_STATUSES = new Set(['closed', 'dead', 'stopped', 'exited']);
 
 const PCB_STRING_FIELDS = [
@@ -265,7 +268,8 @@ function readbackCreateAction(action, applyAction, baselineSnapshot, afterSnapsh
     // “执行前后恰好新增一个”由 apply-plan 的实时 idDeltaVerified 逐动作保证。
     const afterIds = primitiveIdSet(config.afterItems);
     const newIds = [...afterIds].filter((id) => !baselineIds.has(id));
-    const missingIds = [...baselineIds].filter((id) => !afterIds.has(id));
+    const expectedRemoved = config.expectedRemovedIds instanceof Set ? config.expectedRemovedIds : new Set();
+    const missingIds = [...baselineIds].filter((id) => !afterIds.has(id) && !expectedRemoved.has(id));
     if (missingIds.length) mismatches.push('baselinePrimitiveMissing');
     if (!idInfo.primitiveId || !newIds.includes(idInfo.primitiveId)) {
       mismatches.push('newPrimitiveIdDelta');
@@ -588,7 +592,7 @@ function readbackPcbAttribute(action, applyAction, baselineSnapshot, afterSnapsh
 
 // sch.add_rectangle：校验 projectId 与页面上下文、8 个参数字段、rotation===0、
 // 基线到修改后快照的矩形 ID 增量恰好为 1 个且与 apply-plan 返回的新 ID 一致。
-function readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot) {
+function readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot, expectedRemovedIds) {
   const params = action.params || {};
   const mismatches = [];
 
@@ -626,6 +630,7 @@ function readbackSchematicRectangle(action, applyAction, baselineSnapshot, after
       fields: SCHEMATIC_RECTANGLE_FIELDS,
       missingField: 'snapshotRectangle',
       requireIdDelta: true,
+      expectedRemovedIds: expectedRemovedIds instanceof Set ? expectedRemovedIds : new Set(),
       errorPrefix: '原理图矩形回读失败: '
     });
     mismatches.push(...base.mismatches);
@@ -647,6 +652,69 @@ function readbackSchematicRectangle(action, applyAction, baselineSnapshot, after
     mismatches: unique,
     compared: [],
     error: '原理图矩形回读失败: ' + unique.join(', ')
+  };
+}
+
+function readbackSchematicRemoveRectangle(action, applyAction, baselineSnapshot, afterSnapshot, expectedRemovedIds) {
+  const plannedRemovals = expectedRemovedIds instanceof Set ? expectedRemovedIds : new Set();
+  const params = action.params || {};
+  const mismatches = [];
+  const compared = [];
+  const afterProjectId = snapshotProjectId(afterSnapshot);
+  const baselineProjectId = snapshotProjectId(baselineSnapshot);
+  if (!params.projectId || params.projectId !== afterProjectId || params.projectId !== baselineProjectId) {
+    mismatches.push('projectId');
+  }
+  const allowedParams = new Set([
+    'projectId', 'schematicName', 'pageName', 'primitiveId',
+    'x', 'y', 'width', 'height', 'rotation'
+  ]);
+  if (Object.keys(params).some((key) => !allowedParams.has(key))) mismatches.push('paramFields');
+  for (const key of ['schematicName', 'pageName', 'primitiveId', 'x', 'y', 'width', 'height', 'rotation']) {
+    if (!hasOwn(params, key)) mismatches.push('param.' + key);
+  }
+  if (params.rotation !== 0) mismatches.push('rotation');
+  const baselinePage = findSchematicPage(baselineSnapshot, params);
+  const afterPage = findSchematicPage(afterSnapshot, params);
+  if (!baselinePage) mismatches.push('baselinePage');
+  if (!afterPage) mismatches.push('afterPage');
+  let baseItem = null;
+  if (baselinePage && afterPage) {
+    const baselineRects = baselinePage.rectangles || [];
+    const afterRects = afterPage.rectangles || [];
+    const targetId = common.text(params.primitiveId);
+    baseItem = baselineRects.find((item) => common.text(item && item.PrimitiveId) === targetId) || null;
+    if (!baseItem) mismatches.push('baselineRectangle');
+    if (afterRects.some((item) => common.text(item && item.PrimitiveId) === targetId)) {
+      mismatches.push('rectangleStillPresent');
+    }
+    for (const item of baselineRects) {
+      const id = common.text(item && item.PrimitiveId);
+      if (!id || id === targetId) continue;
+      if (plannedRemovals.has(id)) continue;
+      if (!afterRects.some((row) => common.text(row && row.PrimitiveId) === id)) {
+        mismatches.push('unexpectedRemoved.' + id);
+      }
+    }
+    compared.push('baselineRectangle', 'rectangleAbsentAfter', 'otherRectanglesPreserved');
+  }
+  if (applyAction) {
+    const applied = applyAction && applyAction.returnValue && common.text(applyAction.returnValue.primitiveId);
+    if (applyAction.skipped === true || applyAction.mutated !== true || applyAction.error) {
+      mismatches.push('applyActionNotMutated');
+    }
+    if (applied && applied !== common.text(params.primitiveId)) mismatches.push('appliedPrimitiveId');
+  }
+  const unique = [...new Set(mismatches)];
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId: common.text(params.primitiveId) || null,
+    ok: unique.length === 0,
+    mismatches: unique,
+    compared,
+    baseline: baseItem,
+    error: unique.length ? '已删除旧技能矩形回读失败: ' + unique.join(', ') : null
   };
 }
 
@@ -702,6 +770,13 @@ function evaluateReadback(options) {
 
   const afterPcb = afterSnapshot.pcb || {};
   const baselinePcb = baselineSnapshot.pcb || {};
+  // 受控修复模式同一计划可能批量删除多个可信旧矩形；回读时其余计划内待删 ID 不算意外缺失。
+  const expectedRemovedIds = new Set(
+    actions
+      .filter((item) => item && item.type === 'sch.remove_rectangle')
+      .map((item) => common.text(item.params && item.params.primitiveId))
+      .filter(Boolean)
+  );
   const items = actions.map((action) => {
     const applyAction = applyActions.find((item) => item && item.id === action.id) || null;
     try {
@@ -748,7 +823,10 @@ function evaluateReadback(options) {
         return readbackPcbAttribute(action, applyAction, baselineSnapshot, afterSnapshot);
       }
       if (action.type === 'sch.add_rectangle') {
-        return readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot);
+        return readbackSchematicRectangle(action, applyAction, baselineSnapshot, afterSnapshot, expectedRemovedIds);
+      }
+      if (action.type === 'sch.remove_rectangle') {
+        return readbackSchematicRemoveRectangle(action, applyAction, baselineSnapshot, afterSnapshot, expectedRemovedIds);
       }
       return {
         actionId: action.id || null,
@@ -916,6 +994,12 @@ function createState(options) {
     projectInfo: null,
     cliInfo: null,
     artifactsDir: null,
+    repairExistingFrames: false,
+    trustedFrames: [],
+    titleBlockOptions: null,
+    backupDir: null,
+    historyDirs: [],
+    preflight: null,
     reportPath: null,
     reportWritten: false,
     artifacts: {},
@@ -1041,6 +1125,13 @@ function reportPayload(state) {
     beforeAudit: state.beforeAudit,
     afterAudit: state.afterAudit,
     plan: state.plan,
+    autoRepair: state.autoRepair || null,
+    preflight: state.preflight,
+    titleBlockOptions: state.titleBlockOptions ? {
+      explicitFilePath: state.titleBlockOptions.explicitFilePath || null,
+      calibrationFilePath: state.titleBlockOptions.calibrationFilePath || null,
+      enableTemplateDerivation: state.titleBlockOptions.enableTemplateDerivation === true
+    } : null,
     sessions: {
       createdSessionIds: state.createdSessionIds,
       finalSessionAudit: state.finalSessionAudit
@@ -1074,7 +1165,17 @@ function resultSummary(state) {
       beforeAudit: state.beforeAudit ? state.beforeAudit.summary : null,
       afterAudit: state.afterAudit ? state.afterAudit.summary : null,
       plan: state.plan ? state.plan.summary : null,
-      apply: state.applyResult ? state.applyResult.summary : null
+      apply: state.applyResult ? state.applyResult.summary : null,
+      preflight: state.preflight ? {
+        readyForRealExecution: state.preflight.readyForRealExecution,
+        gates: (state.preflight.gates || []).map((gate) => ({ id: gate.id, ok: gate.ok })),
+        residualModuleFrameConflicts: state.preflight.residualModuleFrameConflicts || null
+      } : null,
+      autoRepair: state.autoRepair ? {
+        applied: state.autoRepair.applied === true,
+        explicit: state.autoRepair.explicit === true,
+        reason: state.autoRepair.reason || null
+      } : null
     },
     readback: state.readback,
     sessions: {
@@ -1084,11 +1185,155 @@ function resultSummary(state) {
   };
 }
 
+function splitListFlag(value) {
+  if (value === undefined || value === null || value === true) return [];
+  return String(value).split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+}
+
+function loadTitleBlockOptions(flags) {
+  const f = flags || {};
+  const options = {
+    explicitRecords: [],
+    explicitDefaults: {},
+    explicitFilePath: null,
+    calibration: null,
+    calibrationFilePath: null,
+    enableTemplateDerivation: jlc.boolFlag(f['title-block-template-derivation']),
+    // 自主化（2026-12-29）：调用的大模型依据候选证据自主选定的行列方向约定。
+    modelSelectedConvention: common.text(f['title-block-model-convention']) || null
+  };
+  const explicitFlag = f['title-block-geometry-file'];
+  if (explicitFlag !== undefined) {
+    if (explicitFlag === true || !common.text(explicitFlag)) {
+      throw new Error('参数 --title-block-geometry-file 缺少有效值');
+    }
+    const file = path.resolve(String(explicitFlag));
+    if (!fs.existsSync(file)) throw new Error(`显式标题栏几何文件不存在: ${file}`);
+    let json;
+    try {
+      json = jlc.readJson(file);
+    } catch (error) {
+      throw new Error(`显式标题栏几何文件读取失败: ${jlc.errorText(error)}`);
+    }
+    const normalized = titleBlockLib.normalizeExplicitRecords(json);
+    if (!normalized.ok) throw new Error(`显式标题栏几何文件格式错误: ${normalized.error}`);
+    options.explicitRecords = normalized.records;
+    options.explicitDefaults = normalized.defaults || {};
+    options.explicitFilePath = file;
+  }
+  const calibrationFlag = f['title-block-calibration-file'];
+  if (calibrationFlag !== undefined) {
+    if (calibrationFlag === true || !common.text(calibrationFlag)) {
+      throw new Error('参数 --title-block-calibration-file 缺少有效值');
+    }
+    const file = path.resolve(String(calibrationFlag));
+    if (!fs.existsSync(file)) throw new Error(`标题栏校准文件不存在: ${file}`);
+    let json;
+    try {
+      json = jlc.readJson(file);
+    } catch (error) {
+      throw new Error(`标题栏校准文件读取失败: ${jlc.errorText(error)}`);
+    }
+    const registry = titleBlockLib.readCalibrationRegistry(json);
+    if (!registry.ok) throw new Error(`标题栏校准文件无效: ${registry.failureReasons.join('；')}`);
+    options.calibration = registry;
+    options.calibrationFilePath = file;
+  } else {
+    const builtin = titleBlockLib.loadBuiltinCalibration();
+    if (builtin.ok) {
+      options.calibration = builtin.calibration;
+      options.calibrationFilePath = builtin.filePath;
+    }
+  }
+  return options;
+}
+
+function snapshotOptions(state, label) {
+  const tb = state.titleBlockOptions || {};
+  return {
+    projectInfo: state.projectInfo,
+    cliInfo: state.cliInfo,
+    label,
+    runId: state.runId,
+    forceNew: true,
+    enableTitleBlockTemplateDerivation: tb.enableTemplateDerivation === true,
+    titleBlockGeometryContext: {
+      explicitRecords: tb.explicitRecords || [],
+      explicitDefaults: tb.explicitDefaults || {},
+      explicitFilePath: tb.explicitFilePath || null,
+      calibration: tb.calibration || null,
+      calibrationFilePath: tb.calibrationFilePath || null,
+      modelSelectedConvention: tb.modelSelectedConvention || null
+    }
+  };
+}
+
+function listSubdirectories(root) {
+  try {
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(root, entry.name));
+  } catch (error) {
+    return [];
+  }
+}
+
+function discoverHistoryDirs(projectRoot) {
+  const roots = [
+    path.dirname(projectRoot),
+    path.dirname(path.dirname(projectRoot))
+  ].filter(Boolean);
+  const found = [];
+  for (const root of roots) {
+    for (const dir of listSubdirectories(root)) {
+      const base = path.basename(dir);
+      if (!/^jlc-eda-live-/i.test(base)) continue;
+      if (!fs.existsSync(path.join(dir, 'plan.json'))
+        && !fs.existsSync(path.join(dir, 'before-fingerprint.json'))
+        && !fs.existsSync(path.join(dir, 'result.json'))) continue;
+      found.push(path.resolve(dir));
+    }
+  }
+  return [...new Set(found)];
+}
+
+function discoverBackupDirs(projectRoot) {
+  const backupRoot = path.join(path.dirname(projectRoot), '.jlc-eda-live-backups');
+  const dirs = listSubdirectories(backupRoot).map((dir) => path.resolve(dir));
+  return dirs.sort((left, right) => {
+    const l = fs.statSync(left).mtimeMs;
+    const r = fs.statSync(right).mtimeMs;
+    return r - l;
+  });
+}
+
+function readNewestBeforeFingerprint(historyDirs) {
+  const candidates = [];
+  for (const dir of historyDirs || []) {
+    const file = path.join(dir, 'before-fingerprint.json');
+    if (!fs.existsSync(file)) continue;
+    try {
+      const value = jlc.readJson(file);
+      if (value && Array.isArray(value.files)) {
+        candidates.push({
+          file,
+          fingerprint: value,
+          mtimeMs: fs.statSync(file).mtimeMs
+        });
+      }
+    } catch (error) {
+      // 忽略损坏的历史指纹文件，由预检门禁记录。
+    }
+  }
+  candidates.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  return candidates[0] || null;
+}
+
 async function prepareStage(state, parsed) {
   state.currentStage = 'prepare';
   const flags = parsed.flags || {};
   if (!ALLOWED_MODES.has(state.mode)) {
-    throw new Error(`不支持的模式: ${state.mode}；允许 inspect、modify、apply`);
+    throw new Error(`不支持的模式: ${state.mode}；允许 inspect、modify、apply、preflight`);
   }
   const projectArg = parsed.args && parsed.args[0];
   if (!projectArg) {
@@ -1097,10 +1342,63 @@ async function prepareStage(state, parsed) {
 
   const outFlag = flagString(flags, 'out');
   const reportFlag = flagString(flags, 'report');
-  if (outFlag) state.artifactsDir = path.resolve(outFlag);
   state.projectInfo = jlc.projectPaths(projectArg);
-  if (!state.artifactsDir) state.artifactsDir = jlc.runDir(state.projectInfo.name);
+  if (outFlag) {
+    state.artifactsDir = path.resolve(outFlag);
+    if (fs.existsSync(state.artifactsDir) && !fs.statSync(state.artifactsDir).isDirectory()) {
+      throw new Error(`--out 指向的已存在路径不是目录: ${state.artifactsDir}`);
+    }
+  } else {
+    state.artifactsDir = jlc.runDir(state.projectInfo.name, state.mode);
+  }
   state.artifactsDir = common.ensureDirectory(state.artifactsDir);
+
+  state.titleBlockOptions = loadTitleBlockOptions(flags);
+  const backupFlag = flagString(flags, 'backup');
+  state.backupDir = backupFlag ? path.resolve(backupFlag) : null;
+  state.historyDirs = splitListFlag(flags['history-dir'] !== undefined ? flags['history-dir'] : flags['history-artifacts'])
+    .map((dir) => path.resolve(dir));
+
+  const keepHistory = jlc.boolFlag(flags['keep-history']);
+  state.repairExistingFrames = jlc.boolFlag(flags['repair-existing-frames']);
+  // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
+  // 由计划阶段依据来源闭环证据决定是否自动启用受控修复（仅删除可信旧技能框，永不删未知/手绘框）。
+  const discoveredHistory = discoverHistoryDirs(state.projectInfo.projectRoot);
+  state.trustedRoots = [...new Set([
+    state.artifactsDir,
+    ...state.historyDirs,
+    ...discoveredHistory
+  ].map((dir) => path.resolve(dir)))];
+  state.trustedFrames = planLib.loadTrustedSchematicFrames(state.trustedRoots);
+  if (keepHistory) {
+    const historyDir = path.join(state.artifactsDir, 'history', `${jlc.stamp()}-${process.pid}`);
+    for (const name of [
+      'report.md', 'result.json', 'plan.json', 'apply-result.json', 'readback.json',
+      'before-snapshot.json', 'after-snapshot.json', 'before-audit.json', 'after-audit.json',
+      'before-fingerprint.json', 'after-fingerprint.json', 'preflight.json'
+    ]) {
+      const source = path.join(state.artifactsDir, name);
+      if (!fs.existsSync(source)) continue;
+      fs.mkdirSync(historyDir, { recursive: true });
+      fs.copyFileSync(source, path.join(historyDir, name));
+    }
+  }
+  // 复用固定产物目录：清理上次运行留下的中间文件，但保留上一份完整报告直到本次原子覆盖。
+  for (const name of [
+    'before-fingerprint.json',
+    'after-fingerprint.json',
+    'before-snapshot.json',
+    'after-snapshot.json',
+    'before-audit.json',
+    'after-audit.json',
+    'plan.json',
+    'apply-result.json',
+    'readback.json',
+    'preflight.json'
+  ]) {
+    const stale = path.join(state.artifactsDir, name);
+    if (fs.existsSync(stale)) fs.rmSync(stale, { force: true });
+  }
 
   const requestedReport = reportFlag
     ? path.resolve(reportFlag)
@@ -1121,13 +1419,7 @@ async function runInspect(state) {
   });
 
   await runStage(state, 'snapshot', async () => {
-    const snapshot = await snapshotLib.captureSnapshot({
-      projectInfo: state.projectInfo,
-      cliInfo: state.cliInfo,
-      label: 'inspect-forced-new',
-      runId: state.runId,
-      forceNew: true
-    });
+    const snapshot = await snapshotLib.captureSnapshot(snapshotOptions(state, 'inspect-forced-new'));
     state.beforeSnapshot = snapshot;
     registerSession(state, 'snapshot', snapshot.meta && snapshot.meta.session);
     writeArtifact(state, 'beforeSnapshot', 'before-snapshot.json', snapshot);
@@ -1152,6 +1444,289 @@ async function runInspect(state) {
   });
 }
 
+function titleBlockGateSummary(snapshot) {
+  const pages = snapshot && snapshot.schematic && Array.isArray(snapshot.schematic.pages)
+    ? snapshot.schematic.pages
+    : [];
+  return pages.map((page) => {
+    const geometry = page.titleBlockGeometry || {};
+    return {
+      schematicName: page.schematicName || null,
+      pageName: page.name || null,
+      pageUuid: page.uuid || null,
+      showTitleBlock: page.showTitleBlock === true,
+      status: page.titleBlockAvoidanceStatus || geometry.status || 'unknown',
+      source: geometry.source || 'unresolved',
+      reliable: geometry.reliable === true,
+      confidence: geometry.confidence || null,
+      box: geometry.box || null,
+      candidateTitleBlockBox: geometry.candidateTitleBlockBox || null,
+      candidateTitleBlockBoxes: geometry.candidateTitleBlockBoxes || [],
+      pageIdentity: geometry.pageIdentity || null,
+      template: geometry.template || null,
+      placement: geometry.placement || null,
+      failureReasons: geometry.failureReasons || [],
+      derivation: geometry.derivation || null,
+      evidenceDigest: geometry.evidenceDigest || null
+    };
+  });
+}
+
+function ruleByRuleId(audit, id) {
+  if (!audit || !Array.isArray(audit.rules)) return null;
+  const rule = audit.rules.find((item) => item && item.id === id);
+  return rule ? { status: rule.status, metrics: rule.metrics || null, suggestion: rule.suggestion || null } : null;
+}
+
+// 全自动计划：默认路径优先；若存在失效既有模块框且全部既有矩形来源闭环（可信历史匹配、unknown=0），
+// 自动升级为受控修复（仅删除可信旧技能框并重建），无需人工开关；来源不闭环时拒绝自动删除。
+function buildPlanWithAutoRepair(state, overrides) {
+  const opts = Object.assign({
+    snapshot: state.beforeSnapshot || null,
+    audit: state.beforeAudit || null,
+    runId: state.runId,
+    projectInfo: state.projectInfo
+  }, overrides || {});
+  const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
+  const baseRequest = Object.assign({}, opts, {
+    repairExistingFrames: explicitRepair,
+    trustedFrames: state.trustedFrames || [],
+    trigger: explicitRepair ? '受控修复模式：删除可信旧技能框后重建模块分区' : '默认自动巡检整改'
+  });
+  let plan = planLib.buildPlan(baseRequest);
+  const autoRepair = { applied: false, explicit: explicitRepair, reason: null, provenance: null };
+  if (!explicitRepair) {
+    const badFrameSkips = (plan.skipped || []).filter((item) => item
+      && item.target === 'sch.add_rectangle'
+      && item.evidence
+      && item.evidence.existingFrameIssue);
+    if (badFrameSkips.length > 0) {
+      const prov = oldFrameProvenance.collectOldFrameProvenance({
+        snapshot: baseRequest.snapshot,
+        historyRoots: state.trustedRoots || []
+      });
+      autoRepair.provenance = {
+        existingRectangleCount: prov.existingRectangleCount,
+        trustedMatchedCount: prov.trustedMatchedCount,
+        unknownCount: prov.unknownCount,
+        trustedIdMismatchCount: prov.trustedIdMismatchCount,
+        invalidCount: prov.invalidCount,
+        repairAllowed: prov.repairAllowed
+      };
+      if (prov.repairAllowed === true && prov.trustedMatchedCount > 0) {
+        autoRepair.applied = true;
+        autoRepair.reason = `检测到 ${badFrameSkips.length} 个失效既有模块框；${prov.existingRectangleCount} 个既有矩形全部与可信历史创建记录一致（unknown=0, mismatch=0），自动启用受控修复：仅删除可信旧技能框并重建。`;
+        plan = planLib.buildPlan(Object.assign({}, baseRequest, {
+          repairExistingFrames: true,
+          trigger: '自动受控修复：删除可信旧技能框后重建模块分区'
+        }));
+      } else {
+        autoRepair.reason = `检测到 ${badFrameSkips.length} 个失效既有模块框，但存在来源不明或不匹配矩形（unknown=${prov.unknownCount}, mismatch=${prov.trustedIdMismatchCount}, invalid=${prov.invalidCount}），拒绝自动删除，保留为残余。`;
+      }
+    }
+  }
+  return { plan, autoRepair };
+}
+
+async function runPreflight(state) {
+  // 预检为只读：复用 inspect 的强制新会话快照、审计与前后指纹核对。
+  await runInspect(state);
+  await runStage(state, 'preflight', () => {
+    const projectRoot = state.projectInfo.projectRoot;
+    const snapshot = state.beforeSnapshot;
+    const historyDirs = state.historyDirs.length
+      ? state.historyDirs
+      : discoverHistoryDirs(projectRoot);
+    const backupCandidates = discoverBackupDirs(projectRoot);
+    const selectedBackup = state.backupDir || (backupCandidates[0] || null);
+    const reference = readNewestBeforeFingerprint(historyDirs);
+    let backupIntegrity;
+    if (selectedBackup) {
+      backupIntegrity = projectIntegrity.verifyBackup({
+        backupDir: selectedBackup,
+        projectDir: projectRoot,
+        fingerprint: reference ? reference.fingerprint : null,
+        fingerprintFile: reference ? reference.file : null
+      });
+    } else {
+      backupIntegrity = {
+        ok: false,
+        backupDir: null,
+        projectDir: projectRoot,
+        failureReasons: ['backup-not-found']
+      };
+    }
+    const provenance = oldFrameProvenance.collectOldFrameProvenance({
+      snapshot,
+      historyRoots: historyDirs
+    });
+    let planPreview;
+    try {
+      const built = buildPlanWithAutoRepair(state, { snapshot, audit: state.beforeAudit });
+      const plan = built.plan;
+      state.autoRepair = built.autoRepair;
+      const validationErrors = planLib.validatePlan(plan, snapshot);
+      const actions = Array.isArray(plan.actions) ? plan.actions : [];
+      const actionTypes = {};
+      for (const action of actions) {
+        const type = action && action.type || 'unknown';
+        actionTypes[type] = (actionTypes[type] || 0) + 1;
+      }
+      const skipped = Array.isArray(plan.skipped) ? plan.skipped : [];
+      const skippedSchTargets = skipped
+        .filter((item) => item && /^sch\./.test(String(item.target || '')))
+        .map((item) => ({
+          target: item.target,
+          reason: item.reason || null,
+          title: item.evidence && item.evidence.title || null,
+          issueType: item.evidence && item.evidence.issueType || null
+        }));
+      // 残余项：模块内容包围盒与标题栏角部真实几何重叠（矩形无法无冲突包围），保留为已知残余而非阻塞；
+      // 以及重复说明文本（sch.add_text 已存在相同文本）跳过。
+      const residualModuleFrameConflicts = skippedSchTargets.filter((item) => item.issueType === 'module-frame-conflict');
+      const criticalSkippedSchTargets = skippedSchTargets.filter((item) => item.issueType !== 'module-frame-conflict' && item.target !== 'sch.add_text');
+      planPreview = {
+        ok: validationErrors.length === 0,
+        error: null,
+        validationErrors,
+        planRunId: plan.meta && plan.meta.runId || null,
+        autoRepair: built.autoRepair,
+        actionCount: actions.length,
+        actionTypes,
+        actionIds: actions.map((action) => ({
+          id: action.id || null,
+          type: action.type || null,
+          primitiveId: action.params && action.params.primitiveId || action.target && action.target.primitiveId || null
+        })),
+        skippedCount: skipped.length,
+        skippedSchTargets,
+        residualModuleFrameConflicts,
+        criticalSkippedSchTargets,
+        moduleLayout: Array.isArray(plan.moduleLayout)
+          ? plan.moduleLayout.map((item) => ({
+            module: item.module || null,
+            layoutStatus: item.layoutStatus || null,
+            selectedFrame: item.selectedFrame ? item.selectedFrame.id || null : null
+          }))
+          : []
+      };
+    } catch (error) {
+      planPreview = {
+        ok: false,
+        error: jlc.errorText(error),
+        validationErrors: [],
+        autoRepair: null,
+        actionCount: 0,
+        actionTypes: {},
+        skippedCount: 0,
+        skippedSchTargets: [],
+        residualModuleFrameConflicts: [],
+        criticalSkippedSchTargets: [],
+        moduleLayout: []
+      };
+    }
+    const titleBlockPages = titleBlockGateSummary(snapshot);
+    const titleBlockOk = titleBlockPages.length > 0
+      && titleBlockPages.every((page) => page.status === 'ready' || page.status === 'not_applicable');
+    const drift = state.fingerprintDiff || { anyChange: false, changed: [], added: [], removed: [] };
+    const gates = [
+      {
+        id: 'project-identity-and-fingerprint-stable',
+        ok: Boolean(snapshot.meta.project.projectId) && drift.anyChange !== true,
+        detail: drift.anyChange
+          ? '只读预检前后工程指纹发生变化'
+          : (snapshot.meta.project.projectId ? `projectId=${snapshot.meta.project.projectId}，指纹稳定` : '缺少 projectId')
+      },
+      {
+        id: 'backup-verified',
+        ok: backupIntegrity.ok === true,
+        detail: backupIntegrity.ok
+          ? `备份 ${backupIntegrity.backupDir} 与工程及旧运行前指纹一致`
+          : `备份校验未通过: ${(backupIntegrity.failureReasons || []).join('、')}`
+      },
+      {
+        id: 'title-block-ready',
+        ok: titleBlockOk,
+        detail: titleBlockOk
+          ? '所有页面标题栏几何为 ready 或 not_applicable'
+          : '存在标题栏 manual/blocked 页面：需提供经源哈希校验的显式 BBox、命中内置/外部校准规则或由调用方大模型选定候选约定'
+      },
+      {
+        id: 'old-frame-provenance-closed-or-clean',
+        ok: provenance.repairAllowed === true,
+        detail: provenance.repairAllowed
+          ? `既有矩形 ${provenance.existingRectangleCount} 个，未知框 0（可信匹配 ${provenance.trustedMatchedCount}）；旧框来源闭环成立，可自主启用 sch.remove_rectangle 重建`
+          : `存在来源不明或不匹配矩形: unknown=${provenance.unknownCount}, mismatch=${provenance.trustedIdMismatchCount}, invalid=${provenance.invalidCount}；若备份已验证，大模型可自主选择从干净备份恢复到隔离副本重跑路径`
+      },
+      {
+        id: 'plan-valid',
+        ok: planPreview.ok === true,
+        detail: planPreview.ok
+          ? `计划动作 ${planPreview.actionCount} 个（${JSON.stringify(planPreview.actionTypes)}）`
+          : (planPreview.error || (planPreview.validationErrors || []).join('；') || '计划无效')
+      },
+      {
+        id: 'no-schematic-blocked-actions',
+        ok: planPreview.criticalSkippedSchTargets.length === 0,
+        detail: planPreview.criticalSkippedSchTargets.length === 0
+          ? (planPreview.residualModuleFrameConflicts.length > 0
+            ? `无关键阻塞；残余 ${planPreview.residualModuleFrameConflicts.length} 个模块框几何冲突（module-frame-conflict：内容包围盒与标题栏角部重叠，保留自动报告）`
+            : '无原理图动作阻塞/跳过')
+          : `存在 ${planPreview.criticalSkippedSchTargets.length} 个关键原理图动作阻塞/跳过：${planPreview.criticalSkippedSchTargets.map((item) => `${item.title || item.target}(${item.issueType || item.reason || 'unknown'})`).join('；')}`
+      }
+    ];
+    state.preflight = {
+      schema: 'jlc-eda-live/preflight/v1',
+      generatedAt: jlc.localIso(),
+      mode: state.mode,
+      project: {
+        name: state.projectInfo.name,
+        root: projectRoot,
+        index: state.projectInfo.projectIndex,
+        projectId: snapshot.meta.project.projectId || null
+      },
+      fingerprintSummary: {
+        anyChange: drift.anyChange === true,
+        changed: drift.changed || [],
+        added: drift.added || [],
+        removed: drift.removed || []
+      },
+      backup: {
+        selected: backupIntegrity.backupDir || null,
+        candidates: backupCandidates,
+        referenceFingerprintFile: reference ? reference.file : null,
+        integrity: backupIntegrity
+      },
+      historyDirs,
+      titleBlock: {
+        enableTemplateDerivation: Boolean(state.titleBlockOptions && state.titleBlockOptions.enableTemplateDerivation),
+        explicitFile: state.titleBlockOptions && state.titleBlockOptions.explicitFilePath || null,
+        calibrationFile: state.titleBlockOptions && state.titleBlockOptions.calibrationFilePath || null,
+        pages: titleBlockPages,
+        modelDecision: '脚本输出全部候选证据（页面内外/偏差/变换后 BBox），由调用的大模型依据证据自主选定 modelSelectedConvention；不再要求人工显式确认文件作为 ready 前置。'
+      },
+      oldFrameProvenance: provenance,
+      // 旧框来源自主路径：闭环成立即自主启用重建；无法闭环时自主选择从已验证干净备份恢复到隔离副本重跑。
+      oldFrameAutonomousPath: provenance.repairAllowed === true
+        ? 'provenance-closed: 自主启用 sch.remove_rectangle 重建模块框'
+        : (backupIntegrity.ok === true
+          ? 'provenance-open-with-verified-backup: 自主从已验证备份恢复到隔离副本重跑模块分区重建'
+          : 'provenance-open-no-verified-backup: 保留现状，标记为已知残余，不删除来源不明矩形'),
+      planPreview,
+      autoRepair: planPreview.autoRepair || null,
+      residualModuleFrameConflicts: planPreview.residualModuleFrameConflicts || [],
+      knownResidualRisks: {
+        silk: ruleByRuleId(state.beforeAudit, 'pcb_silk_no_overlap'),
+        drc: ruleByRuleId(state.beforeAudit, 'pcb_drc'),
+        copperClearance: ruleByRuleId(state.beforeAudit, 'pcb_copper_clearance')
+      },
+      gates,
+      readyForRealExecution: gates.every((gate) => gate.ok === true)
+    };
+    writeArtifact(state, 'preflight', 'preflight.json', state.preflight);
+  });
+}
+
 async function runModify(state) {
   await runStage(state, 'backup', () => {
     state.backup = jlc.createBackup(state.projectInfo);
@@ -1163,13 +1738,7 @@ async function runModify(state) {
   });
 
   await runStage(state, 'before-snapshot', async () => {
-    const snapshot = await snapshotLib.captureSnapshot({
-      projectInfo: state.projectInfo,
-      cliInfo: state.cliInfo,
-      label: 'modify-before-forced-new',
-      runId: state.runId,
-      forceNew: true
-    });
+    const snapshot = await snapshotLib.captureSnapshot(snapshotOptions(state, 'modify-before-forced-new'));
     state.beforeSnapshot = snapshot;
     registerSession(state, 'before-snapshot', snapshot.meta && snapshot.meta.session);
     writeArtifact(state, 'beforeSnapshot', 'before-snapshot.json', snapshot);
@@ -1182,14 +1751,11 @@ async function runModify(state) {
   });
 
   await runStage(state, 'plan', () => {
-    const plan = planLib.buildPlan({
-      snapshot: state.beforeSnapshot,
-      audit: state.beforeAudit,
-      runId: state.runId,
-      projectInfo: state.projectInfo,
-      trigger: '默认自动巡检整改'
-    });
+    const built = buildPlanWithAutoRepair(state, {});
+    const plan = built.plan;
+    state.autoRepair = built.autoRepair;
     state.plan = plan;
+    writeArtifact(state, 'autoRepair', 'auto-repair.json', built.autoRepair);
     writeArtifact(state, 'plan', 'plan.json', plan);
     const errors = planLib.validatePlan(plan, state.beforeSnapshot);
     if (errors.length) throw new Error(errors.join('；'));
@@ -1268,13 +1834,23 @@ async function executeAndVerifyModification(state) {
   });
 
   await runStage(state, 'after-snapshot', async () => {
-    const snapshot = await snapshotLib.captureSnapshot({
-      projectInfo: state.projectInfo,
-      cliInfo: state.cliInfo,
-      label: 'modify-after-forced-new',
-      runId: state.runId,
-      forceNew: true
-    });
+    const snapshot = await snapshotLib.captureSnapshot(snapshotOptions(state, 'modify-after-forced-new'));
+    // 保存后页面源哈希会因本次受控写入变化：仅当标题栏结构证据完全一致时沿用生成时已校验几何。
+    const beforePages = state.beforeSnapshot && state.beforeSnapshot.schematic && Array.isArray(state.beforeSnapshot.schematic.pages)
+      ? state.beforeSnapshot.schematic.pages
+      : [];
+    const afterPages = snapshot.schematic && Array.isArray(snapshot.schematic.pages)
+      ? snapshot.schematic.pages
+      : [];
+    for (const afterPage of afterPages) {
+      const beforePage = beforePages.find((page) => (
+        page && page.uuid === afterPage.uuid
+        && page.schematicName === afterPage.schematicName
+        && page.name === afterPage.name
+      ));
+      if (!beforePage) continue;
+      titleBlockLib.carryValidatedGeometryAcrossSave(beforePage, afterPage);
+    }
     state.afterSnapshot = snapshot;
     registerSession(state, 'after-snapshot', snapshot.meta && snapshot.meta.session);
     writeArtifact(state, 'afterSnapshot', 'after-snapshot.json', snapshot);
@@ -1381,6 +1957,8 @@ async function runPipeline(options) {
     await runStage(state, 'prepare', () => prepareStage(state, parsed));
     if (state.mode === 'inspect') {
       await runInspect(state);
+    } else if (state.mode === 'preflight') {
+      await runPreflight(state);
     } else if (state.mode === 'modify') {
       await runModify(state);
     } else if (state.mode === 'apply') {

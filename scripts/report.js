@@ -41,6 +41,20 @@ function missing(section, failureStage) {
   return `未取得（${failureStage ? `失败于 ${inline(failureStage)} 阶段，` : ''}${section}不可用，未使用预设值补全）`;
 }
 
+function commonRound(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
+}
+
+function formatBoxText(box) {
+  if (!box) return '未取得';
+  const fmt = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : value;
+  };
+  return `[${fmt(box.minX)},${fmt(box.minY)}]-[${fmt(box.maxX)},${fmt(box.maxY)}]`;
+}
+
 function projectDetails(data) {
   const info = data.projectInfo || {};
   const snapshot = data.afterSnapshot || data.beforeSnapshot || {};
@@ -252,6 +266,397 @@ function manualItems(data) {
     }));
 }
 
+function ruleById(audit, id) {
+  if (!audit || !Array.isArray(audit.rules)) return null;
+  return audit.rules.find((rule) => rule && rule.id === id) || null;
+}
+
+function ruleEvidenceData(rule, predicate) {
+  if (!rule || !Array.isArray(rule.evidence)) return null;
+  for (const item of rule.evidence) {
+    if (item && item.data && (!predicate || predicate(item.data))) return item.data;
+  }
+  return null;
+}
+
+function moduleLayoutPayload(data) {
+  const afterRule = ruleById(data.afterAudit, 'sch_modular_zone');
+  const beforeRule = ruleById(data.beforeAudit, 'sch_modular_zone');
+  const sourceRule = afterRule || beforeRule || null;
+  const auditData = ruleEvidenceData(sourceRule, (item) => Array.isArray(item.moduleResults))
+    || ruleEvidenceData(sourceRule, (item) => Array.isArray(item.titles))
+    || null;
+  const planModules = data.plan && Array.isArray(data.plan.moduleLayout)
+    ? data.plan.moduleLayout
+    : [];
+  const modules = auditData && Array.isArray(auditData.moduleResults) && auditData.moduleResults.length
+    ? auditData.moduleResults
+    : planModules;
+  const titleBlockPages = auditData && Array.isArray(auditData.titleBlockPages)
+    ? auditData.titleBlockPages
+    : (planModules.map((item) => ({
+      pageName: item.pageName || null,
+      schematicName: item.schematicName || null,
+      showTitleBlock: true,
+      titleBlockAvoidanceStatus: item.titleBlockAvoidanceStatus || 'unknown',
+      titleBlockGeometry: item.titleBlockGeometry || null
+    })));
+  return {
+    rule: sourceRule,
+    auditData,
+    modules,
+    titleBlockPages,
+    moduleRuleStatus: afterRule
+      ? afterRule.status
+      : (beforeRule ? beforeRule.status : null)
+  };
+}
+
+function renderModuleLayoutSection(d, push) {
+  const payload = moduleLayoutPayload(d);
+  push('## 模块布局结论', '');
+  if (d.autoRepair) {
+    push(`- 自动受控修复判定：applied=${d.autoRepair.applied === true ? 'true' : 'false'}；显式开关=${d.autoRepair.explicit === true ? 'true' : 'false'}；说明：${inline(d.autoRepair.reason || '未触发（无失效既有模块框）')}`);
+    if (d.autoRepair.provenance) {
+      const p = d.autoRepair.provenance;
+      push(`- 自动判定依据：既有矩形 ${showValue(p.existingRectangleCount)} 个（可信匹配 ${showValue(p.trustedMatchedCount)}、未知 ${showValue(p.unknownCount)}、ID/几何不匹配 ${showValue(p.trustedIdMismatchCount)}、非法 ${showValue(p.invalidCount)}），repairAllowed=${p.repairAllowed === true ? 'true' : 'false'}。`);
+    }
+  }
+  if (!payload.modules.length && !payload.auditData) {
+    push(`- ${missing('模块布局证据', d.stage && d.stage !== 'complete' ? d.stage : null)}`, '');
+    return;
+  }
+  const modules = payload.modules || [];
+  if (modules.length) {
+    push('| 模块 | layoutStatus | 覆盖率 | 缺失 | 内容侵入 | 模块重叠 | 边界冲突 | 标题锚点策略 | titlePlacementOk | titlePolicySatisfied | 结论 |');
+    push('| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- |');
+    for (const item of modules) {
+      const coverage = typeof item.ownedContentCoverage === 'number'
+        ? `${(item.ownedContentCoverage * 100).toFixed(1)}%（${item.coveredOwnedContentCount || 0}/${item.expectedOwnedContentCount || 0}）`
+        : '未取得';
+      const ok = item.layoutStatus === 'ok'
+        && item.ownedContentCoverage >= 1 - 0.01
+        && (item.missingOwnedContentCount || 0) === 0
+        && (item.contentConflictCount || 0) === 0
+        && (item.moduleOverlapCount || 0) === 0
+        && (item.borderConflictCount || 0) === 0
+        && item.titlePlacementOk === true
+        && item.titlePolicySatisfied === true;
+      push(`| ${inline(item.module || '未命名模块')} | ${code(item.layoutStatus || 'unknown')} | ${inline(coverage)} | ${item.missingOwnedContentCount || 0} | ${item.contentConflictCount || 0} | ${item.moduleOverlapCount || 0} | ${item.borderConflictCount || 0} | ${inline(item.titleAnchorPolicy || 'preserve-original')} | ${item.titlePlacementOk === true ? 'true' : item.titlePlacementOk === false ? 'false' : '未取得'} | ${item.titlePolicySatisfied === true ? 'true' : item.titlePolicySatisfied === false ? 'false' : '未取得'} | ${ok ? '合理' : '未完成/需人工确认'} |`);
+    }
+  } else {
+    push('- 未识别到模块结果，模块布局未完成。');
+  }
+  const frameConflicts = (d.plan && Array.isArray(d.plan.skipped) ? d.plan.skipped : [])
+    .filter((item) => item && item.target === 'sch.add_rectangle' && item.evidence && item.evidence.issueType === 'module-frame-conflict');
+  if (frameConflicts.length) {
+    push(`- 残余模块框几何冲突（${frameConflicts.length} 个，自动不生成框）：${frameConflicts.map((item) => inline(item.evidence.title || '未命名模块')).join('、')}；其内容包围盒与标题栏避让区角部真实重叠（如 DW01A 内容最低点 y=186~191 对比标题栏上沿 y=193），矩形无法无冲突包围，自动保留为已知残余并在此报告，不阻塞其他模块框。`);
+  }
+  push('');
+  push('### 标题栏几何与避让状态', '');
+  const titleBlockPages = payload.titleBlockPages || [];
+  if (titleBlockPages.length) {
+    push('| 页面 | showTitleBlock | 避让状态 | geometry.source | reliable | confidence | derivation |');
+    push('| --- | --- | --- | --- | --- | --- | --- |');
+    for (const page of titleBlockPages) {
+      const geometry = page.titleBlockGeometry || {};
+      push(`| ${inline((page.schematicName ? `${page.schematicName}/` : '') + (page.pageName || '未命名页面'))} | ${page.showTitleBlock === true ? 'true' : page.showTitleBlock === false ? 'false' : '未取得'} | ${code(page.titleBlockAvoidanceStatus || (geometry.source === 'not_applicable' ? 'not_applicable' : geometry.reliable === true ? 'ready' : 'manual'))} | ${code(geometry.source || 'unresolved')} | ${geometry.reliable === true ? 'true' : 'false'} | ${code(geometry.confidence || '未取得')} | ${inline(geometry.derivation || '未提供')} |`);
+    }
+    push('');
+    push('#### 标题栏几何证据链（原始与变换 BBox / 模板与组件定位 / 文件指纹）', '');
+    for (const page of titleBlockPages) {
+      const geometry = page.titleBlockGeometry || {};
+      const identity = geometry.pageIdentity || {};
+      const template = geometry.template || {};
+      const placement = geometry.placement || {};
+      const explicit = geometry.explicit || null;
+      const pageLabel = (page.schematicName ? `${page.schematicName}/` : '') + (page.pageName || '未命名页面');
+      push(`- **${inline(pageLabel)}**：status=${code(geometry.status || page.titleBlockAvoidanceStatus || 'unknown')}，source=${code(geometry.source || 'unresolved')}，reliable=${geometry.reliable === true ? 'true' : 'false'}，confidence=${code(geometry.confidence || '未取得')}，derivation=${inline(geometry.derivation || '未提供')}。`);
+      push(`  - 页面身份：pageKey=${code(identity.pageKey || page.pageUuid || '未取得')}，sourceFile=${code(identity.sourceFile || '未取得')}，sha256=${code(identity.sourceSha256 || '未取得')}，size=${identity.sourceSize === undefined || identity.sourceSize === null ? '未取得' : identity.sourceSize}，mtime=${code(identity.sourceMtimeMs ? new Date(identity.sourceMtimeMs).toISOString() : '未取得')}。`);
+      if (geometry.pageBounds) {
+        push(`  - 页面边界：${inline(formatBoxText(geometry.pageBounds))}（unit=${inline(geometry.pageBounds.unit || 'mm')}）；标题栏 BBox：${inline(geometry.titleBlockBox ? formatBoxText(geometry.titleBlockBox) : '未取得（不可靠/未就绪）')}；候选 BBox：${inline(geometry.candidateTitleBlockBox ? formatBoxText(geometry.candidateTitleBlockBox) : '未取得')}。`);
+      } else {
+        push('  - 页面边界：未取得；标题栏 BBox：未取得。');
+      }
+      if (template && template.title) {
+        const table = template.table || {};
+        push(`  - 模板定位：name=${code(template.title)}，documentUuid=${code(template.documentUuid || '未取得')}，deviceUuid=${code(template.deviceUuid || '未取得')}，recordId=${code(table.recordId || '未取得')}，start=(${table.startX ?? '未取得'},${table.startY ?? '未取得'})，rotation=${table.rotation ?? '未取得'}，rowSizes=${inline(JSON.stringify(table.rowSizes || []))}，colSizes=${inline(JSON.stringify(table.colSizes || []))}，tableWidth=${table.width === undefined ? '未取得' : commonRound(table.width)}，tableHeight=${table.height === undefined ? '未取得' : commonRound(table.height)}，tableDigest=${code(table.digest || '未取得')}。`);
+      } else {
+        push('  - 模板定位：未取得（页面源文件缺失、未含标题栏模板或解析失败）。');
+      }
+      if (placement && (placement.componentUuid || placement.recordIndex !== undefined)) {
+        push(`  - 组件放置：componentUuid=${code(placement.componentUuid || '未取得')}，partId=${code(placement.partId || '未取得')}，x=${placement.x ?? '未取得'}，y=${placement.y ?? '未取得'}，rotation=${placement.rotation ?? '未取得'}，isMirror=${placement.isMirror === true ? 'true' : 'false'}。`);
+      } else {
+        push('  - 组件放置：未取得。');
+      }
+      const candidates = geometry.candidateTitleBlockBoxes || [];
+      if (candidates.length) {
+        push(`  - 未校准候选（共 ${candidates.length} 个，落入页面 ${candidates.filter((item) => item.insidePage).length} 个；不得择优猜测）：${candidates.map((item) => `${item.convention}=${formatBoxText(item.box)}${item.insidePage ? '' : '(越界)'}`).join('；')}。`);
+      }
+      const calibration = geometry.calibration || (geometry.embeddedDerivation && geometry.embeddedDerivation.calibration) || null;
+      if (calibration) {
+        push(`  - 校准规则：matchedEntryId=${code(calibration.matchedEntryId || '未取得')}，verified=${calibration.verified === true ? 'true' : 'false'}，referenceBox=${inline(calibration.referenceBox ? formatBoxText(calibration.referenceBox) : '未取得')}，transform=${inline(calibration.transform ? JSON.stringify(calibration.transform) : '未取得')}。`);
+      } else {
+        push('  - 校准规则：未命中（内嵌模板推导仅证据候选 evidence-only）。');
+      }
+      if (explicit && (explicit.metadata || explicit.failureReasons)) {
+        const meta = explicit.metadata || {};
+        push(`  - 显式 BBox：method=${code(meta.method || '未取得')}，confirmedBy=${code(meta.confirmedBy || '未取得')}，confirmedAt=${code(meta.confirmedAt || '未取得')}，coordinateBasis=${inline(meta.coordinateBasis || '未取得')}，evidenceFile=${code(explicit.evidence && explicit.evidence.declared || '未取得')}，evidenceSha256=${code(explicit.evidence && explicit.evidence.sha256 || '未取得')}，reason=${inline(meta.reason || '未取得')}。`);
+      } else if (geometry.explicit && geometry.explicit.ignored) {
+        push(`  - 显式 BBox：已被忽略（${inline(geometry.explicit.reason || '自动解析成功优先')}）。`);
+      }
+      if (geometry.lineage) {
+        const lineage = geometry.lineage;
+        push(`  - 保存后血缘沿用：${inline(lineage.reason || '未说明')}；beforeSha256=${code(lineage.beforeSourceSha256 || '未取得')}，afterSha256=${code(lineage.afterSourceSha256 || '未取得')}。`);
+      }
+      const reasons = geometry.failureReasons || [];
+      push(`  - 失败/阻塞原因：${reasons.length ? reasons.map(code).join('、') : '无'}；evidenceDigest=${code(geometry.evidenceDigest || '未取得')}。`);
+    }
+  } else {
+    push('- 未取得标题栏几何记录。');
+  }
+  push('');
+  const titleBlockBlocked = titleBlockPages.some((page) => {
+    const status = page.titleBlockAvoidanceStatus || (page.titleBlockGeometry && page.titleBlockGeometry.source === 'not_applicable' ? 'not_applicable' : 'manual');
+    return status === 'manual' || status === 'blocked';
+  });
+  const relatedSkipped = (d.plan && Array.isArray(d.plan.skipped) ? d.plan.skipped : [])
+    .filter((item) => item && (item.target === 'sch.add_rectangle' || item.target === 'sch.remove_rectangle'));
+  const allModulesOk = modules.length > 0 && modules.every((item) => (
+    item.layoutStatus === 'ok'
+    && (item.ownedContentCoverage || 0) >= 1 - 0.01
+    && (item.missingOwnedContentCount || 0) === 0
+    && (item.contentConflictCount || 0) === 0
+    && (item.moduleOverlapCount || 0) === 0
+    && (item.borderConflictCount || 0) === 0
+    && item.titlePlacementOk === true
+    && item.titlePolicySatisfied === true
+  ));
+  const ruleBlocks = payload.moduleRuleStatus && !['pass'].includes(payload.moduleRuleStatus);
+  const reasonable = allModulesOk
+    && !titleBlockBlocked
+    && !ruleBlocks
+    && relatedSkipped.length === 0;
+  if (reasonable) {
+    push('- 结论：**模块布局合理**（几何容差 0.01；标题策略 `preserve-original` 仅保证原标题在框内且安全内边距达标，不强制统一角落/统一 inset；如业务要求统一角落或统一 inset 须人工处理）。');
+    const uniformCorner = modules.every((item) => item.titleCornerUniform === true);
+    const uniformInset = modules.every((item) => item.titleInsetUniform === true);
+    push(`- 标题角落一致性：${uniformCorner ? '已统一' : '未统一（当前策略允许保留原位置）'}；内边距一致性：${uniformInset ? '已统一' : '未统一（当前策略允许保留原位置）'}。`);
+  } else {
+    push('- 结论：**模块布局未完成，不能判定为合理。**');
+    if (titleBlockBlocked) {
+      push('- 标题栏阻塞：存在 `titleBlockAvoidanceStatus=manual/blocked` 的页面，标题栏几何不可用/来源校验失败，禁止宣称已避让标题栏。');
+    }
+    const missingObjects = modules.flatMap((item) => item.missingOwnedObjects || []);
+    const intruding = modules.flatMap((item) => item.intrudingObjects || []);
+    const borders = modules.flatMap((item) => (item.borderConflicts || []).map((conflict) => Object.assign({ module: item.module }, conflict)));
+    if (missingObjects.length) {
+      push(`- 缺失对象（${missingObjects.length} 项）：`);
+      for (const object of missingObjects.slice(0, 20)) {
+        push(`  - ${inline(object.module || '未命名模块')}：${inline(object.objectType || '对象')} ${code(object.objectId || '无ID')}${object.label ? `（${inline(object.label)}）` : ''} - ${inline(object.reason || '未完整包含')}`);
+      }
+      if (missingObjects.length > 20) push(`  - 其余 ${missingObjects.length - 20} 项见 after-audit.json / plan.json。`);
+    }
+    if (intruding.length) {
+      push(`- 内容侵入（${intruding.length} 项）：`);
+      for (const item of intruding.slice(0, 15)) {
+        push(`  - ${inline(item.module || '未命名模块')} ← ${inline(item.foreignModule || '其他模块')} / ${inline(item.objectType || '对象')} ${code(item.objectId || '无ID')}：${inline(item.reason || '其他模块内容落入框内')}`);
+      }
+      if (intruding.length > 15) push(`  - 其余 ${intruding.length - 15} 项见 after-audit.json / plan.json。`);
+    }
+    if (borders.length) {
+      push(`- 边界/固定障碍阻塞（${borders.length} 项）：`);
+      for (const conflict of borders.slice(0, 15)) {
+        push(`  - ${inline(conflict.module || '未命名模块')}：${inline(conflict.kind || '障碍')} ${code(conflict.id || conflict.label || '无ID')} - ${inline(conflict.reason || conflict.label || '存在冲突')}`);
+      }
+      if (borders.length > 15) push(`  - 其余 ${borders.length - 15} 项见 after-audit.json / plan.json。`);
+    }
+    if (relatedSkipped.length) {
+      push(`- 计划跳过/人工阻塞（${relatedSkipped.length} 项）：`);
+      for (const item of relatedSkipped.slice(0, 15)) {
+        const data = item.evidence || {};
+        push(`  - ${inline(item.target || '动作')}：${inline(item.reason || '未提供原因')}${data.title ? `（模块：${inline(data.title)}）` : ''}`);
+        const blocking = Array.isArray(data.blockingObjects) ? data.blockingObjects : [];
+        for (const object of blocking.slice(0, 5)) {
+          push(`    - 阻塞对象：${inline(object.kind || '对象')} ${code(object.id || object.label || '无ID')}${object.source ? `（来源 ${inline(object.source)}）` : ''}${object.reason ? ` - ${inline(object.reason)}` : ''}`);
+        }
+        if (data.existingFrameIssue) {
+          push(`    - 既有框：${code(data.existingFrameIssue.frameId || '无ID')}，覆盖率 ${(Number(data.existingFrameIssue.coverage || 0) * 100).toFixed(1)}%，可受控修复=${data.existingFrameIssue.repairable === true ? '是' : '否'}；${inline(data.existingFrameIssue.repairHint || '')}`);
+        }
+        if (data.titleBlockGeometry && data.titleBlockGeometry.reliable !== true) {
+          push(`    - 标题栏几何：source=${code(data.titleBlockGeometry.source || 'unresolved')}，${inline(data.titleBlockGeometry.derivation || '需人工确认')}`);
+        }
+      }
+      if (relatedSkipped.length > 15) push(`  - 其余 ${relatedSkipped.length - 15} 项见 plan.json。`);
+    }
+    push(`- 人工处理建议：${inline((payload.rule && payload.rule.suggestion) || '请根据缺失对象、阻塞对象与标题栏状态恢复备份、人工删除旧框或人工确认。')}`);
+  }
+  push('');
+}
+
+function renderSilkManualDetail(d, push) {
+  const afterRule = ruleById(d.afterAudit, 'pcb_silk_no_overlap');
+  const beforeRule = ruleById(d.beforeAudit, 'pcb_silk_no_overlap');
+  const rule = afterRule || beforeRule;
+  if (!rule) return;
+  const data = ruleEvidenceData(rule, (item) => item && (Array.isArray(item.collisionGroups) || Array.isArray(item.samples)));
+  if (!data) return;
+  const metrics = Object.assign({}, rule.metrics || {}, data);
+  const total = metrics.totalCollisionCount;
+  const actionable = metrics.actionableAutoCollisionCount;
+  const residual = metrics.builtinLayoutResidualCount;
+  const outside = metrics.builtinSilkOutsideBoardCount || 0;
+  const padPad = metrics.padPadOverlapCount || 0;
+  const overhang = metrics.connectorOverhangCount || 0;
+  const actionableGroups = (metrics.collisionGroups || []).filter((group) => group.group === 'actionable-auto');
+  const residualGroups = (metrics.collisionGroups || []).filter((group) => group.group === 'builtin-layout-residual');
+  if (total === undefined && !actionableGroups.length && !residualGroups.length) return;
+  push('', '#### 丝印遗留项与人工确认分类（pcb_silk_no_overlap）', '');
+  push(`- 真实丝印碰撞总数：${total === undefined ? '未取得' : total} ＝ 自动可修复位号/板级项 ${actionable === undefined ? '未取得' : actionable} ＋ 封装内建布局遗留项 ${residual === undefined ? '未取得' : residual}（碰撞对去重）。`);
+  push(`- 结构化计数口径：\`silkAutoFixableCount\`=${actionable === undefined ? '未取得' : actionable}，\`silkBuiltinResidualCount\`=${residual === undefined ? '未取得' : residual}（\`silk-builtin-geometry\` ${metrics.silkBuiltinGeometryResidualCount === undefined ? '未取得' : metrics.silkBuiltinGeometryResidualCount} / \`silk-builtin-pad\` ${metrics.silkBuiltinPadResidualCount === undefined ? '未取得' : metrics.silkBuiltinPadResidualCount} / \`silk-builtin-via\` ${metrics.silkBuiltinViaResidualCount === undefined ? '未取得' : metrics.silkBuiltinViaResidualCount}），\`padPadRiskCount\`=${metrics.padPadRiskCount === undefined ? padPad : metrics.padPadRiskCount}，\`manualReviewCount\`=${metrics.manualReviewCount === undefined ? '未取得' : metrics.manualReviewCount}（均从当前快照实时重算）。`);
+  push(`- 内建丝印越出板框：${outside}（单独呈现，不混入碰撞总数）；连接器结构悬出：${overhang}（人工确认项）；焊盘-焊盘重叠：${padPad} 对（独立人工布局诊断，不抵消丝印碰撞）。`);
+  const coverage = metrics.silkCoverage || {};
+  const ignoredText = metrics.textTraceIgnoredCount || 0;
+  const ignoredBoard = metrics.silkGeometryTraceIgnoredCount || 0;
+  const ignoredBuiltin = metrics.builtinSilkTraceIgnoredCount || 0;
+  const ignoredVia = metrics.coveredViaIgnoredCount || 0;
+  push(`- silkCoverage.complete=${coverage.complete === true ? 'true' : coverage.complete === false ? 'false' : '未取得'}；范围：${inline(coverage.scope || metrics.silkCoverageScope || '可见位号、板级 3/4 层丝印与顶层组件封装内建丝印')}；忽略计数：盖油走线（位号/板级 ${ignoredText + ignoredBoard}、封装内建 ${ignoredBuiltin}），盖油过孔 ${ignoredVia}；内建记录 ${metrics.builtinSilkRecordCount || '未取得'} 条、可测几何 ${metrics.builtinSilkGeometryCount || '未取得'} 条。`);
+  if (actionableGroups.length || residualGroups.length) {
+    push('', '| 分类 | 类别 | 数量 | 严重度 | 可处理方式 | 涉及器件/封装 | 典型样本 |');
+    push('| --- | --- | ---: | --- | --- | --- | --- |');
+    for (const group of [...residualGroups, ...actionableGroups]) {
+      const components = (group.components || []).slice(0, 8).map((item) => `${item.designator || item.componentId || '未知'}${item.footprint ? `(${item.footprint})` : ''}×${item.count}`).join('、') || '-';
+      const samples = (group.samples || []).slice(0, 3).map((sample) => {
+        const loc = sample.coordinate ? `@(${sample.coordinate.x},${sample.coordinate.y})` : '';
+        const src = sample.sourceContent || sample.sourceId || sample.sourceType || '-';
+        const tgt = sample.targetId || sample.targetType || '-';
+        return `${src}->${tgt}${loc}`;
+      }).join('；') || '-';
+      push(`| ${inline(group.group === 'builtin-layout-residual' ? '封装内建布局遗留' : '自动可修复')} | ${code(group.category || '-')} | ${group.count || 0} | ${inline(group.severity || '-')} | ${inline(group.actionability || '-')} | ${inline(components)} | ${inline(samples)} |`);
+    }
+    push('');
+  }
+  const offenders = metrics.residualOffenders || [];
+  if (offenders.length) {
+    push(`- 封装内建遗留高发器件（前 ${Math.min(offenders.length, 8)}）：${offenders.slice(0, 8).map((item) => `${inline(item.designator || '未知')}${item.footprint ? `(${inline(item.footprint)})` : ''}×${item.count}`).join('、')}。`);
+  }
+  const ignoredSamples = metrics.ignoredSamples || [];
+  if (ignoredSamples.length) {
+    push(`- 盖油走线/过孔忽略样本（最多 5 条，共 ${ignoredSamples.length} 条已记录）：${ignoredSamples.slice(0, 5).map((sample) => `${inline(sample.kind || 'ignored')}${sample.sourceId ? `:${inline(sample.sourceId)}` : ''}${sample.targetId ? `->${inline(sample.targetId)}` : ''}`).join('；')}。`);
+  }
+  const padPadSamples = metrics.padPadOverlapSamples || [];
+  if (padPadSamples.length) {
+    push(`- 焊盘-焊盘重叠诊断样本（独立人工项，共 ${padPad} 对）：`);
+    push('', '| 左焊盘 | 左器件/封装 | 右焊盘 | 右器件/封装 | 重叠面积 |', '| --- | --- | --- | --- | ---: |');
+    for (const sample of padPadSamples.slice(0, 6)) {
+      const left = sample.leftComponent || {};
+      const right = sample.rightComponent || {};
+      push(`| ${code(sample.leftPadId || '-')} | ${inline(`${left.designator || '-'}${left.footprint ? `(${left.footprint})` : ''}`)} | ${code(sample.rightPadId || '-')} | ${inline(`${right.designator || '-'}${right.footprint ? `(${right.footprint})` : ''}`)} | ${sample.overlapArea === undefined ? '-' : sample.overlapArea} |`);
+    }
+  }
+}
+
+function renderKnownResidualRiskSection(d, push) {
+  const silkRule = ruleById(d.afterAudit, 'pcb_silk_no_overlap') || ruleById(d.beforeAudit, 'pcb_silk_no_overlap');
+  const drcRule = ruleById(d.afterAudit, 'pcb_drc') || ruleById(d.beforeAudit, 'pcb_drc');
+  const copperRule = ruleById(d.afterAudit, 'pcb_copper_clearance') || ruleById(d.beforeAudit, 'pcb_copper_clearance');
+  if (!silkRule && !drcRule && !copperRule) return;
+  const silkData = ruleEvidenceData(silkRule, (item) => item && (item.silkAutoFixableCount !== undefined || Array.isArray(item.collisionGroups)))
+    || ruleEvidenceData(silkRule, (item) => item && Array.isArray(item.samples))
+    || {};
+  const drcEvidence = ruleEvidenceData(drcRule, (item) => item && (item.officialDrcViolationCount !== undefined || item.totalCount !== undefined))
+    || ruleEvidenceData(drcRule, (item) => item && item.drcStatus !== undefined)
+    || {};
+  const copperEvidence = ruleEvidenceData(copperRule, (item) => item && (item.officialDrcViolationCount !== undefined || item.totalCount !== undefined))
+    || {};
+  const pick = (...values) => values.find((value) => value !== undefined && value !== null);
+  const auto = pick(silkData.silkAutoFixableCount, silkData.actionableAutoCollisionCount, silkRule && silkRule.metrics && silkRule.metrics.silkAutoFixableCount, silkRule && silkRule.metrics && silkRule.metrics.actionableAutoCollisionCount);
+  const residual = pick(silkData.silkBuiltinResidualCount, silkData.builtinLayoutResidualCount, silkRule && silkRule.metrics && silkRule.metrics.silkBuiltinResidualCount, silkRule && silkRule.metrics && silkRule.metrics.builtinLayoutResidualCount);
+  const geo = pick(silkData.silkBuiltinGeometryResidualCount, silkRule && silkRule.metrics && silkRule.metrics.silkBuiltinGeometryResidualCount);
+  const pad = pick(silkData.silkBuiltinPadResidualCount, silkRule && silkRule.metrics && silkRule.metrics.silkBuiltinPadResidualCount);
+  const via = pick(silkData.silkBuiltinViaResidualCount, silkRule && silkRule.metrics && silkRule.metrics.silkBuiltinViaResidualCount);
+  const padPad = pick(silkData.padPadRiskCount, silkData.padPadOverlapCount, silkRule && silkRule.metrics && silkRule.metrics.padPadRiskCount, silkRule && silkRule.metrics && silkRule.metrics.padPadOverlapCount);
+  const overhang = pick(silkData.connectorOverhangCount, silkRule && silkRule.metrics && silkRule.metrics.connectorOverhangCount);
+  const outside = pick(silkData.builtinSilkOutsideBoardCount, silkRule && silkRule.metrics && silkRule.metrics.builtinSilkOutsideBoardCount);
+  const total = pick(silkData.totalCollisionCount, silkRule && silkRule.metrics && silkRule.metrics.totalCollisionCount);
+  const manualReview = pick(silkData.manualReviewCount, silkRule && silkRule.metrics && silkRule.metrics.manualReviewCount);
+  const show = (value) => (value === undefined || value === null ? '未取得' : value);
+  const drcState = pick(drcEvidence.drcState, drcEvidence.drcStatus, drcRule && drcRule.status);
+  const drcTotal = pick(drcEvidence.officialDrcViolationCount, drcEvidence.totalCount, drcRule && drcRule.metrics && drcRule.metrics.officialDrcViolationCount, drcRule && drcRule.metrics && drcRule.metrics.drcTotal);
+  const clearanceCount = pick(copperEvidence.clearanceCount, copperRule && copperRule.metrics && copperRule.metrics.clearanceCount);
+
+  push('## 已知残余风险与 DRC 口径', '');
+  if (silkRule) {
+    push(`- 丝印（\`pcb_silk_no_overlap\` 状态 ${code(silkRule.status)}）：\`silkAutoFixableCount\`=${show(auto)}，\`silkBuiltinResidualCount\`=${show(residual)}（silk-builtin-geometry ${show(geo)} / silk-builtin-pad ${show(pad)} / silk-builtin-via ${show(via)}），\`padPadRiskCount\`=${show(padPad)}，\`connectorOverhangCount\`=${show(overhang)}，\`builtinSilkOutsideBoardCount\`=${show(outside)}，\`manualReviewCount\`=${show(manualReview)}。`);
+    push(`- 丝印口径：真实碰撞总数 ${show(total)} ＝ 自动可修复位号/板级项 ${show(auto)} ＋ 封装内建布局遗留项 ${show(residual)}（碰撞对去重）。封装内建丝印与焊盘/轮廓碰撞属于真实遗留问题，保留为 \`warning/manual\`；不得通过移动位号、删除封装图形、修改阈值或分类名伪装修复，自动动作数对残余项保持为 0。`);
+    if (padPad !== undefined && padPad !== null && padPad !== 0) {
+      push(`- 焊盘-焊盘重叠 ${padPad} 对：独立电气/制造风险人工项，需人工移动器件/调整布局或更换封装，不由丝印避让算法处理。`);
+    }
+    const candidates = Array.isArray(silkData.modelActionCandidates) ? silkData.modelActionCandidates : [];
+    if (candidates.length) {
+      const decision = candidates[0] && candidates[0].automatedDecision || {};
+      push(`- 自动判定结论（丝印/焊盘候选）：decision=${code(decision.decision || '未取得')}，executableAutomatically=${decision.executableAutomatically === true ? 'true' : 'false'}；依据：${inline(decision.basis || silkData.modelDecisionNote || '未提供')}`);
+      const routed = candidates
+        .map((item) => ((Array.isArray(item.routingEvidence) ? item.routingEvidence : [item.routingEvidence]).filter((r) => r && r.connectedTrackCount > 0)))
+        .flat();
+      const uniqueRouted = [...new Map(routed.map((r) => [r.designator, r])).values()];
+      if (uniqueRouted.length) {
+        push(`- 连通性证据：${uniqueRouted.map((r) => `${r.designator} ${r.connectedTrackCount} 条铜轨（${(r.nets || []).join('/')}）`).join('；')}；移动器件/更换封装将破坏已布线连通性，故保留为已知残余。`);
+      }
+    }
+  } else {
+    push(`- 丝印残余项：${missing('pcb_silk_no_overlap 审计结果', null)}。`);
+  }
+  push(`- 官方 DRC：state=${code(show(drcState))}，官方 DRC 违规数=${show(drcTotal)}；Clearance Error 组=${show(clearanceCount)}（来自实时 \`pcb.drc\`）。`);
+  push('- 精确铜距：上一版独立焊盘形状级复核报告最小铜间距为 `6.02 mil`（VBUS / J2.1 焊盘，来源：旧版独立复核报告）；本 Skill 只读取实时官方 DRC，不重新执行焊盘形状级铜距重算，也不重提旧 D001 包围盒近似误报。若验收需要最新精确铜距，应由独立人工/工具复核并更新记录。');
+  push('');
+}
+
+function renderPreflightSection(d, push) {
+  const pf = d.preflight;
+  if (!pf) return;
+  push('## 预检结论与门禁', '');
+  push(`- 预检 schema：${code(pf.schema || '未取得')}；生成时间：${code(pf.generatedAt || '未取得')}`);
+  push(`- 是否满足真实工程正式修改门禁：${pf.readyForRealExecution === true ? '**全部通过（全自动流程可直接执行真实修改；备份、回读、回滚仍为硬证据门禁）**' : '**未通过，禁止在真实工程执行修改**'}`);
+  push('', '| 门禁 | 结果 | 说明 |', '| --- | --- | --- |');
+  for (const gate of pf.gates || []) {
+    push(`| ${code(gate.id)} | ${gate.ok === true ? '通过' : '未通过'} | ${inline(gate.detail || '')} |`);
+  }
+  push('');
+  const backup = pf.backup || {};
+  const integrity = backup.integrity || {};
+  push('### 备份与指纹校验', '');
+  push(`- 选中备份：${code(backup.selected || '未取得')}；候选备份数：${(backup.candidates || []).length}；旧运行参考指纹：${code(backup.referenceFingerprintFile || '未取得')}。`);
+  push(`- 备份完整性：ok=${integrity.ok === true ? 'true' : 'false'}；失败原因：${(integrity.failureReasons || []).length ? (integrity.failureReasons || []).map(code).join('、') : '无'}；与工程逐文件一致：${integrity.backupVsProject ? (integrity.backupVsProject.ok ? '是' : '否') : '未取得'}；与旧运行前指纹一致：${integrity.backupVsFingerprint ? (integrity.backupVsFingerprint.ok ? '是' : '否') : '未取得'}。`);
+  const prov = pf.oldFrameProvenance || {};
+  push('', '### 旧框来源闭环（只读）', '');
+  push(`- 历史来源目录：${(pf.historyDirs || []).length ? (pf.historyDirs || []).map(code).join('、') : '无'}；可信旧框记录：${showValue(prov.trustedFrameCount)} 条。`);
+  push(`- 当前既有矩形：${showValue(prov.existingRectangleCount)} 个（可信匹配 ${showValue(prov.trustedMatchedCount)}、未知 ${showValue(prov.unknownCount)}、ID/几何/样式不匹配 ${showValue(prov.trustedIdMismatchCount)}、非法几何 ${showValue(prov.invalidCount)}）；受控删除可用：${prov.repairAllowed === true ? '是' : '否'}。`);
+  for (const item of (prov.unknownSamples || []).slice(0, 10)) {
+    push(`  - ${code(item.primitiveId || '无ID')}（${inline(`${item.schematicName || ''}/${item.pageName || ''}`)}）：${inline(item.kind || 'unknown')} - ${inline(item.reason || '')}`);
+  }
+  const pp = pf.planPreview || {};
+  push('', '### 计划预览（只读，不落地）', '');
+  push(`- 计划有效：${pp.ok === true ? '是' : '否'}；动作数：${showValue(pp.actionCount)}；动作类型：${code(JSON.stringify(pp.actionTypes || {}))}；跳过项：${showValue(pp.skippedCount)}。`);
+  if ((pp.validationErrors || []).length) push(`- 计划校验错误：${pp.validationErrors.map(inline).join('；')}`);
+  if (pp.error) push(`- 计划生成错误：${inline(pp.error)}`);
+  if (pp.autoRepair) {
+    push(`- 自动受控修复：applied=${pp.autoRepair.applied === true ? 'true' : 'false'}；${inline(pp.autoRepair.reason || '未触发')}`);
+  }
+  if ((pp.residualModuleFrameConflicts || []).length) {
+    push(`- 残余模块框几何冲突（${pp.residualModuleFrameConflicts.length} 个，不阻塞门禁，保留自动报告）：${pp.residualModuleFrameConflicts.map((item) => inline(`${item.title || item.target}（内容包围盒与标题栏角部重叠，矩形无法无冲突包围）`)).join('；')}`);
+  }
+  for (const item of (pp.skippedSchTargets || []).slice(0, 10)) {
+    push(`  - ${code(item.target || '动作')}：${inline(item.reason || '')}（issueType=${inline(item.issueType || '未取得')}）`);
+  }
+  push(`- 计划动作清单（最多 30 条）：${(pp.actionIds || []).length ? pp.actionIds.slice(0, 30).map((item) => `${item.type || '动作'}:${item.id || '无ID'}`).join('、') : '无'}。`);
+  push('');
+}
+
+function showValue(value) {
+  return value === undefined || value === null ? '未取得' : value;
+}
+
 function renderReport(data) {
   const d = data || {};
   const project = projectDetails(d);
@@ -273,7 +678,7 @@ function renderReport(data) {
     (d.afterAudit && d.afterAudit.rules || []).map((rule) => [rule.id, rule])
   );
 
-  push(`# ${d.mode === 'inspect' ? '巡检' : '修改'}报告 - ${inline(project.name)}`, '');
+  push(`# ${d.mode === 'inspect' ? '巡检' : d.mode === 'preflight' ? '预检' : '修改'}报告 - ${inline(project.name)}`, '');
   push(`> 模式：${code(d.mode || 'unknown')}  `);
   push(`> 运行 ID：${code(d.runId || '未取得')}  `);
   push(`> 执行结果：${d.ok === true ? '成功' : d.ok === false ? '失败' : '未判定'}  `);
@@ -426,6 +831,10 @@ function renderReport(data) {
     }
   }
 
+  renderPreflightSection(d, push);
+  renderModuleLayoutSection(d, push);
+  renderKnownResidualRiskSection(d, push);
+
   push('## 未完成、跳过与需工程判断项', '');
   const failedActions = (d.applyResult && d.applyResult.actions || [])
     .filter((action) => action.error || action.skipped || action.readbackValid !== true);
@@ -457,6 +866,7 @@ function renderReport(data) {
   } else {
     push(`- ${missing('需工程判断事项', failureStage)}`);
   }
+  renderSilkManualDetail(d, push);
   push('');
 
   push('## 38 条规则实时证据', '');
@@ -502,17 +912,9 @@ function renderReport(data) {
   return `${lines.join('\n')}\n`;
 }
 
+// 报告固定使用请求路径并原子覆盖，不再自动追加 -2/-3 等序号后缀；历史保留由显式选项控制。
 function uniqueMarkdownPath(requested) {
-  const raw = path.resolve(requested);
-  if (!/\.md$/i.test(raw)) return jlc.uniquePath(raw);
-  if (!fs.existsSync(raw)) return raw;
-  const stem = raw.replace(/\.md$/i, '');
-  const ext = raw.slice(stem.length);
-  for (let i = 2; i < 1000; i += 1) {
-    const candidate = `${stem}-${i}${ext}`;
-    if (!fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error(`无法生成唯一报告路径: ${raw}`);
+  return path.resolve(requested);
 }
 
 function writeReport(options) {

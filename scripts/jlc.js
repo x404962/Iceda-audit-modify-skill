@@ -26,12 +26,35 @@ function scratchDir() {
   return dir;
 }
 
-function runDir(projectName) {
+function safePathSegment(value, fallback) {
+  const raw = String(value === undefined || value === null ? '' : value).trim() || fallback || 'project';
+  let cleaned = raw
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+    .replace(/[. ]+$/g, '')
+    .slice(0, 80);
+  if (!cleaned) cleaned = fallback || 'project';
+  const reserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+  let renamed = false;
+  if (reserved.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+    renamed = true;
+  }
+  if (cleaned !== raw || renamed) {
+    const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 8);
+    cleaned = `${cleaned}-${hash}`;
+  }
+  return cleaned;
+}
+
+function runDir(projectName, mode) {
+  const projectSegment = safePathSegment(projectName, 'project');
+  const modeSegment = String(mode || 'run').replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '') || 'run';
   const dir = path.join(
     os.tmpdir(),
     'jlc-eda-live',
     'runs',
-    `${projectName || 'project'}-${stamp()}-${process.pid}`
+    projectSegment,
+    modeSegment
   );
   fs.mkdirSync(dir, { recursive: true });
   return dir;
@@ -606,16 +629,44 @@ function readJson(file) {
   return JSON.parse(raw);
 }
 
+function writeTextAtomic(file, value) {
+  const target = path.resolve(file);
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true });
+  const temp = path.join(
+    dir,
+    `.${path.basename(target)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
+  );
+  let fd = null;
+  try {
+    fd = fs.openSync(temp, 'w');
+    fs.writeFileSync(fd, value, 'utf8');
+    try { fs.fsyncSync(fd); } catch (error) { /* 某些文件系统不支持 fsync */ }
+    fs.closeSync(fd);
+    fd = null;
+    try {
+      fs.renameSync(temp, target);
+    } catch (error) {
+      if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+      fs.renameSync(temp, target);
+    }
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (error) { /* ignore */ }
+    }
+    if (fs.existsSync(temp)) {
+      try { fs.rmSync(temp, { force: true }); } catch (error) { /* ignore */ }
+    }
+  }
+  return target;
+}
+
 function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  return path.resolve(file);
+  return writeTextAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function writeText(file, value) {
-  fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-  fs.writeFileSync(file, value, 'utf8');
-  return path.resolve(file);
+  return writeTextAtomic(file, value);
 }
 
 function parseArgs(argv) {
@@ -665,7 +716,9 @@ module.exports = {
   DESIGN_EXTENSIONS,
   sleep,
   scratchDir,
+  safePathSegment,
   runDir,
+  writeTextAtomic,
   stamp,
   localIso,
   uniquePath,

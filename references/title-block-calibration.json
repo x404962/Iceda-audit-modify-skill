@@ -1,0 +1,31 @@
+{
+  "schema": "jlc-eda-live-title-block-calibration/v1",
+  "parserVersion": "jlc-eda-live-title-block-geometry/1",
+  "entries": [
+    {
+      "id": "drawing-symbol-a4-table-e728-bottom-right-v1",
+      "templateTitle": "Drawing-Symbol_A4",
+      "templateDocUuid": "cb19255975b8e1e3",
+      "tableDigest": "4b738b69460d1d233d9f00f5e0e7d9e43b0af95ad27bd2a6fefdb0b6aee299d0",
+      "verified": true,
+      "verifiedBy": "trae-experiment-20261229",
+      "verifiedAt": "2026-12-29T15:00:00+08:00",
+      "referenceMethod": "template-table-corner-alignment-experiment",
+      "referenceEvidence": "实验判定：标题栏模板 Drawing-Symbol_A4 主 TABLE e728 局部尺寸 700x180，页面 1170x825（A4 横向）。四候选 convention 中：positive-x/negative-y = [460,13]-[1160,193] 满足右边缘 1160 = 页面宽 1170 - 边框宽度 10（模板设备属性 Border=1, Blade Width=10）、下边缘 13 贴近页面底边、Title Block Position=3（右下角）；positive-x/positive-y = [460,193]-[1160,373] 悬空于页面中部不贴边；两个 negative-x 候选越出页面左边界。因此唯一物理自洽的变换为 positive-x/negative-y、scale=1、pageAxis=up、mirrorAxis=x。",
+      "referenceBox": {
+        "minX": 460,
+        "minY": 13,
+        "maxX": 1160,
+        "maxY": 193
+      },
+      "transform": {
+        "columnDirection": "positive-x",
+        "rowDirection": "negative-y",
+        "scale": 1,
+        "mirrorAxis": "x",
+        "pageAxis": "up",
+        "templateAxis": "up"
+      }
+    }
+  ]
+}
