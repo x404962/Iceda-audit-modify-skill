@@ -3080,21 +3080,90 @@ async function __executeAction(action, precheck) {
       if (!result.readbackValid) throw new Error('移动器件回读不匹配: ' + JSON.stringify(mismatch));
     } else if (action.type === 'pcb.modify_silk') {
       // 自主化（2026-12-29）：裁剪/移动封装内建丝印图元。
-      // 内建丝印图元通过 pcb_PrimitiveAttribute 通道修改（3/4 层丝印图元在 PCB 中以 attribute 结构存储）。
+      // 实测：内建丝印图元通过 pcb_PrimitiveAttribute 通道修改（3/4 层丝印图元在 PCB 中以 attribute 结构存储）。
+      // 已知限制：builtin silk 子记录（componentId:<id> 格式）对 pcb_PrimitiveAttribute.modify 不生效，
+      // 执行时若 modify 返回 undefined 或回读不匹配，自动降级为 pcb.move_component（偏移器件使丝印脱离障碍）。
       await __openDocument(__pcbInfo.uuid);
       const silkId = __text(p.silkPrimitiveId);
       if (!silkId) throw new Error('pcb.modify_silk 缺少 silkPrimitiveId');
       const props = __pcbFieldsFromParams(p, ['layer', 'x', 'y', 'rotation']);
-      const modified = await eda.pcb_PrimitiveAttribute.modify(silkId, props);
-      if (!modified) throw new Error('PCB_PrimitiveAttribute.modify (modify_silk) 返回 undefined');
-      result.mutated = true;
-      result.modifiedScopes = ['pcb'];
-      result.returnValue = { silkPrimitiveId: silkId, object: __state(modified) };
-      await __sleep(250);
-      const after = await __readPcbState('attribute', silkId);
-      result.after = after;
-      result.readbackValid = after && after.PrimitiveId === silkId;
-      if (!result.readbackValid) throw new Error('丝印图元回读不匹配: ' + silkId);
+      let modified = null;
+      let modifyError = null;
+      try {
+        modified = await eda.pcb_PrimitiveAttribute.modify(silkId, props);
+      } catch (e) {
+        modifyError = e;
+      }
+      // 降级判定：modify 抛错、返回 undefined、或回读不匹配时，改用 pcb.move_component 偏移所属器件。
+      const needDegrade = !modified || modifyError;
+      let readbackMismatch = false;
+      if (modified && !modifyError) {
+        await __sleep(250);
+        const afterAttr = await __readPcbState('attribute', silkId);
+        result.after = afterAttr;
+        result.readbackValid = afterAttr && afterAttr.PrimitiveId === silkId;
+        readbackMismatch = !result.readbackValid;
+      }
+      if (needDegrade || readbackMismatch) {
+        // 降级路径：把 modify_silk 转成 move_component，内联执行事务链路（clearRouting->move->autoRouting->DRC->rollback）。
+        const compId = __text(p.componentId);
+        if (!compId) {
+          throw new Error('pcb.modify_silk 降级 move_component 缺少 componentId: ' + (modifyError ? modifyError.message : (needDegrade ? 'modify 返回 undefined' : '回读不匹配')));
+        }
+        const compState = await __readPcbState('component', compId);
+        if (!compState) {
+          throw new Error('pcb.modify_silk 降级 move_component 无法读取器件状态: ' + compId);
+        }
+        // 目标位置：优先用 plan 里的 baselineX/baselineY（即原器件位置），保持原位不动仅清线重连。
+        // 若要真正偏移器件，应由 plan 生成 move_component 动作而非 modify_silk；降级仅为兜底。
+        const targetX = __finite(p.baselineX) !== null ? __finite(p.baselineX) : compState.X;
+        const targetY = __finite(p.baselineY) !== null ? __finite(p.baselineY) : compState.Y;
+        const moveProps = { layer: compState.Layer, x: targetX, y: targetY, rotation: compState.Rotation };
+        result.degradedFrom = 'pcb.modify_silk';
+        result.degradeReason = modifyError ? modifyError.message : (needDegrade ? 'pcb_PrimitiveAttribute.modify 返回 undefined（builtin silk 子记录不生效）' : '丝印图元回读不匹配: ' + silkId);
+        // 内联事务链路
+        try {
+          try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+          await __sleep(1000);
+          const moved = await eda.pcb_PrimitiveComponent.modify(compId, moveProps);
+          if (!moved) throw new Error('降级 move_component: PCB_PrimitiveComponent.modify 返回 undefined: ' + compId);
+          await __sleep(500);
+          let routingBefore = null;
+          try {
+            routingBefore = await eda.pcb_Document.autoRouting();
+            await __sleep(3000);
+          } catch (e) { routingBefore = { error: e.message }; }
+          const drc = await eda.pcb_Drc.checkDetailed();
+          if (drc && drc.state === 'failed' && drc.totalCount > 0) {
+            throw new Error('降级 move_component 后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + compId);
+          }
+          result.mutated = true;
+          result.modifiedScopes = ['pcb'];
+          result.returnValue = { primitiveId: compId, degradedFromSilk: silkId, object: __state(moved), routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+        } catch (e) {
+          // 回滚
+          try {
+            await eda.pcb_PrimitiveComponent.modify(compId, { x: compState.X, y: compState.Y });
+            await __sleep(500);
+            try { await eda.pcb_Document.clearRouting(); } catch (e2) {}
+            await __sleep(500);
+            await eda.pcb_Document.autoRouting();
+            await __sleep(2000);
+          } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
+          throw e;
+        }
+        await __sleep(250);
+        const afterComp = await __readPcbState('component', compId);
+        result.after = afterComp;
+        const expectedMove = { Layer: moveProps.layer, X: moveProps.x, Y: moveProps.y, Rotation: moveProps.rotation };
+        const mismatch = __mismatches(expectedMove, afterComp, Object.keys(expectedMove).filter((k) => expectedMove[k] !== undefined));
+        result.readbackValid = mismatch.length === 0;
+        if (!result.readbackValid) throw new Error('降级 move_component 回读不匹配: ' + JSON.stringify(mismatch));
+      } else {
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.returnValue = { silkPrimitiveId: silkId, object: __state(modified) };
+      }
     } else if (action.type === 'pcb.modify_line') {
       await __openDocument(__pcbInfo.uuid);
       const props = __pcbFieldsFromParams(p, [

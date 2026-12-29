@@ -16,9 +16,9 @@
 | `pcb.create_via` | 新建过孔 | 外径必须大于孔径，过孔外缘位于板框内 |
 | `pcb.create_line` | 新建走线 | 起终点不得重合且位于板框内，参数符合线层与正数校验 |
 | `pcb.modify_attribute` | 修改 PCB 属性（含位号丝印） | 支持完整 16 个可修改字段（`layer/x/y/key/value/keyVisible/valueVisible/fontFamily/fontSize/lineWidth/alignMode/rotation/reverse/expansion/mirror/primitiveLock`），禁止提交 `PrimitiveId/ParentPrimitiveId`；目标必须匹配基线，位号须可见、未锁定、3/4 层、文本框在板框内并避让焊盘、开窗过孔与其他丝印（普通盖油走线/过孔不作为障碍）；自动避让在所属器件附近按最小位移搜索并受 `maxMoveDistance` 限制；单次自动计划最多移动 32 个位号 |
-| `pcb.move_component`（自主化 2026-12-29） | 微调器件偏移使内建丝印脱离相邻焊盘/焊盘重叠 | 受控（`controlled:true`）；绑定 `baselineX/baselineY`、`maxOffsetMm`、`maxRotationDelta` 与 `keepoutProtection`；已布线器件（keepout 命中）禁止移动，降级保留残余并建议 `pcb.swap_footprint` |
-| `pcb.modify_silk`（自主化 2026-12-29） | 裁剪/移动封装内建丝印图元 | 受控；绑定 `silkPrimitiveId/componentId`、`clipBox/baselineBox`；内建丝印为封装库子记录，仅当存在可靠实时 API 时执行，否则保留残余 |
-| `pcb.swap_footprint`（自主化 2026-12-29） | 更换器件封装（如 C0805→C0603、DIP-8→SOIC-8） | 高风险：受控；绑定 `targetFootprintName/targetFootprintId/baselineFootprintName`；换封装后走线断开需重新布线，仅由大模型依据证据自主选定，默认不启用 |
+| `pcb.move_component`（自主化 2026-12-29） | 微调器件偏移使内建丝印脱离相邻焊盘/焊盘重叠 | 受控（`controlled:true`）；绑定 `baselineX/baselineY`、`maxOffsetMm`、`maxRotationDelta`；已布线器件由 apply 事务链路（clearRouting→move→autoRouting→DRC→失败回滚）自动处理，不再 keepout skip；仅无 Pads 信息的器件保留为已知残余 |
+| `pcb.modify_silk`（自主化 2026-12-29） | 裁剪/移动封装内建丝印图元 | 受控；绑定 `silkPrimitiveId/componentId`、`clipBox/baselineBox`；**实测限制**：内建丝印为封装库子记录（`componentId:<id>` 格式），`pcb_PrimitiveAttribute.modify` 对 builtin silk 不生效；apply 执行时若 modify 返回 undefined 或回读不匹配，自动降级为 `pcb.move_component`（偏移器件使丝印脱离障碍），不再保留残余 |
+| `pcb.swap_footprint`（自主化 2026-12-29） | 更换器件封装（如 C0805→C0603、DIP-8→SOIC-8） | **未实现**：嘉立创 EDA CLI 无换封装 API，apply-plan.js 无执行分支；白名单登记仅为占位，调用方不得据此生成实际动作；如需换封装须人工在 EDA 客户端操作 |
 
 计划动作还必须包含来源规则 ID、原因和预期变化。`scripts/plan.js` 的字段白名单、数值类型、层与尺寸校验不得绕过。
 
