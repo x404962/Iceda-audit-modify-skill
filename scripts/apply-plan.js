@@ -2585,6 +2585,32 @@ async function __preflightAction(action) {
     };
   }
 
+  if (action.type === 'pcb.add_copper_pour') {
+    if (!__pcbInfo || !__pcbInfo.uuid) throw new Error('工程中没有可用 PCB 文档');
+    const pourLayer = __finite(p.layer);
+    if (pourLayer !== 1 && pourLayer !== 2) throw new Error('铺铜层仅支持 1(顶层)/2(底层)');
+    if (p.fillMethod !== undefined && !['solid', '45grid', '90grid'].includes(__text(p.fillMethod))) {
+      throw new Error('铺铜填充方法不支持: ' + __text(p.fillMethod));
+    }
+    if (!liveBounds || !(liveBounds.width > 0) || !(liveBounds.height > 0)) {
+      throw new Error('实时 PCB 缺少有效板框，禁止创建铺铜');
+    }
+    if (p.polygonSource !== null && p.polygonSource !== undefined
+      && (!Array.isArray(p.polygonSource) || p.polygonSource.length < 3)) {
+      throw new Error('计划携带的铺铜多边形源数组非法');
+    }
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        layer: pourLayer,
+        net: __text(p.net) || ''
+      }
+    };
+  }
+
   if (action.type === 'pcb.modify_attribute') {
     const targetId = __text(p.primitiveId);
     if (!targetId) throw new Error('pcb.modify_attribute 缺少 primitiveId');
@@ -3517,6 +3543,163 @@ async function __executeAction(action, precheck) {
       const mismatch = __mismatches(expected, after, Object.keys(expected));
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('新建走线回读不匹配: ' + JSON.stringify(mismatch));
+    } else if (action.type === 'pcb.add_copper_pour') {
+      // 2026-12-30：条件判断后的受控铺铜（沙箱 4.1.93 已端到端验证）：
+      // 板框多边形 -> pcb_PrimitivePour.create -> 同会话状态回读 -> rebuildCopperRegion 重建 ->
+      // 官方 DRC=0 硬门禁；门禁失败删除新建铺铜并复检 DRC，干净恢复时按隔离回滚返回。
+      await __openDocument(__pcbInfo.uuid);
+      const pourLayer = __finite(p.layer);
+      const pourNet = __text(p.net);
+      // 多边形来源优先级：计划携带的基线板框源数组 -> 实时 layer-11 polyline 源 -> boardBounds 内缩矩形。
+      let pourPolygon = null;
+      let polygonSourceKind = null;
+      if (Array.isArray(p.polygonSource) && p.polygonSource.length >= 3) {
+        try {
+          pourPolygon = eda.pcb_MathPolygon.createPolygon(p.polygonSource);
+          polygonSourceKind = 'plan-outline-source';
+        } catch (planPolyError) {
+          pourPolygon = null;
+        }
+      }
+      if (!pourPolygon) {
+        const outlineObjects = await __getAll(() => eda.pcb_PrimitivePolyline.getAll(), 3);
+        const outlineStates = (Array.isArray(outlineObjects) ? outlineObjects : []).map((item) => __state(item));
+        const outlineItem = outlineStates.find((item) => __finite(item.Layer) === 11 && item.Polygon);
+        const liveSource = outlineItem && outlineItem.Polygon
+          ? (Array.isArray(outlineItem.Polygon) ? outlineItem.Polygon : outlineItem.Polygon.polygon)
+          : null;
+        if (Array.isArray(liveSource) && liveSource.length >= 3) {
+          pourPolygon = eda.pcb_MathPolygon.createPolygon(liveSource);
+          polygonSourceKind = 'live-outline-source';
+        }
+      }
+      if (!pourPolygon) {
+        const boardBox = await __liveBoardBounds();
+        if (!boardBox || !(boardBox.width > 0) || !(boardBox.height > 0)) {
+          throw new Error('无法构造铺铜多边形：计划/实时均无板框轮廓源，且 boardBounds 无效');
+        }
+        const inset = __finite(p.insetMil) !== null ? Math.max(0, __finite(p.insetMil)) : 20;
+        const rectWidth = Math.max(10, boardBox.width - inset * 2);
+        const rectHeight = Math.max(10, boardBox.height - inset * 2);
+        pourPolygon = eda.pcb_MathPolygon.createPolygon([
+          'R', (boardBox.minX + boardBox.maxX) / 2, (boardBox.minY + boardBox.maxY) / 2,
+          rectWidth, rectHeight, 0, 0
+        ]);
+        polygonSourceKind = 'bounds-inset-rectangle';
+      }
+      const pourName = __text(p.pourName) || ('JLC-LIVE-' + (pourNet || 'NC') + '-L' + pourLayer);
+      const pourPriority = __finite(p.priority) !== null ? __finite(p.priority) : 5;
+      const pourLineWidth = __finite(p.lineWidth) !== null ? __finite(p.lineWidth) : 10;
+      const pourFillMethod = __text(p.fillMethod) || 'solid';
+      const pour = await eda.pcb_PrimitivePour.create(
+        pourNet, pourLayer, pourPolygon, pourFillMethod,
+        p.preserveSilos === true, pourName, pourPriority, pourLineWidth, false
+      );
+      if (!pour) throw new Error('PCB_PrimitivePour.create 返回 undefined/null');
+      const pourId = __text(pour.getState_PrimitiveId());
+      if (!pourId) throw new Error('PCB_PrimitivePour.create 未返回图元 PrimitiveId');
+      await __sleep(600);
+      const pourState = __state(pour);
+      const pourMismatch = [];
+      if (__text(pourState.Net) !== pourNet) pourMismatch.push('Net');
+      if (__finite(pourState.Layer) !== pourLayer) pourMismatch.push('Layer');
+      if (__text(pourState.PourName) !== pourName) pourMismatch.push('PourName');
+      result.before = null;
+      result.after = { primitiveId: pourId, polygonSourceKind, state: pourState };
+      result.returnValue = {
+        primitiveId: pourId,
+        net: pourNet,
+        layer: pourLayer,
+        pourName,
+        polygonSourceKind,
+        create: __clean(pourState, 0)
+      };
+      if (pourMismatch.length) throw new Error('新建铺铜同会话回读不匹配: ' + pourMismatch.join(','));
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      // 重建铜皮（@beta：官方文档注明纯 API 创建的铺铜上个别版本可能报内部错误；
+      // 失败时铺铜定义仍已创建并可保存，保留为软警告，由报告提示客户端“重建覆铜”，不删除回滚）。
+      const pourWarnings = [];
+      const rebuildInfo = { attempted: p.rebuild !== false, ok: false, error: null, pouredId: null };
+      if (p.rebuild !== false) {
+        try {
+          const rebuilt = await pour.rebuildCopperRegion();
+          rebuildInfo.ok = true;
+          rebuildInfo.pouredId = rebuilt && rebuilt.getState_PrimitiveId
+            ? __text(rebuilt.getState_PrimitiveId())
+            : pourId;
+          await __sleep(1500);
+        } catch (rebuildError) {
+          rebuildInfo.error = __errorText(rebuildError);
+          pourWarnings.push('铺铜定义已创建，但 rebuildCopperRegion 重建铜皮失败（' + rebuildInfo.error
+            + '）；定义可正常保存，成品铜皮可在 EDA 客户端执行“重建覆铜”生成。');
+        }
+      }
+      result.returnValue.rebuild = rebuildInfo;
+      // 官方 DRC 硬门禁。
+      let pourDrc = null;
+      try {
+        pourDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+      } catch (pourDrcError) {
+        pourDrc = null;
+        pourWarnings.push('铺铜后 DRC 采集异常: ' + __errorText(pourDrcError));
+      }
+      const pourDrcTotal = pourDrc && __finite(pourDrc.totalCount) !== null ? __finite(pourDrc.totalCount) : null;
+      const pourDrcFailed = pourDrc && __text(pourDrc.state) === 'failed';
+      const gateViolated = p.drcGate !== false
+        && pourDrc !== null
+        && (pourDrcFailed || pourDrcTotal > (__finite(p.maxDrcViolations) || 0));
+      result.returnValue.drc = pourDrc
+        ? { state: __text(pourDrc.state), totalCount: pourDrcTotal, violations: __drcViolationBrief(pourDrc) }
+        : null;
+      if (gateViolated) {
+        const gateBrief = __drcViolationBrief(pourDrc);
+        const gateDetail = gateBrief.slice(0, 4)
+          .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '')
+            + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))
+          .join('；');
+        let deleteResult = null;
+        try {
+          deleteResult = await eda.pcb_PrimitivePour.delete([pourId]);
+        } catch (deleteError) {
+          deleteResult = { error: __errorText(deleteError) };
+        }
+        await __sleep(1500);
+        let postDrc = null;
+        try {
+          postDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        } catch (postError) {
+          postDrc = null;
+        }
+        const postTotal = postDrc && __finite(postDrc.totalCount) !== null ? __finite(postDrc.totalCount) : null;
+        const restoredClean = Boolean(postDrc) && __text(postDrc.state) !== 'failed'
+          && (postTotal === null || postTotal === 0);
+        result.rolledBack = true;
+        result.returnValue.rolledBack = true;
+        result.returnValue.deleteResult = __clean(deleteResult, 0);
+        result.returnValue.gateDrc = { state: __text(pourDrc.state), totalCount: pourDrcTotal, violations: gateBrief };
+        result.returnValue.postRestoreDrc = postDrc
+          ? { state: __text(postDrc.state), totalCount: postTotal, violations: __drcViolationBrief(postDrc) }
+          : null;
+        result.after = { rolledBack: true, deleteResult: __clean(deleteResult, 0), postRestoreDrc: result.returnValue.postRestoreDrc };
+        if (restoredClean) {
+          // 与布局/丝印门禁同口径：板已恢复无该铺铜的干净 DRC 状态，动作按隔离回滚判回读通过。
+          result.isolatedFailure = true;
+          result.readbackValid = true;
+          result.warnings = pourWarnings.concat([
+            '铺铜后 DRC 门禁失败（' + pourDrcTotal + ' 个：' + gateDetail
+            + '）；已删除新建铺铜并复检 DRC=0，工程恢复无该铺铜基线。'
+          ]);
+          result.elapsedMs = Date.now() - started;
+          return result;
+        }
+        result.readbackValid = false;
+        result.warnings = pourWarnings;
+        throw new Error('铺铜 DRC 门禁失败（' + gateDetail + '），删除铺铜后复检仍有 DRC: '
+          + JSON.stringify(result.returnValue.postRestoreDrc) + '；请使用本轮开始时的工程备份恢复。');
+      }
+      result.warnings = pourWarnings;
+      result.readbackValid = true;
     } else if (action.type === 'sch.remove_rectangle') {
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
@@ -4431,7 +4614,14 @@ function applyPlan(options) {
     const relayoutCount = Array.isArray(plan.actions)
       ? plan.actions.filter((a) => a && (a.type === 'pcb.auto_relayout' || a.type === 'pcb.apply_layout_plan')).length
       : 0;
-    const adaptiveTimeout = Math.min(1800000, 360000 + heavyMoveCount * 240000 + relayoutCount * 900000);
+    // 每个铺铜动作含 create+rebuildCopperRegion+DRC 门禁，失败时还有删除+DRC 复检，按 300s/个追加。
+    const copperPourCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && a.type === 'pcb.add_copper_pour').length
+      : 0;
+    const adaptiveTimeout = Math.min(
+      1800000,
+      360000 + heavyMoveCount * 240000 + relayoutCount * 900000 + copperPourCount * 300000
+    );
     jlc.withProjectSession(o.cliInfo, o.projectInfo, (context) => {
       sessionContext = context;
       raw = jlc.invoke(o.cliInfo, context.sessionId, LIVE_APPLIER, {

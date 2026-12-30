@@ -14,10 +14,11 @@
   - `inspect`：只读巡检 + 审计报告（不改动工程文件）
   - `modify`：备份 → 实时快照 → 白名单修改计划 → 实时修改 → 保存 → 强制新会话回读 → 报告
   - `apply`：校验外部计划与实时基线一致后执行
-- **十九类受限动作**：原理图侧 `sch.add_text`、`sch.add_rectangle`、`sch.remove_rectangle`（受控修复）、`sch.update_component_attribute`、`sch.move_component`（默认不生成；显式 `--sch-grid-align` 启用 100mil 网格吸附，执行端导线顶点联动拉伸）、`sch.modify_string`（技能戳压框自愈，Source 源数据通道删旧增新）、`sch.apply_layout`（大模型原理图布局计划，连线保持式批量移动）；PCB 侧 `pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`、`pcb.move_component`（丝印碰撞分组逃逸移动）、`pcb.modify_silk`（内建丝印不生效时自动降级 move_component）、`pcb.auto_relayout`（原生 autoLayout 兜底，默认不自动触发）、`pcb.apply_layout_plan`（大模型 `pcb-layout-plan/v1` 布局计划批量落位）、`pcb.swap_footprint`（**占位未实现**：CLI 无换封装 API，禁止生成实际动作）；不猜测属性键、图元 ID 或坐标。
+- **二十类受限动作**：原理图侧 `sch.add_text`、`sch.add_rectangle`、`sch.remove_rectangle`（受控修复）、`sch.update_component_attribute`、`sch.move_component`（默认不生成；显式 `--sch-grid-align` 启用 100mil 网格吸附，执行端导线顶点联动拉伸）、`sch.modify_string`（技能戳压框自愈，Source 源数据通道删旧增新）、`sch.apply_layout`（大模型原理图布局计划，连线保持式批量移动）；PCB 侧 `pcb.create_string`、`pcb.modify_string`、`pcb.modify_attribute`、`pcb.modify_component`、`pcb.modify_line`、`pcb.create_via`、`pcb.create_line`、`pcb.move_component`（丝印碰撞分组逃逸移动）、`pcb.modify_silk`（内建丝印不生效时自动降级 move_component）、`pcb.auto_relayout`（原生 autoLayout 兜底，默认不自动触发）、`pcb.apply_layout_plan`（大模型 `pcb-layout-plan/v1` 布局计划批量落位）、`pcb.add_copper_pour`（五条件判断后受控铺铜，默认仅建议、显式 `--pcb-copper-pour on` 执行）、`pcb.swap_footprint`（**占位未实现**：CLI 无换封装 API，禁止生成实际动作）；不猜测属性键、图元 ID 或坐标。
 - **丝印碰撞自动修复**（2026-12-29 晚定稿）：36 条结构化候选（35 内建丝印碰撞 + 1 焊盘重叠）按**碰撞边去重分组**——同一对器件只移动一方（连接器不动、小器件优先），每组求单一最小逃逸位移（**PCB 坐标单位 mil**，上限 2mm≈78.74mil，须在板内且整组可解），每器件至多 1 个 `pcb.move_component`；执行走完整事务 clearRouting→move→autoRouting→官方 DRC→失败自动回滚，且 move_component 失败隔离不阻断后续器件；无法在安全上限内整组分离的密集组输出 `dense-layout-residual` 结构化残余与最佳逃逸向量，供大模型决策授权更大偏移/换封装/接受制造裁剪残余。
 - **画框-标题栏重叠自动调框**（2026-12-29 晚新增）：识别“角部空重叠”（重叠条带内无真实图元，常由旧版技能戳文本与网络标签估算字宽跨角合成），自动豁免技能版本戳的内容归属与障碍判定、网络标签改用实时实测 BBox；仍冲突时 `schematicAdjustFrameEdges` 只把侵入边收缩到障碍边界+间隙（记录每条边 from/to），硬前提是全部真实内容仍在框内；会切到内容则放弃并转 8 方向平移，均失败才保留 `module-frame-conflict` 残余。
 - **铺铜四通道判定**（2026-12-29 晚新增）：融合 `pours/poured/fills/regions` 实时采集与 `collectionStatus` 置信度，输出 `present/absent/unknown` 三态；仅四通道成功且确认空时才报告“确认无铺铜”，采集不完整一律 `unknown`，杜绝把“采不到”误报成“没有覆铜”。
+- **条件判断 + 受控自动铺铜**（2026-12-30 新增，`pcb.add_copper_pour`）：规划器逐项校验“四通道 `absent/high` + 板框有效 + 目标网络存在（默认 GND）+ 基线官方 DRC=0 + 层合法（默认顶层+底层 `1,2`）”，任一不满足只输出阻断原因；默认 `--pcb-copper-pour advise`（`auto` 同义）仅产出 `copperPourAdvice` 与启用命令、**不写入**，显式 `on` 才沿 Layer=11 板框多边形（或 BBox 内缩矩形）创建实心铺铜，执行 `pcb_PrimitivePour.create`→同会话回读→`rebuildCopperRegion()` 重建→DRC=0 硬门禁；门禁失败 `pcb_PrimitivePour.delete` 删除并复检，干净恢复按隔离回滚留证，强制新会话核对 Net/Layer/PourName 与 `poured` 成品。已在隔离沙箱对真实工程副本端到端验证：两层 GND 铺铜创建+重建成功、DRC=0、新会话回读全匹配（PCB 690993→734149 字节），重复运行被 `present/high` 幂等拦截。
 - **原理图模块框自动布局**（2026-12-29 自主化）：技能戳豁免+标签实测 BBox→padding 递减找无冲突尺寸→角部空重叠单边自动收缩→冲突时 8 方向平移避让→同列左对齐→垂直间距均匀化→模块内器件原点对齐 100mil 网格（原理图 1 坐标单位=10mil，网格=10 单位）。
 - **黑字压框自愈与可靠落盘通道**（2026-12-30）：自动检测技能摘要戳被模块框边线穿过，生成 `sch.modify_string` 迁到最近空白槽位并刷新为本次真实 ERC/审计计数；实测 `sch_PrimitiveText.modify` 在无头会话“假保存”（save=true 但磁盘不更新），执行端固定改用 `sch_SourcePrimitiveText.remove+add` 源数据通道（与矩形 Source add 同通道），新会话回读一致；只允许修改技能自身戳文本，用户文本拒绝。
 - **原理图移动不再撕导线 + 大模型布局通道**（2026-12-30）：`sch.move_component`/`sch.apply_layout` 执行 `__safeSchMoveComponent` 连线保持式联动（引脚重合的导线顶点随移、锚定属性跟随、失败整批回滚）；网格吸附改为显式 `--sch-grid-align`（默认关闭）；大模型可经 `--sch-layout-plan` 传入 `sch-layout-plan/v1` 批量布局。
@@ -50,7 +51,7 @@ jlc-eda-live/
 │   ├── old-frame-provenance.js   # 旧框来源闭环校验
 │   └── project-integrity.js      # 项目完整性校验
 └── test/
-    ├── test-title-block-geometry.cjs  # 回归测试套件（60 项：标题栏/丝印口径/自动调框/mil 逃逸/铺铜/布局回滚/报告渲染）
+    ├── test-title-block-geometry.cjs  # 回归测试套件（66 项：标题栏/丝印口径/自动调框/mil 逃逸/铺铜判定与自动铺铜规划校验/布局回滚/报告渲染）
     └── fixtures/                 # 测试用 esch2 工程快照
 ```
 
@@ -75,6 +76,7 @@ node scripts/run.js <工程.eprj3> --mode modify
 - `--silk-moves-per-run N`：每轮丝印逃逸移动上限（默认 1，可调 0–40；也可用环境变量 `JLC_SILK_MOVES_PER_RUN`），大模型基于新快照重跑即逐轮收敛；
 - `--pcb-relayout auto|native|off` 与 `--pcb-layout-plan <pcb-layout-plan/v1.json>`：PCB 全局重布局兜底与大模型布局计划；
 - `--sch-layout-plan <sch-layout-plan/v1.json>` 与 `--sch-grid-align`：原理图连线保持式批量布局 / 显式启用 100mil 网格吸附（默认关闭）；
+- `--pcb-copper-pour advise|on|off`（默认 `advise` 仅建议；环境变量 `JLC_PCB_COPPER_POUR`）与 `--copper-pour-net <GND|网络名|none>`（默认 GND）、`--copper-pour-layers 1,2`（默认顶层+底层）、`--copper-pour-inset-mil <20>`（矩形兜底轮廓内缩）：条件判断后的受控自动铺铜；
 - `--keep-history`、`--repair-existing-frames`、`--cli <lceda-pro.exe>`。
 
 ### 回归测试
@@ -85,7 +87,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-当前套件 60 项，不依赖嘉立创 EDA CLI；其中 6 项真实快照回放用例读取本机 `D:\编程\tmp\e2e\...` 产物，文件缺失或 `CI=true` 时自动跳过（不计失败），其余纯夹具/源码守卫用例跨平台运行。每次推送与 PR 由 GitHub Actions 在 Node 18/20/22 矩阵执行。
+当前套件 66 项，不依赖嘉立创 EDA CLI；其中 6 项真实快照回放用例读取本机 `D:\编程\tmp\e2e\...` 产物，文件缺失或 `CI=true` 时自动跳过（不计失败），其余纯夹具/源码守卫/合成快照用例跨平台运行。每次推送与 PR 由 GitHub Actions 在 Node 18/20/22 矩阵执行。
 
 ## 说明
 

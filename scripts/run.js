@@ -517,6 +517,101 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot) {
   };
 }
 
+// 2026-12-30：pcb.add_copper_pour 强制新会话回读。
+// 成功：按 apply 返回的 primitiveId 在 afterSnapshot.pcb.pours 定位，核对 Net/Layer/PourName，
+// 并在 pcb.poured 中核对重建成品（缺失只加警告：定义已持久化，成品可能需客户端重建）。
+// 门禁回滚隔离：该 ID 必须已从 pours 消失且新会话 DRC=0，按“已安全回滚”判通过。
+function readbackPcbCopperPour(action, applyAction, afterSnapshot) {
+  const params = action.params || {};
+  const returnValue = applyAction && applyAction.returnValue || {};
+  const primitiveId = common.text(returnValue.primitiveId) || null;
+  const pours = afterSnapshot.pcb && Array.isArray(afterSnapshot.pcb.pours) ? afterSnapshot.pcb.pours : [];
+  const poured = afterSnapshot.pcb && Array.isArray(afterSnapshot.pcb.poured) ? afterSnapshot.pcb.poured : [];
+  const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
+  const applyOk = Boolean(applyAction && applyAction.readbackValid === true && !applyAction.error);
+  const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
+  const drcRaw = afterSnapshot.pcb && afterSnapshot.pcb.drc;
+  const drc = drcRaw && drcRaw.value && typeof drcRaw.value === 'object' ? drcRaw.value : drcRaw;
+  const drcTotal = drc && Number.isFinite(drc.totalCount) ? drc.totalCount : null;
+  const compared = [
+    { param: 'apply.readbackValid', expected: true, actual: applyOk, ok: applyOk },
+    { param: 'pour.primitiveId', expected: primitiveId, actual: primitiveId, ok: Boolean(primitiveId) }
+  ];
+
+  if (rolledBack && isolated) {
+    const stillExists = primitiveId
+      && pours.some((item) => common.text(item && item.PrimitiveId) === primitiveId);
+    const drcOk = drcTotal === null || drcTotal === 0;
+    compared.push({ param: 'pour.deleted', expected: true, actual: !stillExists, ok: !stillExists });
+    compared.push({ param: 'after.drc.totalCount', expected: 0, actual: drcTotal, ok: drcOk });
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId,
+      ok: !stillExists && drcOk,
+      rolledBack: true,
+      isolatedFailure: true,
+      mismatches: stillExists ? ['pour-still-exists-after-rollback'] : (drcOk ? [] : ['post-rollback-drc']),
+      compared,
+      warnings,
+      error: stillExists
+        ? '铺铜门禁失败回滚后，新会话仍能读回该铺铜定义'
+        : (drcOk ? null : '铺铜门禁失败并删除后，新会话 DRC 仍非 0')
+    };
+  }
+
+  const item = primitiveId
+    ? pours.find((row) => common.text(row && row.PrimitiveId) === primitiveId)
+    : null;
+  if (!item) {
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId,
+      ok: false,
+      mismatches: ['pour-missing-in-fresh-session'],
+      compared,
+      warnings,
+      error: '强制新会话快照未读回新建铺铜定义: ' + String(primitiveId)
+    };
+  }
+  const fieldChecks = [
+    ['Net', common.text(item.Net), common.text(params.net)],
+    ['Layer', Number(item.Layer), Number(params.layer)],
+    ['PourName', common.text(item.PourName), common.text(params.pourName)]
+  ];
+  const mismatches = [];
+  for (const [key, actual, expected] of fieldChecks) {
+    const ok = actual === expected;
+    compared.push({ param: 'pour.' + key, expected, actual, ok });
+    if (!ok) mismatches.push(key);
+  }
+  const pouredMatch = poured.some((row) => {
+    const pourId = common.text(row && (row.PourPrimitiveId || row.pourPrimitiveId));
+    const rowId = common.text(row && row.PrimitiveId);
+    return (primitiveId && pourId === primitiveId) || (primitiveId && rowId === primitiveId);
+  });
+  const rebuildExpected = params.rebuild !== false;
+  compared.push({ param: 'poured.rebuilt', expected: rebuildExpected, actual: pouredMatch, ok: !rebuildExpected || pouredMatch });
+  if (rebuildExpected && !pouredMatch) {
+    warnings.push('新会话未读回铺铜成品（pcb.poured）：铺铜定义已持久化，成品铜皮可能需要在 EDA 客户端执行“重建覆铜”。');
+  }
+  const ok = applyOk && mismatches.length === 0;
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId,
+    ok,
+    rolledBack: false,
+    isolatedFailure: false,
+    mismatches,
+    compared,
+    warnings,
+    error: ok ? null : '铺铜新会话回读不匹配: ' + mismatches.join(',')
+  };
+}
+
 function readbackSchematicText(action, applyAction, baselineSnapshot, afterSnapshot) {
   const params = action.params || {};
   const idInfo = primitiveIdsFromActionResult(applyAction);
@@ -1023,6 +1118,9 @@ function evaluateReadback(options) {
       }
       if (action.type === 'pcb.auto_relayout' || action.type === 'pcb.apply_layout_plan') {
         return readbackPcbRelayout(action, applyAction, afterSnapshot);
+      }
+      if (action.type === 'pcb.add_copper_pour') {
+        return readbackPcbCopperPour(action, applyAction, afterSnapshot);
       }
       return {
         actionId: action.id || null,
@@ -1619,6 +1717,29 @@ async function prepareStage(state, parsed) {
   if ((state.pcbRelayoutMode === 'native' || state.pcbLayoutPlan) && !state.silkMovesExplicit) {
     state.maxSilkMovesPerRun = 0;
   }
+  // 2026-12-30：铺铜条件判断与受控自动铺铜。
+  // 默认 advise（auto 同义）：只在 plan.copperPourAdvice/skipped 与报告输出判断结论和启用命令，不写入；
+  // --pcb-copper-pour on（或 JLC_PCB_COPPER_POUR=on）：硬条件全满足时生成并执行 pcb.add_copper_pour；
+  // off：不输出建议。--copper-pour-net（默认 GND，none=无网络）、--copper-pour-layers（默认 1,2）、
+  // --copper-pour-inset-mil（矩形兜底轮廓内缩，默认 20；板框多边形源优先时不内缩）。
+  state.copperPourMode = planLib.normalizeCopperPourMode(
+    flagString(flags, 'pcb-copper-pour') || process.env.JLC_PCB_COPPER_POUR || 'advise'
+  );
+  state.copperPourNet = flagString(flags, 'copper-pour-net')
+    || process.env.JLC_COPPER_POUR_NET
+    || planLib.DEFAULT_COPPER_POUR_NET;
+  const copperLayersRaw = flagString(flags, 'copper-pour-layers')
+    || process.env.JLC_COPPER_POUR_LAYERS
+    || '1,2';
+  try {
+    state.copperPourLayers = planLib.normalizeCopperPourLayers(copperLayersRaw);
+  } catch (error) {
+    throw new Error(error && error.message || String(error));
+  }
+  const copperInsetParsed = Number.parseFloat(flagString(flags, 'copper-pour-inset-mil') || '20');
+  state.copperPourInsetMil = Number.isFinite(copperInsetParsed) && copperInsetParsed >= 0
+    ? copperInsetParsed
+    : planLib.DEFAULT_COPPER_POUR_INSET_MIL;
   // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
   // 由计划阶段依据来源闭环证据决定是否自动启用受控修复（仅删除可信旧技能框，永不删未知/手绘框）。
   const discoveredHistory = discoverHistoryDirs(state.projectInfo.projectRoot);
@@ -1748,7 +1869,11 @@ function buildPlanWithAutoRepair(state, overrides) {
     pcbRelayoutMode: state.pcbRelayoutMode,
     pcbLayoutPlan: state.pcbLayoutPlan,
     schLayoutPlan: state.schLayoutPlan,
-    schGridAlign: state.schGridAlign === true
+    schGridAlign: state.schGridAlign === true,
+    copperPourMode: state.copperPourMode,
+    copperPourNet: state.copperPourNet,
+    copperPourLayers: state.copperPourLayers,
+    copperPourInsetMil: state.copperPourInsetMil
   }, overrides || {});
   const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
   const baseRequest = Object.assign({}, opts, {

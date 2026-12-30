@@ -594,7 +594,11 @@ function renderKnownResidualRiskSection(d, push) {
   const silkRule = ruleById(d.afterAudit, 'pcb_silk_no_overlap') || ruleById(d.beforeAudit, 'pcb_silk_no_overlap');
   const drcRule = ruleById(d.afterAudit, 'pcb_drc') || ruleById(d.beforeAudit, 'pcb_drc');
   const copperRule = ruleById(d.afterAudit, 'pcb_copper_clearance') || ruleById(d.beforeAudit, 'pcb_copper_clearance');
-  if (!silkRule && !drcRule && !copperRule) return;
+  // 铺铜条件判断是 plan 阶段产物：即使 audit 规则缺失（异常/精简渲染），只要存在建议或动作也要呈现。
+  const copperAdvice = (d.plan && d.plan.copperPourAdvice) || null;
+  const copperPlanActions = (d.plan && Array.isArray(d.plan.actions)) ? d.plan.actions : [];
+  const hasCopperPourAction = copperPlanActions.some((item) => item && item.type === 'pcb.add_copper_pour');
+  if (!silkRule && !drcRule && !copperRule && !copperAdvice && !hasCopperPourAction) return;
   const silkData = ruleEvidenceData(silkRule, (item) => item && (item.silkAutoFixableCount !== undefined || Array.isArray(item.collisionGroups)))
     || ruleEvidenceData(silkRule, (item) => item && Array.isArray(item.samples))
     || {};
@@ -680,6 +684,32 @@ function renderKnownResidualRiskSection(d, push) {
   const pourMetrics = islandRule && islandRule.metrics || {};
   if (pourMetrics.copperPourStatus) {
     push(`- 铺铜判定（pours/poured/fills/regions 四通道实时采集 + collectionStatus 置信度）：status=${code(pourMetrics.copperPourStatus)}，confidence=${code(pourMetrics.copperPourConfidence || '未取得')}；覆铜定义 ${show(pourMetrics.pourCount)}、覆铜成品 ${show(pourMetrics.pouredCount)}、填充 ${show(pourMetrics.fillCount)}、实心区域 ${show(pourMetrics.regionCount)}；status=absent/high 才可报告“确认无铺铜”，unknown 表示采集不完整、禁止断言。`);
+  }
+  // 2026-12-30：铺铜条件判断建议（plan.copperPourAdvice）与受控铺铜动作摘要。
+  if (copperAdvice) {
+    const adviceState = copperAdvice.state || {};
+    const adviceBounds = copperAdvice.boardBounds
+      ? code(`${copperAdvice.boardBounds.width}×${copperAdvice.boardBounds.height}mil`)
+      : '无';
+    const adviceDrc = copperAdvice.drc
+      ? code(`${copperAdvice.drc.status}/${copperAdvice.drc.totalCount === null || copperAdvice.drc.totalCount === undefined ? '未知' : copperAdvice.drc.totalCount}`)
+      : '未取得';
+    push(`- 自动铺铜条件判断：mode=${code(copperAdvice.mode)}，网络=${code(copperAdvice.net || '(无网络)')}，目标层=${code((copperAdvice.layers || []).map((layer) => `L${layer}`).join('+') || '未选择')}；铺铜状态=${code(`${adviceState.status || 'unknown'}/${adviceState.confidence || 'low'}`)}，板框=${adviceBounds}，板框轮廓源=${copperAdvice.outlineSourceAvailable === true ? '可用' : '不可用(矩形兜底)'}，网络存在=${copperAdvice.netAvailable === true ? '是' : '否'}，基线 DRC=${adviceDrc}；结论=${copperAdvice.ready === true ? '**全部条件满足**' : '**条件未全部满足**'}。`);
+    if (copperAdvice.ready !== true && Array.isArray(copperAdvice.blockers) && copperAdvice.blockers.length) {
+      push(`  - 未满足/阻断条件：${copperAdvice.blockers.map(inline).join('；')}`);
+    }
+    if (copperAdvice.mode === 'advise') {
+      push(`  - 当前为默认**仅建议模式**，未创建任何铺铜；显式授权执行：${code(copperAdvice.enableCommand || '--pcb-copper-pour on')}（默认顶层+底层 GND 沿板框实心铺铜，建后重建铜皮并以 DRC=0 硬门禁，失败自动删除回滚；可用 --copper-pour-net/--copper-pour-layers/--copper-pour-inset-mil 覆盖）。`);
+    } else if (copperAdvice.mode === 'on' && copperAdvice.ready !== true) {
+      push('  - 已指定铺铜执行模式，但硬条件不满足，本轮未生成铺铜动作（见上方阻断条件与计划跳过项）。');
+    }
+  }
+  const copperActions = copperPlanActions.filter((item) => item && item.type === 'pcb.add_copper_pour');
+  if (copperActions.length) {
+    push(`- 受控自动铺铜动作（${copperActions.length} 个，每层一个）：${copperActions.map((item) => {
+      const cp = item.params || {};
+      return `${code(item.id)} ${code(cp.net || 'NC')} ${code(`L${cp.layer}`)} ${inline(cp.pourName || '')}（${code(cp.fillMethod || 'solid')}）`;
+    }).join('；')}。执行链：板框多边形 → pcb_PrimitivePour.create → 同会话回读 → rebuildCopperRegion 重建 → 官方 DRC=0 硬门禁；门禁失败删除新建铺铜、复检 DRC 并按隔离回滚留证，强制新会话回读 pours/poured。`);
   }
   push('- 精确铜距：上一版独立焊盘形状级复核报告最小铜间距为 `6.02 mil`（VBUS / J2.1 焊盘，来源：旧版独立复核报告）；本 Skill 只读取实时官方 DRC，不重新执行焊盘形状级铜距重算，也不重提旧 D001 包围盒近似误报。若验收需要最新精确铜距，应由独立人工/工具复核并更新记录。');
   push('');

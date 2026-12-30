@@ -29,7 +29,9 @@ const ALLOWED_ACTIONS = new Set([
   'sch.apply_layout',
   // 2026-12-30：PCB 全局重布局兜底（原生 autoLayout 或大模型布局计划），DRC=0 硬门禁+失败回滚。
   'pcb.auto_relayout',
-  'pcb.apply_layout_plan'
+  'pcb.apply_layout_plan',
+  // 2026-12-30：条件判断后的受控自动铺铜（默认仅建议，--pcb-copper-pour on 才生成/执行）。
+  'pcb.add_copper_pour'
 ]);
 
 const ALLOWED_PARAM_FIELDS = Object.freeze({
@@ -69,6 +71,12 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   ]),
   'pcb.apply_layout_plan': new Set([
     'moves', 'fixedDesignators', 'reroute', 'drcGate', 'maxDrcViolations', 'controlled'
+  ]),
+  // 2026-12-30：铺铜定义（单层单网络；polygonSource 为板框多边形源数组，缺省时执行端实时取板框/内缩矩形）。
+  'pcb.add_copper_pour': new Set([
+    'net', 'layer', 'polygonSource', 'insetMil', 'pourName',
+    'fillMethod', 'preserveSilos', 'priority', 'lineWidth',
+    'rebuild', 'drcGate', 'maxDrcViolations', 'allowNoNet', 'controlled'
   ]),
   'pcb.create_string': new Set([
     'layer', 'x', 'y', 'text', 'fontFamily', 'fontSize', 'lineWidth',
@@ -138,6 +146,229 @@ const RECTANGLE_ROTATIONS = new Set([0]);
 const PCB_DESIGNATOR_SAFETY = 12;
 const MAX_AUTOMATIC_DESIGNATOR_MOVES = 32;
 const SCHEMATIC_RECTANGLE_HARD_CLEARANCE = 2;
+// 2026-12-30：受控自动铺铜。层号沿用技能实时口径：1=顶层铜、2=底层铜、11=板框。
+const PCB_COPPER_LAYERS = new Set([1, 2]);
+const PCB_COPPER_FILL_METHODS = new Set(['solid', '45grid', '90grid']);
+const DEFAULT_COPPER_POUR_NET = 'GND';
+const DEFAULT_COPPER_POUR_LAYERS = Object.freeze([1, 2]);
+const DEFAULT_COPPER_POUR_INSET_MIL = 20;
+const COPPER_POUR_ADVICE_SCHEMA = 'jlc-eda-live/copper-pour-advice/v1';
+
+function normalizeCopperPourMode(value) {
+  const raw = common.text(value).toLowerCase();
+  if (raw === 'on' || raw === 'true' || raw === '1' || raw === 'yes') return 'on';
+  if (raw === 'off' || raw === 'false' || raw === '0' || raw === 'no') return 'off';
+  // '' / 'auto' / 'advise' / 其他值均按默认“仅建议”处理（安全侧）。
+  return 'advise';
+}
+
+function normalizeCopperPourLayers(value) {
+  let rawList;
+  if (Array.isArray(value)) {
+    rawList = value;
+  } else if (value === undefined || value === null || common.text(value) === '') {
+    rawList = DEFAULT_COPPER_POUR_LAYERS.slice();
+  } else {
+    rawList = String(value).split(/[,\s]+/);
+  }
+  const layers = [];
+  for (const item of rawList) {
+    const layer = Number.parseInt(item, 10);
+    if (!PCB_COPPER_LAYERS.has(layer)) {
+      throw new Error(`铺铜层仅支持 1(顶层)/2(底层)，收到: ${String(item)}`);
+    }
+    if (!layers.includes(layer)) layers.push(layer);
+  }
+  if (!layers.length) throw new Error('至少需要一个铺铜层（1 或 2）');
+  return layers.sort((a, b) => a - b);
+}
+
+// 铺铜四通道状态优先取 pcb_copper_clearance.metrics.copperPour（audit.js 统一融合对象），
+// 退回 pcb_remove_island 规则同名指标；都没有时返回 null（调用方按证据不足处理）。
+function copperPourStateFromAudit(audit) {
+  const rules = audit && Array.isArray(audit.rules) ? audit.rules : [];
+  for (const id of ['pcb_copper_clearance', 'pcb_remove_island', 'pcb_ground_return']) {
+    const rule = rules.find((item) => item && item.id === id);
+    const state = rule && rule.metrics && rule.metrics.copperPour;
+    if (state && typeof state === 'object' && state.status) return state;
+  }
+  return null;
+}
+
+function pcbNetNames(pcb) {
+  const names = new Set();
+  const add = (value) => {
+    const name = common.text(value);
+    if (name) names.add(name);
+  };
+  for (const item of (pcb && Array.isArray(pcb.nets) ? pcb.nets : [])) {
+    if (typeof item === 'string') add(item);
+    else if (item && typeof item === 'object') add(item.Name || item.Net || item.name);
+  }
+  for (const collection of ['pads', 'vias', 'lines']) {
+    for (const item of (pcb && Array.isArray(pcb[collection]) ? pcb[collection] : [])) {
+      if (item && typeof item === 'object') add(item.Net);
+    }
+  }
+  return names;
+}
+
+// 从快照 polylines（Layer=11 板框）提取可直接回环给 pcb_MathPolygon.createPolygon 的源数组。
+// snapshot.__clean 把 IPCB_Polygon 实例序列化为 { polygon: [...] }，同时兼容裸数组/Source 形态。
+function boardOutlineSource(pcb) {
+  const polylines = pcb && Array.isArray(pcb.polylines) ? pcb.polylines : [];
+  const outline = polylines.find((item) => item && Number(item.Layer) === 11 && item.Polygon);
+  if (!outline) return null;
+  const poly = outline.Polygon;
+  if (Array.isArray(poly) && poly.length >= 3) return poly.slice();
+  if (poly && Array.isArray(poly.polygon) && poly.polygon.length >= 3) return poly.polygon.slice();
+  if (poly && Array.isArray(poly.source) && poly.source.length >= 3) return poly.source.slice();
+  return null;
+}
+
+// 2026-12-30：铺铜条件判断 + 受控动作生成。
+// 默认 advise：只输出结构化判断建议（plan.copperPourAdvice + skipped），不产生动作；
+// 显式 --pcb-copper-pour on：全部硬条件满足时按目标层生成 pcb.add_copper_pour（每层一个）。
+function buildCopperPourActions(context) {
+  const o = context || {};
+  const snapshot = o.snapshot || null;
+  const pcb = o.pcb || (snapshot && snapshot.pcb) || null;
+  const audit = o.audit || null;
+  const mode = normalizeCopperPourMode(o.copperPourMode);
+  if (mode === 'off') return { actions: [], skipped: [], advice: null };
+
+  let layers;
+  try {
+    layers = normalizeCopperPourLayers(o.copperPourLayers);
+  } catch (error) {
+    return {
+      actions: [],
+      skipped: [{ target: 'pcb.add_copper_pour', reason: '铺铜层参数非法：' + ((error && error.message) || String(error)), evidence: { mode } }],
+      advice: null
+    };
+  }
+
+  const rawNet = common.text(o.copperPourNet) || DEFAULT_COPPER_POUR_NET;
+  const noNet = /^(none|-|n\/a|nc|empty)$/i.test(rawNet);
+  const net = noNet ? '' : rawNet;
+  const insetMil = Number.isFinite(o.copperPourInsetMil) ? Math.max(0, o.copperPourInsetMil) : DEFAULT_COPPER_POUR_INSET_MIL;
+
+  const state = copperPourStateFromAudit(audit);
+  const bounds = pcb && pcb.boardBounds || null;
+  const outlineSource = boardOutlineSource(pcb);
+  const netNames = pcbNetNames(pcb);
+  const netAvailable = noNet
+    || netNames.has(net)
+    || [...netNames].some((name) => name.toUpperCase() === net.toUpperCase());
+
+  const rules = audit && Array.isArray(audit.rules) ? audit.rules : [];
+  const drcRule = rules.find((item) => item && item.id === 'pcb_drc') || null;
+  const drcCount = drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.officialDrcViolationCount)
+    ? drcRule.metrics.officialDrcViolationCount
+    : (drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.totalCount) ? drcRule.metrics.totalCount : null);
+  const drcOk = Boolean(drcRule && drcRule.status === 'pass' && (drcCount === null || drcCount === 0));
+
+  const blockers = [];
+  if (!state) blockers.push('缺少 copperPourState 四通道铺铜判定证据');
+  else if (state.status !== 'absent' || state.confidence !== 'high') {
+    blockers.push(state.status === 'present'
+      ? `已存在铜面对象（${state.totalCount} 个：覆铜定义 ${state.pourCount}/成品 ${state.pouredCount}/填充 ${state.fillCount}/区域 ${state.regionCount}），禁止重复自动铺铜`
+      : `铺铜状态为 ${state.status}/${state.confidence}（采集不完整），仅 absent/high（四通道确认空）才允许自动铺铜`);
+  }
+  if (!bounds || !(bounds.width > 0) || !(bounds.height > 0)) blockers.push('基线缺少有效板框 boardBounds');
+  if (!netAvailable) blockers.push(`目标网络 ${net || '(空)'} 不存在于实时网络/焊盘/过孔/走线集合`);
+  if (!drcOk) blockers.push(`基线官方 DRC 未通过（status=${drcRule ? drcRule.status : '未取得'}，违规=${drcCount === null ? '未知' : drcCount}）；须先清零 DRC 再铺铜，避免门禁归因混淆`);
+  if (!layers.length) blockers.push('未选择目标铜层');
+
+  const ready = blockers.length === 0;
+  const layerText = layers.map((layer) => (layer === 1 ? '顶层' : '底层') + `(L${layer})`).join('+');
+  const advice = {
+    schema: COPPER_POUR_ADVICE_SCHEMA,
+    mode,
+    net: net || null,
+    noNet,
+    layers,
+    insetMil,
+    defaultNet: DEFAULT_COPPER_POUR_NET,
+    defaultLayers: DEFAULT_COPPER_POUR_LAYERS.slice(),
+    state: state ? {
+      status: state.status,
+      confidence: state.confidence,
+      summary: state.summary || null,
+      pourCount: state.pourCount,
+      pouredCount: state.pouredCount,
+      fillCount: state.fillCount,
+      regionCount: state.regionCount,
+      totalCount: state.totalCount
+    } : null,
+    boardBounds: bounds ? {
+      minX: bounds.minX, minY: bounds.minY, maxX: bounds.maxX, maxY: bounds.maxY,
+      width: bounds.width, height: bounds.height, source: bounds.source || null
+    } : null,
+    outlineSourceAvailable: Boolean(outlineSource),
+    netAvailable,
+    availableNets: [...netNames].sort(),
+    drc: drcRule ? { status: drcRule.status, totalCount: drcCount } : null,
+    ready,
+    blockers,
+    enableCommand: `node scripts/run.js <工程.eprj3> --mode modify --pcb-copper-pour on --copper-pour-net ${net || DEFAULT_COPPER_POUR_NET} --copper-pour-layers ${layers.join(',')}`
+  };
+
+  if (mode === 'advise') {
+    const conclusion = ready
+      ? `判断条件已全部满足（确认无铺铜 absent/high、板框 ${bounds.width}×${bounds.height}mil、网络 ${net} 存在、基线 DRC=0），默认策略仅输出建议不写入。`
+      : `自动铺铜条件未全部满足（${blockers.join('；')}），不生成铺铜动作。`;
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.add_copper_pour',
+        reason: `${conclusion} 显式授权方式：--pcb-copper-pour on（将在 ${layerText} 沿板框创建 ${net || '无网络'} 实心铺铜，重建铜皮并以 DRC=0 为硬门禁，失败自动删除回滚）；可用 --copper-pour-net/--copper-pour-layers/--copper-pour-inset-mil 调整。`,
+        evidence: advice
+      }]
+    };
+  }
+
+  // mode === 'on'：显式授权后仍以全部硬条件为门禁，不满足只跳过。
+  if (!ready) {
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.add_copper_pour',
+        reason: `已指定 --pcb-copper-pour on，但硬条件不满足，拒绝创建铺铜：${blockers.join('；')}`,
+        evidence: advice
+      }]
+    };
+  }
+
+  const actions = layers.map((layer, index) => ({
+    type: 'pcb.add_copper_pour',
+    controlled: true,
+    target: { scope: 'pcb', layer },
+    sourceRuleIds: ['pcb_copper_clearance', 'pcb_ground_return', 'pcb_remove_island'],
+    params: {
+      net,
+      layer,
+      // 优先复用基线实时板框多边形源（与探针验证路径一致）；无有效源时置 null，由执行端实时取板框/内缩矩形。
+      polygonSource: outlineSource || null,
+      insetMil,
+      pourName: `JLC-LIVE-${net || 'NC'}-L${layer}`,
+      fillMethod: 'solid',
+      preserveSilos: false,
+      priority: 5 + index,
+      lineWidth: 10,
+      rebuild: true,
+      drcGate: true,
+      maxDrcViolations: 0,
+      allowNoNet: noNet,
+      controlled: true
+    },
+    reason: `显式 --pcb-copper-pour on 授权且条件判断全部通过：四通道确认无铺铜（absent/high）、板框有效（${bounds.width}×${bounds.height}mil，轮廓源${outlineSource ? '已随计划携带' : '执行端实时获取'}）、目标网络 ${net || '(无)'} 存在、基线官方 DRC=0。在 ${layer === 1 ? '顶' : '底'}铜层沿板框创建实心铺铜，随后重建铜皮并复跑官方 DRC；DRC 非 0 自动删除该铺铜并复检回滚。`,
+    expectedChange: `新增 1 个 L${layer} ${net || '无网络'} 铺铜定义及其重建成品（pours/poured 各 +1），铺铜后官方 DRC 保持 0；若门禁失败则删除新建铺铜，工程恢复无该铺铜基线并保留门禁证据。`
+  }));
+  return { actions, skipped: [], advice };
+}
 
 function finiteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -4638,6 +4869,20 @@ function buildPlan(options) {
   if (relayout.action) actions.push(relayout.action);
   skipped.push(...relayout.skipped);
 
+  // 2026-12-30：铺铜条件判断。默认 advise 仅输出 copperPourAdvice+建议项；
+  // --pcb-copper-pour on 且全部硬条件满足时生成 pcb.add_copper_pour（每层一个）。
+  const copperPour = buildCopperPourActions({
+    snapshot,
+    pcb,
+    audit,
+    copperPourMode: o.copperPourMode,
+    copperPourNet: o.copperPourNet,
+    copperPourLayers: o.copperPourLayers,
+    copperPourInsetMil: o.copperPourInsetMil
+  });
+  actions.push(...copperPour.actions);
+  skipped.push(...copperPour.skipped);
+
   actions.forEach((action, index) => {
     action.id = `ACT-${String(index + 1).padStart(3, '0')}`;
   });
@@ -4675,6 +4920,7 @@ function buildPlan(options) {
       policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号（最多 32 个），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
     },
     moduleLayout: rectangleResult.moduleLayout || [],
+    copperPourAdvice: copperPour.advice,
     actions,
     skipped,
     manualItems,
@@ -5821,6 +6067,51 @@ function validatePlan(plan, snapshot) {
           errors.push(`${label} 器件目标点超出板边界`);
         }
       }
+    } else if (action.type === 'pcb.add_copper_pour') {
+      if (params.controlled !== true) errors.push(`${prefix} pcb.add_copper_pour 必须 controlled=true`);
+      if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框 boardBounds，禁止创建铺铜`);
+      if (!PCB_COPPER_LAYERS.has(params.layer)) {
+        errors.push(`${prefix}.params.layer 必须是 1(顶层) 或 2(底层) 的整数`);
+      }
+      const pourNet = common.text(params.net);
+      if (!pourNet && params.allowNoNet !== true) {
+        errors.push(`${prefix}.params.net 必须为非空网络名（显式无网络铺铜需 allowNoNet=true 且 net=''）`);
+      }
+      if (pourNet && !/^[\w#+.\/-]{1,64}$/u.test(pourNet)) {
+        errors.push(`${prefix}.params.net 含非法字符或长度超过 64`);
+      }
+      if (hasOwn(params, 'pourName') && (typeof params.pourName !== 'string' || !params.pourName.trim() || params.pourName.length > 64)) {
+        errors.push(`${prefix}.params.pourName 必须为 1..64 字符 string`);
+      }
+      if (hasOwn(params, 'fillMethod') && !PCB_COPPER_FILL_METHODS.has(params.fillMethod)) {
+        errors.push(`${prefix}.params.fillMethod 必须是 solid/45grid/90grid 之一`);
+      }
+      if (hasOwn(params, 'priority')) {
+        requireStrictNumber(errors, `${prefix}.params.priority`, params.priority, { nonNegative: true, integer: true });
+      }
+      if (hasOwn(params, 'lineWidth')) {
+        requireStrictNumber(errors, `${prefix}.params.lineWidth`, params.lineWidth, { positive: true });
+      }
+      if (hasOwn(params, 'insetMil')) {
+        requireStrictNumber(errors, `${prefix}.params.insetMil`, params.insetMil, { nonNegative: true });
+      }
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'preserveSilos');
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'rebuild');
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
+      if (hasOwn(params, 'maxDrcViolations')) {
+        requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+      if (params.polygonSource !== null && params.polygonSource !== undefined) {
+        if (!Array.isArray(params.polygonSource) || params.polygonSource.length < 3 || params.polygonSource.length > 4000) {
+          errors.push(`${prefix}.params.polygonSource 必须是 3..4000 元素的多边形源数组，或 null（由执行端实时取板框）`);
+        }
+      }
+      if (pourNet) {
+        const netSet = pcbNetNames(snapshot.pcb || {});
+        const netFound = netSet.has(pourNet)
+          || [...netSet].some((name) => name.toUpperCase() === pourNet.toUpperCase());
+        if (!netFound) errors.push(`${prefix}.params.net 网络名在基线快照网络集合中不存在: ${pourNet}`);
+      }
     }
   }
   return errors;
@@ -5896,6 +6187,18 @@ module.exports = {
   buildPcbRelayoutAction,
   buildSchLayoutAction,
   normalizeLayoutPlanFile,
+  buildCopperPourActions,
+  normalizeCopperPourMode,
+  normalizeCopperPourLayers,
+  copperPourStateFromAudit,
+  pcbNetNames,
+  boardOutlineSource,
+  PCB_COPPER_LAYERS,
+  PCB_COPPER_FILL_METHODS,
+  DEFAULT_COPPER_POUR_NET,
+  DEFAULT_COPPER_POUR_LAYERS,
+  DEFAULT_COPPER_POUR_INSET_MIL,
+  COPPER_POUR_ADVICE_SCHEMA,
   buildPlan,
   validatePlan
 };

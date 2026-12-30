@@ -1130,6 +1130,264 @@ test('报告渲染：隔离回滚的布局动作在回读表/警告区/动作日
   assert.ok(md.includes('ACT-001') && md.includes('ACT-002'), '两个动作都必须出现在报告中');
 });
 
+// ---------- 2026-12-30：铺铜条件判断 + pcb.add_copper_pour ----------
+
+function copperSnapshot(extraPcb) {
+  const snapshot = minimalSchSnapshot();
+  snapshot.pcb = Object.assign({
+    boardBounds: { minX: 0, minY: 0, maxX: 2200, maxY: 1300, width: 2200, height: 1300, source: 'layer-11-polyline' },
+    pours: [],
+    poured: [],
+    fills: [],
+    regions: [],
+    nets: [{ Name: 'GND' }],
+    pads: [{ Net: 'GND' }],
+    vias: [],
+    lines: [],
+    polylines: [{ PrimitiveId: 'outline-1', Layer: 11, Polygon: { polygon: [0, 0, 'L', 0, 1300, 2200, 1300, 2200, 0, 0, 0] } }]
+  }, extraPcb || {});
+  return snapshot;
+}
+
+function copperAudit(stateOverrides, drcStatus, drcCount) {
+  const state = Object.assign({
+    status: 'absent',
+    confidence: 'high',
+    summary: '四通道均空',
+    pourCount: 0,
+    pouredCount: 0,
+    fillCount: 0,
+    regionCount: 0,
+    totalCount: 0,
+    nets: [],
+    failedChannels: [],
+    unconfirmedEmpty: []
+  }, stateOverrides || {});
+  const count = drcCount === undefined ? 0 : drcCount;
+  return {
+    schema: 'jlc-eda-live/audit/1',
+    summary: { statusCounts: {} },
+    rules: [
+      { id: 'pcb_copper_clearance', status: 'pass', metrics: { copperPour: state } },
+      {
+        id: 'pcb_remove_island',
+        status: 'warning',
+        metrics: {
+          copperPour: state,
+          copperPourStatus: state.status,
+          copperPourConfidence: state.confidence,
+          pourCount: state.pourCount,
+          pouredCount: state.pouredCount,
+          fillCount: state.fillCount,
+          regionCount: state.regionCount
+        }
+      },
+      { id: 'pcb_drc', status: drcStatus || 'pass', metrics: { totalCount: count, officialDrcViolationCount: count } }
+    ]
+  };
+}
+
+test('铺铜规划：默认 advise 仅出建议不生成动作；on 且条件满足生成顶层+底层 GND 动作；off 静默', () => {
+  const planLib = require('../scripts/plan.js');
+  const snapshot = copperSnapshot();
+  const audit = copperAudit();
+
+  const def = planLib.buildCopperPourActions({ snapshot, pcb: snapshot.pcb, audit });
+  assert.strictEqual(def.actions.length, 0, '默认必须是仅建议模式');
+  assert.strictEqual(def.advice.mode, 'advise');
+  assert.strictEqual(def.advice.ready, true);
+  assert.strictEqual(def.skipped[0].target, 'pcb.add_copper_pour');
+  assert.ok(/--pcb-copper-pour on/.test(def.skipped[0].reason), '建议必须给出启用命令');
+
+  const on = planLib.buildCopperPourActions({ snapshot, pcb: snapshot.pcb, audit, copperPourMode: 'on' });
+  assert.strictEqual(on.actions.length, 2, '默认两层应生成 2 个动作');
+  assert.deepStrictEqual(on.actions.map((item) => item.params.layer), [1, 2]);
+  assert.ok(on.actions.every((item) => (
+    item.type === 'pcb.add_copper_pour'
+    && item.params.net === 'GND'
+    && item.params.controlled === true
+    && item.params.fillMethod === 'solid'
+    && item.params.rebuild === true
+    && item.params.drcGate === true
+    && item.params.maxDrcViolations === 0
+  )));
+  assert.ok(Array.isArray(on.actions[0].params.polygonSource) && on.actions[0].params.polygonSource[2] === 'L', '应携带板框多边形源数组');
+  assert.ok(/JLC-LIVE-GND-L1/.test(on.actions[0].params.pourName));
+  assert.ok(/JLC-LIVE-GND-L2/.test(on.actions[1].params.pourName));
+
+  const off = planLib.buildCopperPourActions({ snapshot, pcb: snapshot.pcb, audit, copperPourMode: 'off' });
+  assert.strictEqual(off.actions.length, 0);
+  assert.strictEqual(off.skipped.length, 0);
+  assert.strictEqual(off.advice, null);
+
+  assert.strictEqual(planLib.normalizeCopperPourMode('true'), 'on');
+  assert.strictEqual(planLib.normalizeCopperPourMode('auto'), 'advise');
+  assert.strictEqual(planLib.normalizeCopperPourMode('0'), 'off');
+  assert.deepStrictEqual(planLib.normalizeCopperPourLayers('2,1'), [1, 2]);
+  assert.throws(() => planLib.normalizeCopperPourLayers('3'));
+});
+
+test('铺铜规划：present/unknown/DRC非0/缺网络/缺板框 时即使 on 也拒绝生成；none 网络可显式无铜', () => {
+  const planLib = require('../scripts/plan.js');
+  const run = (patchPcb, audit, opts) => {
+    const snapshot = copperSnapshot(patchPcb);
+    return planLib.buildCopperPourActions(Object.assign({
+      snapshot, pcb: snapshot.pcb, audit: audit || copperAudit(), copperPourMode: 'on'
+    }, opts || {}));
+  };
+
+  const present = run(null, copperAudit({ status: 'present', confidence: 'high', totalCount: 2, pourCount: 1, pouredCount: 1 }));
+  assert.strictEqual(present.actions.length, 0);
+  assert.ok(/已存在铜面对象/.test(present.skipped[0].reason));
+
+  const unknown = run(null, copperAudit({ status: 'unknown', confidence: 'low' }));
+  assert.strictEqual(unknown.actions.length, 0);
+  assert.ok(/采集不完整/.test(unknown.skipped[0].reason));
+
+  const drcBad = run(null, copperAudit({}, 'error', 3));
+  assert.strictEqual(drcBad.actions.length, 0);
+  assert.ok(/基线官方 DRC/.test(drcBad.skipped[0].reason));
+
+  const noNet = run({ pads: [], nets: [] });
+  assert.strictEqual(noNet.actions.length, 0);
+  assert.ok(/网络 GND 不存在/.test(noNet.skipped[0].reason));
+
+  const noBounds = run({ boardBounds: null });
+  assert.strictEqual(noBounds.actions.length, 0);
+  assert.ok(/板框/.test(noBounds.skipped[0].reason));
+
+  const noNetExplicit = run({ pads: [], nets: [] }, copperAudit(), { copperPourNet: 'none' });
+  assert.strictEqual(noNetExplicit.actions.length, 2);
+  assert.strictEqual(noNetExplicit.actions[0].params.net, '');
+  assert.strictEqual(noNetExplicit.actions[0].params.allowNoNet, true);
+});
+
+test('铺铜计划：validatePlan 接受合法动作，拒绝非法层/网络/填充法/未知网络/无板框/未受控/坏多边形', () => {
+  const planLib = require('../scripts/plan.js');
+  const snapshot = copperSnapshot();
+  const audit = copperAudit();
+  const built = planLib.buildCopperPourActions({ snapshot, pcb: snapshot.pcb, audit, copperPourMode: 'on' });
+  const okAction = Object.assign({}, built.actions[0], { id: 'ACT-001' });
+  let errors = planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [okAction] }, snapshot);
+  assert.deepStrictEqual(errors, [], '合法铺铜动作应通过: ' + errors.join('；'));
+
+  const mk = (params) => actionEnvelope('pcb.add_copper_pour', Object.assign({
+    net: 'GND', layer: 1, pourName: 'JLC-LIVE-GND-L1', fillMethod: 'solid',
+    preserveSilos: false, priority: 5, lineWidth: 10, rebuild: true,
+    drcGate: true, maxDrcViolations: 0, controlled: true
+  }, params));
+  const validate = (action, snap) => planLib.validatePlan(
+    { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-test-1' }, actions: [action] },
+    snap || snapshot
+  );
+
+  assert.ok(validate(mk({ layer: 3 })).some((e) => /params\.layer/.test(e)));
+  assert.ok(validate(mk({ net: 'BAD NET!' })).some((e) => /net 含非法字符/.test(e)));
+  assert.ok(validate(mk({ fillMethod: 'weave' })).some((e) => /fillMethod/.test(e)));
+  assert.ok(validate(mk({ net: 'NOPE' })).some((e) => /网络集合中不存在/.test(e)));
+  assert.ok(validate(mk({ controlled: false })).some((e) => /controlled=true/.test(e)));
+  assert.ok(validate(mk({ polygonSource: [1] })).some((e) => /polygonSource/.test(e)));
+  assert.ok(validate(mk({}) , copperSnapshot({ boardBounds: null })).some((e) => /板框/.test(e)));
+});
+
+test('铺铜执行：apply-plan 含 create/rebuild/删除回滚/DRC 门禁/超时预算，且注入分支无模板反引号', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = "} else if (action.type === 'pcb.add_copper_pour') {";
+  const start = src.indexOf(marker);
+  assert.ok(start > 0, '必须存在 pcb.add_copper_pour 执行分支');
+  assert.ok(src.includes('eda.pcb_PrimitivePour.create('), '必须调用 pcb_PrimitivePour.create');
+  assert.ok(src.includes('pour.rebuildCopperRegion()'), '必须尝试 rebuildCopperRegion');
+  assert.ok(src.includes('eda.pcb_PrimitivePour.delete([pourId])'), '门禁失败必须删除新建铺铜');
+  const next = src.indexOf("} else if (action.type === 'sch.remove_rectangle') {", start);
+  const branch = src.slice(start, next > 0 ? next : start + 14000);
+  assert.ok(branch.includes('checkDetailed({ includeGroups: true })'), '必须跑详细 DRC 门禁');
+  assert.ok(branch.includes('result.isolatedFailure = true'), '干净恢复必须标记隔离失败');
+  assert.ok(branch.includes('return result;'), '隔离回滚后必须提前返回');
+  assert.ok(!branch.includes('`'), 'LIVE_APPLIER 注入分支内禁止模板反引号');
+  assert.ok(/copperPourCount \* 300000/.test(src), '自适应超时必须包含铺铜动作预算');
+});
+
+test('铺铜回读：run.js 含成功字段核对、poured 核对、回滚隔离分支并注册分发', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  const fnStart = src.indexOf('function readbackPcbCopperPour');
+  assert.ok(fnStart > 0, '必须定义 readbackPcbCopperPour');
+  const fn = src.slice(fnStart, src.indexOf('function readbackSchematicText', fnStart));
+  assert.ok(fn.includes('pours.find'), '必须按 primitiveId 在 pours 定位');
+  assert.ok(fn.includes("'PourName'"), '必须核对 PourName');
+  assert.ok(fn.includes('pouredMatch'), '必须核对 poured 成品');
+  assert.ok(fn.includes('rolledBack && isolated'), '必须有隔离回滚分支');
+  assert.ok(fn.includes('pour-still-exists-after-rollback'), '回滚后残留必须判失败');
+  assert.ok(/action\.type === 'pcb\.add_copper_pour'[\s\S]{0,160}readbackPcbCopperPour\(/.test(src), '分发器必须注册新动作');
+});
+
+test('报告渲染：铺铜建议模式输出判断证据与启用命令；动作模式输出铺铜摘要', () => {
+  const report = require('../scripts/report.js');
+  const planLib = require('../scripts/plan.js');
+  const basePlan = {
+    schema: planLib.PLAN_SCHEMA,
+    copperPourAdvice: {
+      schema: 'jlc-eda-live/copper-pour-advice/v1',
+      mode: 'advise',
+      net: 'GND',
+      layers: [1, 2],
+      state: { status: 'absent', confidence: 'high' },
+      boardBounds: { width: 2200, height: 1300 },
+      outlineSourceAvailable: true,
+      netAvailable: true,
+      drc: { status: 'pass', totalCount: 0 },
+      ready: true,
+      blockers: [],
+      enableCommand: 'node scripts/run.js x.eprj3 --mode modify --pcb-copper-pour on --copper-pour-net GND --copper-pour-layers 1,2'
+    },
+    actions: [],
+    skipped: [{ target: 'pcb.add_copper_pour', reason: '条件已满足；--pcb-copper-pour on 显式授权。' }]
+  };
+  const mdAdvice = report.renderReport({
+    mode: 'modify', ok: true, stage: 'complete', runId: 'cp-advice-test',
+    plan: basePlan, readback: { items: [] }, applyResult: null
+  });
+  assert.ok(mdAdvice.includes('自动铺铜条件判断'), '必须渲染铺铜判断行');
+  assert.ok(mdAdvice.includes('全部条件满足'));
+  assert.ok(mdAdvice.includes('仅建议模式'));
+  assert.ok(mdAdvice.includes('--pcb-copper-pour on'));
+
+  basePlan.copperPourAdvice.mode = 'on';
+  basePlan.actions = [{
+    id: 'ACT-009',
+    type: 'pcb.add_copper_pour',
+    params: { net: 'GND', layer: 1, pourName: 'JLC-LIVE-GND-L1', fillMethod: 'solid' }
+  }];
+  const mdAction = report.renderReport({
+    mode: 'modify', ok: true, stage: 'complete', runId: 'cp-action-test',
+    plan: basePlan,
+    readback: {
+      ok: true,
+      forcedNewSession: true,
+      projectIdMatch: true,
+      items: [{ actionId: 'ACT-009', type: 'pcb.add_copper_pour', ok: true, primitiveId: 'pour-1', mismatches: [], warnings: [] }]
+    },
+    applyResult: {
+      phase: 'complete',
+      ok: true,
+      summary: { actionCount: 1 },
+      saves: [{ scope: 'pcb', ok: true }],
+      actions: [{
+        id: 'ACT-009',
+        type: 'pcb.add_copper_pour',
+        mutated: true,
+        readbackValid: true,
+        persisted: true,
+        params: basePlan.actions[0].params,
+        returnValue: { primitiveId: 'pour-1', net: 'GND', layer: 1, rebuild: { ok: true }, drc: { state: 'passed', totalCount: 0 } },
+        warnings: []
+      }]
+    }
+  });
+  assert.ok(mdAction.includes('受控自动铺铜动作（1 个'), '必须渲染铺铜动作摘要');
+  assert.ok(mdAction.includes('JLC-LIVE-GND-L1'));
+  assert.ok(mdAction.includes('pcb_PrimitivePour.create'));
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);

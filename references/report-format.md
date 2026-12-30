@@ -44,9 +44,11 @@
 
 `pcb.move_component` 的隔离回滚分类（2026-12-29 晚新增）：执行期因官方 DRC 失败被事务自动回滚且执行结果带 `isolatedFailure=true` 的动作，强制新会话回读改为按计划 `baselineX/baselineY`（旋转按 `rotation`）核对器件已回到原位——位置一致时该回读项结论为通过，并标注 `rolledBack=true`、`isolatedFailure=true` 与 DRC 失败警告（`warnings`），不计入“回读失败项”；若 baseline 位置也不匹配（回滚本身失败），仍判该回读项失败并使整轮 `readback.ok=false`。成功（未隔离）的移动仍按目标 `x/y/rotation` 走常规字段比对。
 
-2026-12-30 新增回读分类：`sch.modify_string` 按 `primitiveId` 在新会话文本集合中核对 `X/Y/Content`（戳自愈）；`sch.apply_layout` 逐 move 核对器件原点 `X/Y`；`pcb.auto_relayout`/`pcb.apply_layout_plan` 核对执行结果 `readbackValid` 与新会话 `pcb.drc.totalCount<=maxDrcViolations`，执行期门禁失败并回滚的动作标 `rolledBack=true`、`isolatedFailure=true` 且保留回滚证据（基线坐标/命令组回滚/重布线），回读项按回滚语义判定。
+2026-12-30 新增回读分类：`sch.modify_string` 按 `primitiveId` 在新会话文本集合中核对 `X/Y/Content`（戳自愈）；`sch.apply_layout` 逐 move 核对器件原点 `X/Y`；`pcb.auto_relayout`/`pcb.apply_layout_plan` 核对执行结果 `readbackValid` 与新会话 `pcb.drc.totalCount<=maxDrcViolations`，执行期门禁失败并回滚的动作标 `rolledBack=true`、`isolatedFailure=true` 且保留回滚证据（基线坐标/命令组回滚/重布线），回读项按回滚语义判定；`pcb.add_copper_pour` 按 `returnValue.primitiveId` 在新会话 `pcb.pours` 定位并核对 `Net/Layer/PourName`，同时在 `pcb.poured` 核对重建成品（缺失只进 `warnings` 软提示），门禁删除回滚的隔离项必须确认该 ID 已消失且新会话 DRC=0 才判通过。
 
 报告呈现硬要求（2026-12-30 晚补，`report.js` 的 `readbackConclusion`/`renderReport` 已实现并受功能回归保护）：①回读表“结论”列对 `ok=true && rolledBack && isolatedFailure` 的项必须写 `通过（门禁失败，已安全回滚）`，不得只写“通过”而让读者误以为布局已落板；②回读表后必须输出 `### 回读警告与门禁回滚证据` 小节，逐条列出回读项 `warnings`（含官方 DRC 违规规则/对象/实测与要求间距）；③动作日志对应动作必须输出 `安全回滚/隔离证据` 块：`rolledBack/isolatedFailure/readbackValid` 布尔、`action.warnings`、`returnValue.gateDrc.violations`（最多 12 条）与 `returnValue.postRestoreDrc`；动作摘要行需含 `rolled-back`/`isolated-rollback` 标记。
+
+铺铜呈现硬要求（2026-12-30 补，受功能回归保护）：④PCB 章节必须渲染 `- 自动铺铜条件判断：mode=…，网络=…，目标层=…；铺铜状态=…，板框=…，板框轮廓源=…，网络存在=…，基线 DRC=…；结论=**全部条件满足/条件未全部满足**`（取自 `plan.copperPourAdvice`），未满足时逐条列 `blockers`；`advise` 模式必须显式写明“默认仅建议模式，未创建任何铺铜”并给出 `--pcb-copper-pour on` 启用命令；⑤计划含 `pcb.add_copper_pour` 动作时必须输出动作摘要行（动作 ID、网络、层、铺铜名、填充法）与执行链（create→rebuild→DRC 门禁→删除回滚→新会话回读）；⑥铺铜动作日志的 `#### API 返回值` 必须保留 `primitiveId/net/layer/pourName/polygonSourceKind/rebuild/drc`，门禁回滚时复用③的 `gateDrc/postRestoreDrc/deleteResult` 证据块；⑦报告不得把 advise 建议模式描述成“已铺铜”，也不得把 rebuild 软警告（定义已落盘、成品需客户端重建）写成动作失败。
 
 ## 实时指标与 DFM
 
