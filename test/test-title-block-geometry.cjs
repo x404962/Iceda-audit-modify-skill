@@ -1087,6 +1087,49 @@ test('PCB 布局回读：run.js 对 isolated+rolledBack+干净 DRC 判通过（�
   assert.ok(/drcRaw\.value/.test(fn), 'DRC 取值需兼容 __take 包装 {value} 与裸对象两种形态');
 });
 
+test('报告渲染：隔离回滚的布局动作在回读表/警告区/动作日志显式呈现门禁证据', () => {
+  const report = require('../scripts/report.js');
+  const data = {
+    mode: 'modify', ok: true, stage: 'complete', runId: 'rb-render-test',
+    readback: {
+      ok: true, forcedNewSession: true, projectIdMatch: true,
+      items: [
+        { actionId: 'ACT-001', type: 'pcb.modify_string', ok: true, primitiveId: 'abc123', mismatches: [], warnings: [] },
+        {
+          actionId: 'ACT-002', type: 'pcb.apply_layout_plan', ok: true, primitiveId: null, mismatches: [],
+          rolledBack: true, isolatedFailure: true,
+          warnings: ['布局计划执行后 DRC 违规 3 个（copperThickness1oz Track->SMD Pad min=0.365/need=0.598），回滚布局；已自动恢复基线坐标并整板重布线，回滚后复检 DRC=0。']
+        }
+      ]
+    },
+    applyResult: {
+      phase: 'complete', ok: true, summary: { actionCount: 2 }, saves: [{ scope: 'pcb', ok: true }],
+      actions: [
+        { id: 'ACT-001', type: 'pcb.modify_string', mutated: true, readbackValid: true, persisted: true, params: {}, returnValue: {} },
+        {
+          id: 'ACT-002', type: 'pcb.apply_layout_plan', mutated: true, readbackValid: true, rolledBack: true, isolatedFailure: true, persisted: true,
+          params: { moves: [] },
+          warnings: ['布局计划执行后 DRC 违规 3 个（copperThickness1oz），回滚布局；已恢复。'],
+          returnValue: {
+            gateDrc: { state: 'failed', totalCount: 3, violations: [{ rule: 'copperThickness1oz', errorType: 'Clearance', obj1Type: 'Track', obj2Type: 'SMD Pad', min: 0.365, clearance: 0.598 }] },
+            postRestoreDrc: { state: 'passed', totalCount: 0 }
+          }
+        }
+      ]
+    }
+  };
+  const md = report.renderReport(data);
+  assert.ok(typeof md === 'string' && md.length > 1000, 'renderReport 应返回完整 Markdown');
+  assert.ok(md.includes('通过（门禁失败，已安全回滚）'), '回读表结论必须显式标注门禁失败后安全回滚');
+  assert.ok(md.includes('回读警告与门禁回滚证据'), '必须有回读警告证据小节');
+  assert.ok(md.includes('DRC 违规 3 个'), '必须保留回读警告原文');
+  assert.ok(md.includes('安全回滚/隔离证据'), '动作日志必须有回滚证据块');
+  assert.ok(md.includes('copperThickness1oz'), '必须渲染门禁违规规则名');
+  assert.ok(md.includes('回滚后复检 DRC'), '必须渲染回滚后 DRC 复检结论');
+  assert.ok(md.includes('isolated-rollback'), '动作摘要必须含 isolated-rollback 标记');
+  assert.ok(md.includes('ACT-001') && md.includes('ACT-002'), '两个动作都必须出现在报告中');
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);

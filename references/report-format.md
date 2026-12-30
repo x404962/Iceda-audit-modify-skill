@@ -46,6 +46,8 @@
 
 2026-12-30 新增回读分类：`sch.modify_string` 按 `primitiveId` 在新会话文本集合中核对 `X/Y/Content`（戳自愈）；`sch.apply_layout` 逐 move 核对器件原点 `X/Y`；`pcb.auto_relayout`/`pcb.apply_layout_plan` 核对执行结果 `readbackValid` 与新会话 `pcb.drc.totalCount<=maxDrcViolations`，执行期门禁失败并回滚的动作标 `rolledBack=true`、`isolatedFailure=true` 且保留回滚证据（基线坐标/命令组回滚/重布线），回读项按回滚语义判定。
 
+报告呈现硬要求（2026-12-30 晚补，`report.js` 的 `readbackConclusion`/`renderReport` 已实现并受功能回归保护）：①回读表“结论”列对 `ok=true && rolledBack && isolatedFailure` 的项必须写 `通过（门禁失败，已安全回滚）`，不得只写“通过”而让读者误以为布局已落板；②回读表后必须输出 `### 回读警告与门禁回滚证据` 小节，逐条列出回读项 `warnings`（含官方 DRC 违规规则/对象/实测与要求间距）；③动作日志对应动作必须输出 `安全回滚/隔离证据` 块：`rolledBack/isolatedFailure/readbackValid` 布尔、`action.warnings`、`returnValue.gateDrc.violations`（最多 12 条）与 `returnValue.postRestoreDrc`；动作摘要行需含 `rolled-back`/`isolated-rollback` 标记。
+
 ## 实时指标与 DFM
 
 报告需对比修改前、修改后至少以下指标：原理图 ERC、PCB DRC、DFM、PCB 飞线、原理图 BOM、PCB BOM、原理图网表和 PCB 网表。

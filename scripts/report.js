@@ -238,10 +238,34 @@ function actionSummary(action) {
   if (action.skipped) flags.push('skipped');
   if (action.mutated) flags.push('mutated');
   if (action.readbackValid) flags.push('readback-valid');
+  if (action.rolledBack === true) flags.push('rolled-back');
+  if (action.isolatedFailure === true) flags.push('isolated-rollback');
   if (action.persisted === true) flags.push('persisted');
   if (action.persisted === false) flags.push('not-persisted');
   if (action.error) flags.push('error');
   return flags.join(' / ') || '已记录';
+}
+
+// 2026-12-30：回读表结论列对“门禁失败但已干净回滚”的隔离动作给出显式中文结论，
+// 避免报告把 rolledBack 的布局计划误读为成功落板。
+function readbackConclusion(item) {
+  if (!item) return '未取得';
+  if (item.ok === true) {
+    if (item.rolledBack === true && item.isolatedFailure === true) return '通过（门禁失败，已安全回滚）';
+    if (item.rolledBack === true) return '通过（已回滚）';
+    return '通过';
+  }
+  if (item.ok === false) {
+    if (item.rolledBack === true) return '失败（回滚未确认）';
+    return '失败';
+  }
+  return '未取得';
+}
+
+function readbackWarningList(item) {
+  const out = [];
+  if (item && Array.isArray(item.warnings)) for (const w of item.warnings) if (w) out.push(String(w));
+  return out;
 }
 
 function manualItems(data) {
@@ -803,14 +827,29 @@ function renderReport(data) {
 
   push('## 强制新会话回读结论', '');
   const readback = d.readback || {};
+  const rbItems = Array.isArray(readback.items) ? readback.items : [];
+  const isolatedRbItems = rbItems.filter((it) => it && it.ok === true && it.rolledBack === true && it.isolatedFailure === true);
+  const rbWarningEntries = rbItems
+    .map((it) => ({ id: it.actionId || '-', type: it.type || '-', warnings: readbackWarningList(it) }))
+    .filter((e) => e.warnings.length);
   push(`- 修改后快照是否强制新会话：${readback.forcedNewSession === true ? '是' : readback.forcedNewSession === false ? '否' : '未取得'}`);
   push(`- 回读项目 ID 一致：${readback.projectIdMatch === true ? '是' : readback.projectIdMatch === false ? '否' : '未取得'}`);
-  push(`- 全部动作回读：${readback.ok === true ? '通过' : readback.ok === false ? '失败' : '未取得'}`);
-  if (Array.isArray(readback.items) && readback.items.length) {
+  push(`- 全部动作回读：${readback.ok === true ? '通过' : readback.ok === false ? '失败' : '未取得'}${isolatedRbItems.length ? `（其中 ${isolatedRbItems.length} 个动作被实时门禁拦截后已自动安全回滚，回滚后回读/DRC 复检通过，详见下表与动作日志）` : ''}`);
+  if (rbItems.length) {
     push('', '| 动作 | 类型 | 结论 | 图元 ID | 不匹配项 | 说明 |');
     push('| --- | --- | --- | --- | --- | --- |');
-    for (const item of readback.items) {
-      push(`| ${inline(item.actionId || '-')} | ${inline(item.type || '-')} | ${item.ok === true ? '通过' : item.ok === false ? '失败' : '未取得'} | ${code(item.primitiveId || '未取得')} | ${inline((item.mismatches || []).join(', ') || '无')} | ${inline(item.error || '')} |`);
+    for (const item of rbItems) {
+      const noteParts = [];
+      if (item.error) noteParts.push(item.error);
+      const warnCount = readbackWarningList(item).length;
+      if (warnCount) noteParts.push(`警告 ${warnCount} 条（见下方回读警告）`);
+      push(`| ${inline(item.actionId || '-')} | ${inline(item.type || '-')} | ${inline(readbackConclusion(item))} | ${code(item.primitiveId || '未取得')} | ${inline((item.mismatches || []).join(', ') || '无')} | ${inline(noteParts.join('；'))} |`);
+    }
+    if (rbWarningEntries.length) {
+      push('', '### 回读警告与门禁回滚证据', '');
+      for (const entry of rbWarningEntries) {
+        for (const w of entry.warnings) push(`- **${inline(entry.id)} · ${inline(entry.type)}**：${inline(w)}`);
+      }
     }
   } else {
     push('', missing('动作回读明细', failureStage));
@@ -853,7 +892,32 @@ function renderReport(data) {
       push(`### ${inline(action.id || '未命名动作')} - ${inline(action.type || '未知类型')}`, '');
       push(`- 结论：${actionSummary(action)}`);
       push(`- 失败阶段：${code(action.failureStage || '无')}`);
-      push(`- 耗时：${action.elapsedMs === undefined ? '未取得' : `${action.elapsedMs} ms`}`, '');
+      push(`- 耗时：${action.elapsedMs === undefined ? '未取得' : `${action.elapsedMs} ms`}`);
+      if (action.rolledBack === true || action.isolatedFailure === true || (Array.isArray(action.warnings) && action.warnings.length)) {
+        push('- 安全回滚/隔离证据：');
+        push(`  - rolledBack=${code(String(action.rolledBack === true))}；isolatedFailure=${code(String(action.isolatedFailure === true))}；readbackValid=${code(String(action.readbackValid === true))}`);
+        for (const w of Array.isArray(action.warnings) ? action.warnings : []) {
+          if (w) push(`  - 警告：${inline(w)}`);
+        }
+        const gate = action.returnValue && action.returnValue.gateDrc;
+        if (gate && Array.isArray(gate.violations) && gate.violations.length) {
+          push(`  - 门禁 DRC：state=${code(gate.state || '未知')}，totalCount=${code(String(gate.totalCount))}；明细（最多 12 条）：`);
+          const fmtLen = (n) => {
+            const num = Number(n);
+            return Number.isFinite(num) ? String(Math.round(num * 10000) / 10000) : '';
+          };
+          for (const v of gate.violations) {
+            const lenSeg = (v.min !== null && v.min !== undefined && v.need !== null && v.need !== undefined)
+              ? `实测 min=${fmtLen(v.min)} / 要求 need=${fmtLen(v.need)}`
+              : '';
+            const seg = [v.rule || v.type || 'DRC', v.a && v.b ? `${v.a} ↔ ${v.b}` : (v.a || v.b || ''), lenSeg].filter(Boolean).join('；');
+            push(`    - ${inline(seg)}`);
+          }
+        }
+        const post = action.returnValue && action.returnValue.postRestoreDrc;
+        if (post) push(`  - 回滚后复检 DRC：${code(`state=${post.state || '未知'}，totalCount=${post.totalCount === undefined ? '未取得' : post.totalCount}`)}`);
+      }
+      push('');
       push('#### 动作前实时证据', '', fencedJson(action.before), '');
       push('#### 完整参数', '', fencedJson(action.params), '');
       push('#### API 返回值', '', fencedJson(action.returnValue), '');
