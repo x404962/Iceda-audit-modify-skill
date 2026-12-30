@@ -405,10 +405,21 @@ function readbackSchematicMoveComponent(action, applyAction, afterSnapshot) {
 
 function readbackSchModifyString(action, applyAction, afterSnapshot) {
   const params = action.params || {};
-  const primitiveId = common.text(params.primitiveId) || null;
+  // Source 删旧+增新通道会生成新 primitiveId；优先使用执行结果回传的新 ID，回退到计划旧 ID（Primitive 原地修改）。
+  const returnValue = (applyAction && applyAction.returnValue) || {};
+  const primitiveId = common.text(returnValue.newPrimitiveId || returnValue.primitiveId || params.primitiveId) || null;
   const mismatches = applyStatusMismatches(applyAction);
   const afterPage = findSchematicPage(afterSnapshot, params);
-  const afterItem = findById(schematicTexts(afterSnapshot, afterPage, params), primitiveId);
+  let afterItem = findById(schematicTexts(afterSnapshot, afterPage, params), primitiveId);
+  // 新会话快照若采集于旧索引/ID 未刷新，再按“技能戳文本 + 目标坐标/内容”兜底匹配。
+  if (!afterItem) {
+    afterItem = schematicTexts(afterSnapshot, afterPage, params).find((item) => {
+      const content = common.text(item.Content);
+      return /JLC[\s_-]*EDA[\s_-]*LIVE/i.test(content)
+        && sameValue(item.X, params.x, READBACK_TOLERANCE)
+        && sameValue(item.Y, params.y, READBACK_TOLERANCE);
+    }) || null;
+  }
   if (!afterItem) mismatches.push('snapshotText');
   if (afterItem) {
     if (!sameValue(afterItem.X, params.x, READBACK_TOLERANCE)) mismatches.push('X');

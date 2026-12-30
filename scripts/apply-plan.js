@@ -3613,35 +3613,62 @@ async function __executeAction(action, precheck) {
         throw new Error('原理图器件移位置回读不匹配（已回滚连线/属性/器件）: ' + mismatch.join(', '));
       }
     } else if (action.type === 'sch.modify_string') {
-      // 2026-12-30：技能戳文本迁移/刷新（仅允许 JLC-EDA-LIVE 技能文本，preflight 已校验）。
+      // 2026-12-30 实测定稿：sch_PrimitiveText.modify 在无头会话“同会话可读、save 返回 true 但
+      // P1.esch2 不落盘”；可靠持久化通道是 sch_SourcePrimitiveText.remove + add（源数据直写，
+      // 与已验证的 sch.add_text/矩形 Source add 同通道）。戳迁移语义=删旧戳+增新戳，primitiveId 会变化。
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
       await __openDocument(page.uuid);
-      const modifyResult = await eda.sch_PrimitiveText.modify(p.primitiveId, {
-        x: p.x,
-        y: p.y,
-        content: p.content,
-        rotation: __finite(p.rotation) === null ? 0 : p.rotation
-      });
-      if (!modifyResult) throw new Error('SCH_PrimitiveText.modify 返回 undefined: ' + p.primitiveId);
+      const identity = __identity(p);
+      const rotation = __finite(p.rotation) === null ? 0 : p.rotation;
+      let newPrimitiveId = null;
+      let channel = 'source-remove-add';
+      try {
+        const rmRaw = await eda.sch_SourcePrimitiveText.remove(Object.assign({}, identity, { primitiveId: p.primitiveId }));
+        __sourceError(rmRaw, 'SCH_SourcePrimitiveText.remove');
+        await __sleep(1200);
+        const addRaw = await eda.sch_SourcePrimitiveText.add(Object.assign({}, identity, {
+          text: p.content,
+          x: p.x,
+          y: p.y,
+          rotation
+        }));
+        const added = __sourceError(addRaw, 'SCH_SourcePrimitiveText.add');
+        newPrimitiveId = __text(added && (added.primitiveId || added.PrimitiveId || added));
+        if (!newPrimitiveId) throw new Error('SCH_SourcePrimitiveText.add 未返回 primitiveId');
+        await __sleep(1500);
+      } catch (sourceError) {
+        // 回退：Source 通道不可用时尝试 Primitive modify；该路径可能仅同会话生效，最终由强制新会话回读判定。
+        channel = 'primitive-modify-fallback';
+        const modifyResult = await eda.sch_PrimitiveText.modify(p.primitiveId, {
+          x: p.x,
+          y: p.y,
+          content: p.content,
+          rotation
+        });
+        if (!modifyResult) {
+          throw new Error('戳文本 Source 与 Primitive 通道均失败: ' + __errorText(sourceError));
+        }
+        newPrimitiveId = p.primitiveId;
+        await __sleep(400);
+      }
       result.mutated = true;
       result.modifiedScopes = ['schematic'];
-      result.returnValue = { primitiveId: p.primitiveId, object: __state(modifyResult) };
-      await __sleep(250);
+      result.returnValue = { oldPrimitiveId: p.primitiveId, primitiveId: newPrimitiveId, newPrimitiveId, channel };
       const texts = await __getAll(() => eda.sch_PrimitiveText.getAll(), 3);
       const after = (Array.isArray(texts) ? texts : []).map((item) => __state(item))
-        .find((item) => __text(item.PrimitiveId) === __text(p.primitiveId));
+        .find((item) => __text(item.PrimitiveId) === __text(newPrimitiveId));
       result.after = after;
       const mismatch = [];
       if (!after) {
-        mismatch.push('text-missing-after-modify');
+        mismatch.push('text-missing-after-replace');
       } else {
         if (!__near(after.X, p.x, 0.01)) mismatch.push('X');
         if (!__near(after.Y, p.y, 0.01)) mismatch.push('Y');
         if (__text(after.Content) !== __text(p.content)) mismatch.push('Content');
       }
       result.readbackValid = mismatch.length === 0;
-      if (!result.readbackValid) throw new Error('原理图戳文本回读不匹配: ' + mismatch.join(', '));
+      if (!result.readbackValid) throw new Error('原理图戳文本替换后回读不匹配: ' + mismatch.join(', '));
     } else if (action.type === 'sch.apply_layout') {
       // 2026-12-30：原理图连线保持式批量布局；任一器件失败则整批回滚。
       const page = __findSchematicPage(p);
