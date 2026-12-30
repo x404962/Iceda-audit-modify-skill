@@ -469,16 +469,39 @@ function readbackSchApplyLayout(action, applyAction, afterSnapshot) {
 function readbackPcbRelayout(action, applyAction, afterSnapshot) {
   const params = action.params || {};
   const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
   const applyOk = Boolean(applyAction && applyAction.readbackValid === true && !applyAction.error);
-  const drc = afterSnapshot && afterSnapshot.pcb && afterSnapshot.pcb.drc;
+  const drcRaw = afterSnapshot && afterSnapshot.pcb && afterSnapshot.pcb.drc;
+  const drc = drcRaw && drcRaw.value && typeof drcRaw.value === 'object' ? drcRaw.value : drcRaw;
   const drcTotal = drc && Number.isFinite(drc.totalCount) ? drc.totalCount : null;
+  const gateMax = Number.isFinite(params.maxDrcViolations) ? params.maxDrcViolations : 0;
+  const drcOk = drcTotal === null || drcTotal <= gateMax;
   const compared = [
     { param: 'apply.readbackValid', expected: true, actual: Boolean(applyAction && applyAction.readbackValid), ok: applyOk }
   ];
   if (drcTotal !== null) {
-    compared.push({ param: 'after.drc.totalCount', expected: params.maxDrcViolations || 0, actual: drcTotal, ok: drcTotal <= (params.maxDrcViolations || 0) });
+    compared.push({ param: 'after.drc.totalCount', expected: gateMax, actual: drcTotal, ok: drcOk });
   }
-  const ok = applyOk && !rolledBack && (drcTotal === null || drcTotal <= (params.maxDrcViolations || 0));
+  const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
+  if (applyAction && applyAction.error) warnings.push(applyAction.error);
+  // 门禁失败但执行端已确定性恢复基线坐标+重布线且回滚后 DRC=0：按“已回滚的隔离动作”判回读通过，
+  // 与 pcb.move_component 的 rolledBack 口径一致；报告/警告保留 gateDrc 证据。
+  if (rolledBack && isolated && applyOk) {
+    compared.push({ param: 'rollback.restoredClean', expected: true, actual: drcOk, ok: drcOk });
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId: null,
+      ok: drcOk,
+      rolledBack: true,
+      isolatedFailure: true,
+      mismatches: drcOk ? [] : ['post-rollback-drc'],
+      compared,
+      warnings,
+      error: drcOk ? null : '布局计划门禁失败并回滚后，新会话 DRC 仍非 0'
+    };
+  }
+  const ok = applyOk && !rolledBack && drcOk;
   const mismatches = ok ? [] : ['relayout-gate'];
   return {
     actionId: action.id || null,
@@ -489,7 +512,7 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot) {
     isolatedFailure: rolledBack,
     mismatches,
     compared,
-    warnings: applyAction && applyAction.error ? [applyAction.error] : [],
+    warnings,
     error: ok ? null : (rolledBack ? '全局重布局未通过门禁，已回滚到布局前坐标' : '全局重布局回读或 DRC 门禁失败')
   };
 }

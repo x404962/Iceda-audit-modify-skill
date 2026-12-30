@@ -3054,6 +3054,49 @@ async function __rollbackSafeSchMove(descriptor) {
   await __sleep(200);
 }
 
+// 2026-12-30：提取官方 DRC 违规摘要（checkDetailed({includeGroups:true}) 的 violations）。
+function __drcViolationBrief(drc) {
+  const list = drc && Array.isArray(drc.violations) ? drc.violations.slice(0, 12) : [];
+  return list.map((v) => ({
+    rule: __text(v.ruleName || v.name) || null,
+    type: __text(v.errorType) || null,
+    a: __text(v.obj1Type) || null,
+    b: __text(v.obj2Type) || null,
+    min: __finite(v.minDistance),
+    need: __finite(v.clearance)
+  }));
+}
+
+// 2026-12-30：PCB 布局类动作 DRC 门禁失败后的确定性恢复。
+// 实测 4.1.93 的 rollbackCommandGroup 不能可靠撤销 autoRouting（器件坐标回位但新走线残留，
+// 保存后新会话仍报 Track-Pad 间距 DRC）。因此无论命令组回滚返回什么，都：
+// 组回滚尽力 → 显式恢复全部基线坐标 → clearRouting('all')+autoRouting 为基线布局重建干净布线 → 复跑 DRC。
+async function __pcbGateRollback(baselinePositions, groupId) {
+  let groupRolledBack = false;
+  if (groupId) {
+    try { groupRolledBack = await eda.pcb_Document.rollbackCommandGroup(groupId); } catch (groupError) { groupRolledBack = false; }
+  }
+  for (const pos of baselinePositions || []) {
+    try {
+      await eda.pcb_PrimitiveComponent.modify(pos.id, { x: pos.x, y: pos.y, rotation: pos.rotation, layer: pos.layer });
+      await __sleep(60);
+    } catch (posError) { /* 单个器件回位失败不阻断其余 */ }
+  }
+  await __sleep(800);
+  try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+  await __sleep(800);
+  try { await eda.pcb_Document.autoRouting(); } catch (routeError) { /* 重布失败仍复跑 DRC 取证 */ }
+  await __sleep(3000);
+  let post = null;
+  try {
+    post = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+  } catch (drcError) { post = null; }
+  return {
+    groupRolledBack,
+    postRestoreDrc: post ? { state: __text(post.state), totalCount: __finite(post.totalCount), violations: __drcViolationBrief(post) } : null
+  };
+}
+
 async function __executeAction(action, precheck) {
   const started = Date.now();
   const result = {
@@ -3788,35 +3831,47 @@ async function __executeAction(action, precheck) {
           routeResult = await eda.pcb_Document.autoRouting();
           await __sleep(4000);
         }
-        drc = await eda.pcb_Drc.checkDetailed();
+        drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
         const drcFailed = drc && __text(drc.state) === 'failed';
         if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
-          throw new Error('布局计划执行后 DRC 违规 ' + drcTotal + ' 个，回滚布局');
+          const gateBrief = __drcViolationBrief(drc);
+          const detail = gateBrief.slice(0, 4)
+            .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '') + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))
+            .join('；');
+          throw new Error('布局计划执行后 DRC 违规 ' + drcTotal + ' 个（' + detail + '），回滚布局');
         }
         if (groupId) {
           try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (commitError) { /* 提交失败不影响已落盘语义 */ }
         }
       } catch (gateError) {
-        let groupRolledBack = false;
-        if (groupId) {
-          try { groupRolledBack = await eda.pcb_Document.rollbackCommandGroup(groupId); } catch (rbgError) { groupRolledBack = false; }
-        }
-        if (!groupRolledBack) {
-          for (const pos of baselinePositions) {
-            try { await eda.pcb_PrimitiveComponent.modify(pos.id, { x: pos.x, y: pos.y, rotation: pos.rotation, layer: pos.layer }); } catch (rbError) { /* 尽力 */ }
-          }
-          await __sleep(800);
-          try { await eda.pcb_Document.clearRouting('all'); } catch (e2) { /* ignore */ }
-          await __sleep(600);
-          try { await eda.pcb_Document.autoRouting(); } catch (e3) { /* ignore */ }
-          await __sleep(2000);
-        }
+        // 确定性恢复（不信任命令组对布线的回滚）：恢复基线坐标+整板重布线+DRC 复检。
+        const rb = await __pcbGateRollback(baselinePositions, groupId);
+        const post = rb.postRestoreDrc;
+        const restoredClean = Boolean(post) && __text(post.state) !== 'failed'
+          && (__finite(post.totalCount) === null || __finite(post.totalCount) === 0);
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
         result.rolledBack = true;
-        result.returnValue = { moveCount: resolved.length, groupRolledBack, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
-        throw gateError;
+        result.returnValue = {
+          moveCount: resolved.length,
+          rolledBack: true,
+          groupRolledBack: rb.groupRolledBack,
+          gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) } : null,
+          postRestoreDrc: post
+        };
+        result.after = { rolledBack: true, postRestoreDrc: post };
+        if (restoredClean) {
+          // 与 pcb.move_component 同口径的失败隔离：板上已恢复到 DRC=0 的基线布局与布线，
+          // 动作按“已回滚”回读通过，不把整轮判为失败；报告保留 gateDrc 证据。
+          result.isolatedFailure = true;
+          result.readbackValid = true;
+          result.warnings = [__errorText(gateError) + '；已自动恢复基线坐标并整板重布线，回滚后复检 DRC=0。'];
+          result.elapsedMs = Date.now() - started;
+          return result;
+        }
+        result.readbackValid = false;
+        throw new Error(__errorText(gateError) + '；回滚后复检仍有 DRC: ' + JSON.stringify(post) + '。请使用本轮开始时创建的工程备份恢复。');
       }
       result.mutated = true;
       result.modifiedScopes = ['pcb'];

@@ -23,7 +23,7 @@
 | `sch.modify_string`（2026-12-30） | 迁移/刷新既有原理图文本（技能戳自愈） | 受控；目标必须是基线中存在且内容匹配 `/JLC[\s_-]*EDA[\s_-]*LIVE/i` 的技能自身戳文本，**禁止修改用户文本**；执行固定走 `sch_SourcePrimitiveText.remove`+`sch_SourcePrimitiveText.add` 源数据通道（Primitive `modify` 实测无头保存不落盘，仅作异常回退），戳 ID 会变更，回读按 `returnValue.newPrimitiveId`+坐标/内容兜底；目标框须在页面内且不与框边/标题栏/其他文本冲突（plan+validatePlan 双校验） |
 | `sch.apply_layout`（2026-12-30） | 大模型原理图布局计划批量连线保持移动 | 受控；`moves=[{primitiveId,x,y,rotation?}]`（原理图坐标 1 单位=10mil），ID/页面边界由 validatePlan 校验；执行端逐器件走 `__safeSchMoveComponent`，任一失败按已执行描述符逆序整批回滚 |
 | `pcb.auto_relayout`（2026-12-30） | 原生 PCB 全局自动布局兜底 | 受控；`engine:'native'`，执行 `clearRouting('all')`→`eda.pcb_Document.autoLayout()`→`autoRouting()`→`pcb_Drc.checkDetailed()`，DRC 非 0 回滚全部器件坐标并重布线。**已知局限**：autoLayout 无参数、会移动/旋转 J1/J2/SW1 等机械锚点，实测丝印碰撞 35→68（DRC=0），不保证美观；默认 `--pcb-relayout auto` 不触发，仅显式 `native` 或大模型计划触发 |
-| `pcb.apply_layout_plan`（2026-12-30） | 大模型 PCB 布局计划批量落位 | 受控；`moves=[{primitiveId|designator,x,y,rotation?}]`（mil，1..60 个）+`fixedDesignators`；validatePlan 校验 ID 可解析、点在板框内、不重复；执行优先 `beginCommandGroup/commit/rollbackCommandGroup`（v4.1.93），不支持时手动保存全部基线坐标，DRC 门禁失败逐器件回滚+重布线 |
+| `pcb.apply_layout_plan`（2026-12-30） | 大模型 PCB 布局计划批量落位 | 受控；`moves=[{primitiveId|designator,x,y,rotation?}]`（mil，1..60 个）+`fixedDesignators`；validatePlan 校验 ID 可解析、点在板框内、不重复；执行 `beginCommandGroup` 包裹事务，DRC 门禁 `checkDetailed({includeGroups:true})` 失败时调用 `__pcbGateRollback`：**不信任命令组对 autoRouting 的回滚**（实测器件回位但走线残留），无条件恢复全部基线坐标+`clearRouting('all')`+`autoRouting()`+复跑 DRC；复检 0 → `rolledBack+isolatedFailure` 隔离返回（run.js 回读判通过、整轮 ok=true，`gateDrc.violations`/`postRestoreDrc` 留证），复检非 0 才硬失败并提示备份恢复 |
 
 计划动作还必须包含来源规则 ID、原因和预期变化。`scripts/plan.js` 的字段白名单、数值类型、层与尺寸校验不得绕过。
 

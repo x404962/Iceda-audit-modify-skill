@@ -1054,6 +1054,39 @@ test('原理图布局：sch.apply_layout 校验 moves 器件存在与页面边�
   assert.ok(errors.some((e) => /不存在于基线原理图器件/.test(e)));
 });
 
+test('PCB 布局门禁回滚：apply-plan 含确定性恢复助手且失败后强制重布线复检（防命令组回滚信任回归）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(src.includes('async function __pcbGateRollback'), '必须定义 __pcbGateRollback');
+  assert.ok(src.includes('function __drcViolationBrief'), '必须定义 __drcViolationBrief');
+  const helper = src.slice(src.indexOf('async function __pcbGateRollback'), src.indexOf('async function __executeAction'));
+  assert.ok(/rollbackCommandGroup/.test(helper), '先尝试命令组回滚');
+  assert.ok(/pcb_PrimitiveComponent\.modify\(pos\.id/.test(helper), '必须显式恢复每个基线器件坐标');
+  assert.ok(/clearRouting\('all'\)/.test(helper), '必须清线');
+  assert.ok(/autoRouting\(\)/.test(helper), '必须为基线布局重新布线');
+  assert.ok(/checkDetailed\(\{ includeGroups: true \}\)/.test(helper), '回滚后必须复跑 DRC');
+  // 布局计划执行分支（else if 形式，区别于 preflight 的 if）catch 必须调用该助手，
+  // 且干净恢复时走隔离 return，而不是落入成功路径。
+  const branchMarker = "} else if (action.type === 'pcb.apply_layout_plan') {";
+  const branchStart = src.indexOf(branchMarker);
+  assert.ok(branchStart > 0, '必须存在 pcb.apply_layout_plan 执行分支');
+  const nextBranch = src.indexOf("} else if (action.type === 'pcb.modify_attribute') {", branchStart);
+  const branch = src.slice(branchStart, nextBranch > 0 ? nextBranch : branchStart + 12000);
+  assert.ok(branch.includes('__pcbGateRollback(baselinePositions, groupId)'), '布局动作 catch 必须使用确定性回滚');
+  assert.ok(branch.includes('result.isolatedFailure = true'), '干净恢复必须标记 isolatedFailure');
+  assert.ok(branch.includes('return result;'), '隔离回滚后必须提前返回，避免被成功路径覆盖');
+});
+
+test('PCB 布局回读：run.js 对 isolated+rolledBack+干净 DRC 判通过（与 move_component 同口径）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  const fnStart = src.indexOf('function readbackPcbRelayout');
+  assert.ok(fnStart > 0);
+  const fn = src.slice(fnStart, src.indexOf('function readbackSchematicText', fnStart));
+  assert.ok(fn.includes('applyAction.isolatedFailure === true'), '必须识别 isolatedFailure');
+  assert.ok(fn.includes("rolledBack && isolated && applyOk"), '隔离回滚分支条件');
+  assert.ok(fn.includes("isolatedFailure: true"), '回读项保留 isolatedFailure 标记');
+  assert.ok(/drcRaw\.value/.test(fn), 'DRC 取值需兼容 __take 包装 {value} 与裸对象两种形态');
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);
