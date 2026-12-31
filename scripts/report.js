@@ -756,6 +756,105 @@ function renderPreflightSection(d, push) {
   push('');
 }
 
+function renderDesignatorAlignSection(d, push) {
+  const rule = ruleById(d.afterAudit, 'pcb_designator_association')
+    || ruleById(d.beforeAudit, 'pcb_designator_association');
+  const align = (d.plan && d.plan.designatorAlign) || null;
+  if (!rule && !align) return;
+  const ruleData = ruleEvidenceData(rule, (item) => item && item.visibleDesignatorCount !== undefined) || {};
+  const metrics = Object.assign({}, rule && rule.metrics || {}, ruleData);
+  const mode = align && align.mode ? align.mode : 'auto';
+  const candidates = align && Array.isArray(align.candidates)
+    ? align.candidates
+    : (Array.isArray(metrics.samples) ? metrics.samples : []);
+  const show = (value) => (value === undefined || value === null ? '未取得' : value);
+  push('## 位号丝印归属与近位归位', '');
+  push(`- 审计规则 \`pcb_designator_association\` 状态：${code(rule ? rule.status : '未取得')}；模式：${code(mode)}；阈值：${inline(metrics.thresholdRule || (align && align.thresholdRule) || 'max(40, fontSize) mil')}；安全间距：${code(show(metrics.safetyMargin !== undefined ? metrics.safetyMargin : (align && align.safetyMargin)))} 单位。`);
+  push(`- 可见位号 ${show(metrics.visibleDesignatorCount)} 个，可归属 ${show(metrics.ownedCount)} 个；判定远离所属器件 ${show(metrics.farCount)} 个、更贴近其他器件 ${show(metrics.ambiguousCount)} 个，合计需归位 ${show(metrics.issueCount !== undefined ? metrics.issueCount : (align && align.associationIssueCount))} 个；最大位号-器件间距 ${show(metrics.maxGapMil !== undefined ? metrics.maxGapMil : (align && align.maxGapMil))} mil。`);
+  if (align) {
+    push(`- 本次计划：生成位号归位/避让动作 ${show(align.plannedCount)} 个，受上限延迟 ${show(align.deferredCount)} 个，无可用位置 ${show(align.noPositionCount)} 个；归位策略为在所属器件焊盘本体四周“贴近优先/居中优先/上·下优先于左·右”搜索，仅平移位号文本（保持旋转/字号/对齐），不移动器件、不改铜箔与走线、无需重布线；动作仍经 validatePlan 与执行端前置复核（安全间距/板框/不压焊盘与内建丝印）和新会话回读。`);
+    if (mode === 'advise') {
+      push(`- 当前为 \`--designator-align advise\` 仅建议模式：未生成位号归位动作；启用命令：${code('node scripts/run.js <工程.eprj3> --mode modify --designator-align auto')}。`);
+    } else if (mode === 'off') {
+      push('- 当前 `--designator-align off`：已禁用位号就近归位，仅保留审计证据。');
+    }
+  }
+  if (candidates.length) {
+    push('', '| 位号 | 所属器件 | 距所属器件(mil) | 阈值 | 最近其他器件(间距) | 判定 | 归位状态 | 归位后间距(mil) |');
+    push('| --- | --- | ---: | ---: | --- | --- | --- | ---: |');
+    for (const item of candidates.slice(0, 80)) {
+      const other = item.nearestOtherDesignator
+        ? `${inline(item.nearestOtherDesignator)}(${item.nearestOtherGapMil === null || item.nearestOtherGapMil === undefined ? '-' : item.nearestOtherGapMil})`
+        : '-';
+      push(`| ${inline(item.designator || item.primitiveId || '-')} | ${inline(item.ownerDesignator || '-')} | ${show(item.ownerGapMil)} | ${show(item.thresholdMil)} | ${other} | ${inline(item.reason || item.reasonBefore || '-')} | ${inline(item.status || '-')} | ${item.gapAfterMil === null || item.gapAfterMil === undefined ? '-' : item.gapAfterMil} |`);
+    }
+  }
+  const alignActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+    .filter((action) => action && action.type === 'pcb.modify_attribute'
+      && action.target && (action.target.autoDesignatorAlign === true
+        || (action.placement && /association/.test(action.placement.alignStrategy || ''))));
+  if (alignActions.length) {
+    push('', `- 本次位号归位动作（${alignActions.length} 个，均为 \`pcb.modify_attribute\` 平移位号文本）：${alignActions.slice(0, 60).map((action) => {
+      const before = action.placement || {};
+      const assoc = before.association || {};
+      return `${inline(action.target && action.target.designator || '')}:(${show(before.originalX)},${show(before.originalY)})→(${action.params.x},${action.params.y}) 间距${show(assoc.ownerGapBeforeMil)}→${show(assoc.ownerGapAfterMil)}mil`;
+    }).join('；')}。`);
+  }
+  push('');
+}
+
+function renderBomCostStockSection(d, push) {
+  const quote = d.bomQuote || null;
+  const rule = ruleById(d.afterAudit, 'sch_bom_cost_stock') || ruleById(d.beforeAudit, 'sch_bom_cost_stock');
+  if (!quote && !rule) return;
+  const summary = quote && quote.summary || (rule && rule.metrics) || {};
+  const items = quote && Array.isArray(quote.items) ? quote.items : [];
+  const currency = quote && quote.currency || summary.currency || 'USD';
+  const show = (value) => (value === undefined || value === null ? '未取得' : value);
+  const money = (value) => (value === undefined || value === null ? '未取得' : `${currency} ${value}`);
+  push('## 物料价格与库存对比及最优搭配', '');
+  push(`- 数据源：${code(quote && quote.source || summary.source || '未取得')}；采集时间：${code(quote && quote.generatedAt || '未取得')}；币种：${code(currency)}；状态：${code(quote && quote.status || (rule ? rule.status : '未取得'))}${quote && quote.inputFile ? `；离线输入：${code(quote.inputFile)}` : ''}。`);
+  if (quote && quote.priceSourceNote) push(`- 报价口径：${inline(quote.priceSourceNote)}`);
+  if (quote && Array.isArray(quote.warnings) && quote.warnings.length) {
+    push(`- 采集告警（${quote.warnings.length} 条）：${quote.warnings.slice(0, 12).map(inline).join('；')}`);
+  }
+  push(`- 汇总：BOM ${show(summary.rowCount)} 行 / ${show(summary.totalQuantity)} 个器件；有效报价 ${show(summary.quotedCount)} 行，未取得 ${show(summary.unknownCount)} 行；缺货 ${show(summary.outOfStockCount)} 行、库存不足 ${show(summary.shortageCount)} 行；建议保持 ${show(summary.keepCount)} 行、建议替换 ${show(summary.replaceCount)} 行、需人工确认 ${show(summary.manualCount)} 行。`);
+  push(`- 成本对比：当前 BOM 估算成本 ${money(summary.currentTotalUsd)}，建议搭配成本 ${money(summary.recommendedTotalUsd)}，潜在节省 ${money(summary.savingsUsd)}（按 BOM 行数量与实时阶梯单价计算；存在未报价行时整单成本记为“未取得”${summary.quotedCurrentSubtotalUsd !== null && summary.quotedCurrentSubtotalUsd !== undefined ? `，已报价行小计：当前 ${money(summary.quotedCurrentSubtotalUsd)} → 建议 ${money(summary.quotedRecommendedSubtotalUsd)}` : ''}）。`);
+  if (items.length) {
+    push('', '| 行 | 位号 | 规格 | 封装 | 数量 | 现用料号 | 现单价 | 现成本 | 现库存 | 建议 | 推荐料号 | 推荐单价 | 推荐成本 | 节省 |');
+    push('| ---: | --- | --- | --- | ---: | --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |');
+    for (const item of items) {
+      const q = item.quote || {};
+      const rec = item.recommendation || {};
+      push(`| ${inline(item.rowNo || '-')} | ${inline((item.designators || []).join('/') || '-')} | ${inline(item.value || item.comment || '-')} | ${inline(item.footprint || '-')} | ${item.quantity} | ${code(item.supplierPart || '-')}${q.ok ? '' : '（未报价）'} | ${q.ok ? money(q.unitPrice) : '-'} | ${q.ok ? money(q.extendedCost) : '-'} | ${q.ok ? show(q.stock) : '-'} | ${inline(rec.action || 'unknown')} | ${code(rec.code || '-')} | ${money(rec.unitPrice)} | ${money(rec.extendedCost)} | ${money(rec.savingsUsd || 0)} |`);
+    }
+    push('');
+    for (const item of items) {
+      const rec = item.recommendation || {};
+      const reasons = Array.isArray(rec.reasons) ? rec.reasons : [];
+      const alts = Array.isArray(item.alternatives) ? item.alternatives : [];
+      if (!reasons.length && !alts.length) continue;
+      push(`### BOM 第 ${inline(item.rowNo || '-')} 行：${inline(item.value || item.comment || '')} / ${inline(item.footprint || '')}（${code(item.supplierPart || '-')}，位号 ${inline((item.designators || []).join('/') || '-')}，数量 ${item.quantity}）`, '');
+      push(`- 现用料号报价：${item.quote && item.quote.ok ? `单价 ${money(item.quote.unitPrice)}、成本 ${money(item.quote.extendedCost)}、库存 ${show(item.quote.stock)}${item.quote.minBuyNumber ? `、最小起订 ${item.quote.minBuyNumber}（起订成本 ${money(item.quote.minOrderCost)}）` : ''}（来源 ${code(item.quote.source || '-')}）` : `未取得有效报价：${inline(item.quote && item.quote.error || '未知原因')}`}。`);
+      push(`- 建议：${code(rec.action || 'unknown')} → ${code(rec.code || '-')}；${reasons.map(inline).join('；') || '无补充说明'}。`);
+      if (alts.length) {
+        push('', '| 候选料号 | 型号 | 品牌 | 封装 | 库存 | 单价 | 成本 | 降本差 | JLCPCB库 | 说明 |');
+        push('| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |');
+        for (const alt of alts.slice(0, 4)) {
+          push(`| ${code(alt.code)} | ${inline(alt.model || '-')} | ${inline(alt.brand || '-')} | ${inline(alt.footprint || '-')} | ${show(alt.stock)} | ${money(alt.unitPrice)} | ${money(alt.extendedCost)} | ${money(alt.deltaExtendedCost === undefined || alt.deltaExtendedCost === null ? 0 : alt.deltaExtendedCost)} | ${inline(alt.libraryType || '-')} | ${inline(alt.description || '-')} |`);
+        }
+        push('');
+      }
+    }
+  } else if (quote && quote.error) {
+    push(`- 报价采集错误：${inline(quote.error)}`);
+  } else if (quote && quote.status === 'disabled') {
+    push('- 当前 `--bom-quote off`：未执行联网询价；可用 `--bom-quote online` 或 `--bom-quote-file <json>` 获取价格/库存对比。');
+  }
+  push('- 说明：价格与库存来自 LCSC / JLCPCB 公开接口的实时只读查询（USD；价格随阶梯数量变化，实际以下单页面为准）；等效替代仅按“同规格同封装 + 电容耐压不降/介质相同 + 精度不放宽”筛选，替换前仍须工程师确认耐压、介质、精度、温升与装配工艺。本技能只给出最优搭配建议与证据，不自动改写工程 BOM 或器件属性。');
+  push('');
+}
+
 function showValue(value) {
   return value === undefined || value === null ? '未取得' : value;
 }
@@ -977,6 +1076,8 @@ function renderReport(data) {
   renderPreflightSection(d, push);
   renderModuleLayoutSection(d, push);
   renderKnownResidualRiskSection(d, push);
+  renderDesignatorAlignSection(d, push);
+  renderBomCostStockSection(d, push);
 
   push('## 未完成、跳过与需工程判断项', '');
   const failedActions = (d.applyResult && d.applyResult.actions || [])
@@ -1012,7 +1113,8 @@ function renderReport(data) {
   renderSilkManualDetail(d, push);
   push('');
 
-  push('## 38 条规则实时证据', '');
+  const ruleCountForHeading = ruleSource && Array.isArray(ruleSource.rules) ? ruleSource.rules.length : 40;
+  push(`## ${ruleCountForHeading} 条规则实时证据`, '');
   push('> 状态口径：`manual`、`unknown`、`blocked` 均不能视为通过；`not_applicable` 仅表示当前工程不适用。高风险拓扑、地分割、防反接、差分、重布线与制造包仍需工程判断。', '');
   if (!ruleSource) {
     push(missing('规则审计结果', failureStage), '');

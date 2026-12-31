@@ -1,8 +1,8 @@
 # 设计规则与判断边界
 
-实时审计固定输出 38 条规则，分为三类：11类基础规范 27 条（原理图 16 条、PCB 11 条）、扩展检查 8 条（原理图 2 条、PCB 6 条）、扩展优化 3 条（均为 PCB）。规则结论必须来自本次 CLI 实时快照，不使用静态导入或旧 Skill 结果。
+实时审计固定输出 40 条规则，分为三类：11类基础规范 28 条（原理图 16 条、PCB 12 条）、扩展检查 8 条（原理图 2 条、PCB 6 条）、扩展优化 4 条（PCB 3 条、物料与生产优化 1 条）。规则结论必须来自本次 CLI 实时快照，不使用静态导入或旧 Skill 结果。
 
-## 11类基础规范（27 条）
+## 11类基础规范（28 条）
 
 ### 原理图基础规范（16 条）
 
@@ -25,12 +25,13 @@
 | `sch_title_info` | 图纸标题栏信息规范化 |
 | `sch_quick_verify` | 整体运行可行性快速核验 |
 
-### PCB 基础规范（11 条）
+### PCB 基础规范（12 条）
 
 | 规则 ID | 检查名称 |
 | --- | --- |
 | `pcb_placement_rational` | 器件布局与去耦就近 |
 | `pcb_silk_no_overlap` | 丝印无重叠且清晰可读 |
+| `pcb_designator_association` | 位号丝印贴近所属器件易比对 |
 | `pcb_routing_clean` | 走线简洁与路径合理性 |
 | `pcb_corner_45deg` | 走线拐角符合 45°/90° 规范 |
 | `pcb_impedance_control` | 阻抗与叠层控制 |
@@ -57,16 +58,19 @@
 - `pcb_bom_consistency`：原理图、PCB、BOM 与网表一致性。
 - `pcb_manufacture_data`：完整制造数据导出与复核。
 
-## 扩展优化（3 条）
+## 扩展优化（4 条）
 
 - `pcb_layer_balance`：布线与参考平面分布均衡。
 - `pcb_ground_return`：地回流路径与覆铜完整性。
 - `pcb_heat_via`：散热焊盘就近过孔。
+- `sch_bom_cost_stock`：物料价格与库存对比及最优搭配（只读询价建议）。
 
 ## 分区框与丝印规则的实时判定口径
 
 - `sch_modular_zone`：读取同页图面文本、真实矩形图元和闭合多边形，复用与自动规划相同的模块归属算法，把标题、所属器件/引脚/可见属性、连通导线、悬空端点网络标签与邻近说明文本组成各模块 `expectedOwnedContentCount`。多边形读取失败时为 `blocked`，解析不完整时为 `unknown`；无正式标题但存在模块/说明文本时为 `manual`；无正式标题且无模块文本时为 `not_applicable`；所有模块既无覆盖框或被完整正确覆盖且无冲突时为 `pass`；存在未覆盖标题且无坏既有框时为 `warning`；**标题在框内但缺少任意模块内容、侵入其他模块内容、模块框重叠、越出页面/固定标题栏障碍、标题策略不满足或既有框来源无法确认时转 `manual` 并列出缺失/侵入/阻塞对象，不得因标题被覆盖而伪通过**。证据须包含 `expectedOwnedContentCount / coveredOwnedContentCount / ownedContentCoverage / missingOwnedContentCount / contentConflictCount / moduleOverlapCount / borderConflictCount`，以及 `missingOwnedObjects（objectType/objectId/module/bbox/reason）`、`intrudingObjects` 与 `frameCandidates（titleCovered/覆盖数/缺失数/冲突数/layoutStatus/sourceVerification）`。标题策略默认 `preserve-original`：只校验标题完整在框内且 `titleInset >= titleInsetMin`（保留原图位置，不默认强制统一角落），同时输出 `titleCorner/titleInset/titleCoreGap/contentOccupancyRatio/titleCornerUniform/titleInsetUniform/titleBusinessRequirements`；只有业务显式要求 `uniformCorner`/`uniformInset` 且未满足时才判 `titlePolicySatisfied=false` 转 `manual`。自动计划 `sch.add_rectangle` 仍按完整内容包围盒、统一内边距、最小框尺寸、同列左对齐与整数栅格生成，并必须避让 `titleBlockGeometry.reliable===true` 的标题栏固定障碍；标题栏状态 `manual`/`blocked` 时禁止猜测落位并输出 `skipped/manual`。默认流程不删除既有/用户框；仅在显式 `--repair-existing-frames` 且旧框来源、页面、ID、几何/样式与历史计划/回执完全匹配、未被用户修改时，才生成受控 `sch.remove_rectangle`（先备份、前置复核、删除后独立回读）替换为完整新框；任何不匹配一律拒绝删除并保留人工提示。
 - `pcb_silk_no_overlap`：读取全部位号（含可见性）、3/4 层板级字符串、可枚举板级丝印几何，以及 3/4 层、所属组件为顶层且 `transformVerified===true` 的封装内建丝印，检查其与焊盘、开窗过孔、其他丝印文本/几何和板框的碰撞与越界。焊盘与组件必须通过组件 `Pads` 显式引用建立关联，禁止用 `PrimitiveId.startsWith(componentId)` 猜测。丝印只与阻焊开窗（焊盘、`SolderMaskExpansion>0` 的开窗过孔）和其他丝印/板边构成真实碰撞：普通盖油铜走线与普通盖油过孔不计碰撞，保留 `*TraceIgnoredCount/coveredViaIgnoredCount` 与 `ignoredSamples` 样本；连接器封装丝印在器件焊盘位于板内、丝印紧邻或部分伸出板边时计为 `connectorOverhangCount` 人工确认项。仅豁免同组件内建丝印之间、以及同组件内建丝印与同组件焊盘的碰撞；位号不得豁免自身封装内建丝印，板级丝印不得豁免焊盘。`ARC/CIRCLE/L` 路径必须完整解析参与覆盖率统计。`totalCollisionCount` 按碰撞对去重并严格满足 `actionableAutoCollisionCount + builtinLayoutResidualCount`：前者只包含现有位号/板级动作可自动消除的位号与板级字符串碰撞（含位号对封装内建丝印），后者包含封装内建丝印与焊盘/开窗过孔/相邻封装轮廓/其他内建丝印的真实布局遗留碰撞；内建丝印越出板框另计 `builtinSilkOutsideBoardCount`，单独呈现且不混入碰撞总数；`padPadOverlapCount/padPadOverlapSamples` 仅作为独立人工布局诊断，不抵消丝印判定也不新增正式规则。证据输出 `collisionGroups`（按类别聚合数量、severity、组件/封装、少量去重样本与典型坐标、actionability/建议）、`residualOffenders`、`ignoredSamples` 和 `silkCoverage`；不得对封装内建布局遗留项建议用移动位号规避。仅当 `pcb.silkCoverage.complete === true` 且 `totalCollisionCount===0` 且 `builtinSilkOutsideBoardCount===0` 时才为 `pass`；封装内建丝印无法完整枚举时保持 `warning`。自动计划可用 `pcb.modify_attribute` 就近避让真实碰撞位号（4 单位步长、最小位移、`PCB_DESIGNATOR_SAFETY`、`maxMoveDistance`，忽略盖油走线/过孔，单次最多 32 个），仅针对可自动消除的碰撞。自主化（2026-12-29 晚定稿）：封装内建布局遗留项与焊盘-焊盘重叠输出结构化自动修复候选 `modelActionCandidates`（每处含冲突器件对/封装/类型/坐标/动作族 `pcb.modify_silk`/`pcb.move_component`/`pcb.swap_footprint`）；`plan.js` 默认自动消费这些候选——按碰撞边去重分组（同一对器件只移动一方，连接器/接插件不动、R/C 小器件优先），以 PCB 坐标单位 mil 计算 `computeComponentEscape` 整组最小逃逸位移（上限 2mm≈78.74mil、须在板内且整组可解），每个器件至多生成 1 个 `pcb.move_component`，默认每轮仅发放优先级最高的 1 个（`--silk-moves-per-run 0..40` 或 `JLC_SILK_MOVES_PER_RUN` 调整；apply 超时按移动数自适应 360s+240s/个、封顶 1800s），其余可行分组写入 `silk-residual-deferred-next-run` 由调用的大模型基于新快照重跑续做，无法整组安全分离的组写入 `silk-residual-dense-layout`（含 `bestEscape`）；`pcb.swap_footprint` 仅白名单占位（CLI 无换封装 API、apply 无执行分支），不得生成实际动作。`manualReviewCount` 语义为经上述自动迭代与大模型判断后确实无法安全自动处理、保留为已知残余的项。注意自动移动的是**器件本体**（连带其封装内建丝印与焊盘），不是移动丝印位号文本，故不违反“不得建议用移动位号规避”。结构化别名计数必须从当前快照实时重算：`silkAutoFixableCount`、`silkBuiltinResidualCount`（细分 `silkBuiltinGeometryResidualCount` / `silkBuiltinPadResidualCount` / `silkBuiltinViaResidualCount`）、`padPadRiskCount`、`modelActionCandidateCount`、`manualReviewCount`，不得只复用旧报告常量。
+- `pcb_designator_association`（2027-01-01 新增）：读取全部可见位号（3/4 层、`ValueVisible=true`、未锁定）并按 `ParentPrimitiveId` 归属到器件本体（该器件焊盘包围盒并集；缺焊盘时退回组件原点）。位号文本框距所属器件本体超过 `max(40, ceil(1.1×fontSize))` mil（上限 120；45 号字→50mil）判为远离（`far`）；若距另一器件本体比距所属器件近 10mil 以上判为更贴近其他器件（`ambiguous`，易误比对）。指标输出 `visibleDesignatorCount/ownedCount/unownedCount/farCount/ambiguousCount/issueCount/maxGapMil/thresholdRule` 与 `samples`（位号、所属器件、间距、阈值、最近其他器件及间距、判定、框坐标、器件本体框）；存在远离或易误比对为 `warning`，全部贴近为 `pass`，无可比对位号为 `not_applicable`，缺少器件/焊盘归属为 `unknown`。默认 modify 计划把远离/易误比对位号纳入 `pcb.modify_attribute` 自动归位：以所属器件焊盘本体为基准，在上下左右四周按“贴近优先、居中优先、上/下优先于左/右”搜索满足 `PCB_DESIGNATOR_SAFETY=12` 安全间距且不压焊盘/封装内建丝印/其他位号/板边的位置（构图余量 +0.05 抗舍入），并要求归位后不比其他器件更靠近（距其他器件本体不得比距所属器件近 8mil 以上，保证归属唯一、不新增易误比对），仅平移位号文本，保持旋转/字号/对齐，不移动器件、不改铜箔走线、无需重布线；`--designator-align auto|advise|off`（默认 `auto`；`advise` 只出建议与启用命令；`off` 仅审计不生成归位动作也不产生 no-position 噪声），归位动作与碰撞避让共用每轮最多 32 个上限，仍经 validatePlan、执行端前置复核、新会话回读与保存指纹验证。
+- `sch_bom_cost_stock`（2027-01-01 新增）：基于 `schematic.bom`（回退 `pcb.bom`）逐行物料与 run.js 采集的 `bom-quote.json`（schema `jlc-eda-live/bom-quote/v1`）做只读价格/库存对比与最优搭配：现用料号按 LCSC 料号（Cxxxxxx）查询 LCSC 商品详情接口拿库存/阶梯价，未收录时回退 JLCPCB SMT 搜索并仅采用有库存的精确命中（EDA 定制料号 `C990000xxxx` 等无库存参考价不采用）；等效替代按同规格同封装检索并过滤——电容要求容值/封装相同、耐压不低于现用、介质相同、精度不放宽（规格未知时按阻容同规格同封装并标注需工程师确认），阻容外仅接受型号/规格匹配且封装匹配；推荐决策为 `keep`（现有库存足够且无 ≥10% 降本等效替代）、`replace-cheaper`（等效替代成本 ≤ 现用 90% 且省 ≥0.01 USD）、`replace-stock`（现用库存不足需求，选库存充足的等效替代）、`replace-unavailable`（现用未取得报价但替代有库存）、`manual`（缺报价/缺料号/无充足替代，需人工）；输出每行现用报价、前 6 个等效候选（料号/型号/品牌/库存/单价/成本/降本差/封装/JLCPCB 库类型/规格）、推荐动作与理由、汇总（已报价/未取得/缺货/库存不足/保持/替换/人工、整单成本仅在全部行有效报价时给出，否则给出已报价行小计与节省）。数据源默认 `--bom-quote online`（并发纯 HTTPS 查询，带超时/重试；失败只记 warnings 不阻断主流程），支持 `--bom-quote-file <json>`（schema `jlc-eda-live/bom-quote-input/v1`，可注入现用料号报价与候选）或 `--bom-quote off` 关闭。状态口径：无可比对 BOM 为 `not_applicable`，未取得任何有效报价/查询关闭为 `unknown`，存在缺货/库存不足/建议替换/未取得行/需人工为 `warning`，全部有报价且库存充足无 ≥10% 替代为 `pass`；该规则与报告只给出选型建议与证据，**不自动改写工程 BOM 或器件属性**，等效替代实施前必须由工程师确认耐压、介质、精度、温升与装配工艺，价格/库存以下单时供应商页面为准。
 - 铺铜/铜面判定（2026-12-29 晚新增）：`pcb_remove_island`、`pcb_ground_return`、`pcb_copper_clearance` 统一引用 `copperPourState`——融合实时 `pcb.pours`（覆铜定义）、`pcb.poured`（覆铜成品）、`pcb.fills`（填充）、`pcb.regions`（实心区域）四通道计数与各自 `collectionStatus.{ok,confirmedEmpty}`，输出 `status=present/absent/unknown`、`confidence=high/medium/low` 与中文 `summary`；仅四通道采集成功、全部 `confirmedEmpty=true` 且总数为 0 时才允许写“确认无铺铜”（`pcb_remove_island` 为 `not_applicable`），任一通道失败或未确认空时状态为 `unknown`，禁止把“采不到”表述为“当前没有覆铜”；存在铜面对象时 `pcb_remove_island` 仍只针对无 `Net` 的 `pours` 定义判孤铜。
 - 标题栏几何状态机（`scripts/title-block-geometry.js`）自主化（2026-12-29）：`ready` 来源含三类——①大模型依据候选证据自主选定的页面内候选（`modelSelectedConvention`，`source=model-selected-candidate`、`confidence=model-decision`）；②命中已验证校准规则的内嵌模板推导（`confidence=calibrated`，不再要求显式启用开关）；③经源哈希/页面边界/证据/元数据校验的显式 BBox（`--title-block-geometry-file`，可选输入）。`showTitleBlock=false` 且源文件不存在标题栏模板才是 `not_applicable`；`blocked` 用于解析损坏/截断、页面或原理图 UUID 冲突、显式 BBox 哈希失效/边界不符/多条记录；缺模板、重复模板文档/放置实例、多主表、模板名称不符、页面边界与设备属性冲突为 `manual`。内嵌推导默认输出全部行列方向候选证据（`.esch2` 模板文档 `docType=20` 主 `TABLE` 的四种行列方向候选，含页面内外/与页面边界偏差/变换后 BBox），不再因歧义硬停；脚本侧结构硬校验（页源指纹/模板唯一/放置唯一/页面内/容差 0.5mm）仍为门禁，多候选行列方向选择交给调用的大模型；`evidenceDigest` 固化页面身份/指纹/模板/放置/候选/失败原因。保存后页面源哈希因本次受控写入变化时，只有页面身份、边界、模板文档 UUID、主 TABLE 摘要与放置变换全部一致才允许在 `lineage` 中明示血缘并沿用生成时已校验的几何，不得静默沿用旧坐标。
 
@@ -93,4 +97,4 @@
 - 覆铜、孤立铜岛、散热焊盘与散热过孔。
 - Gerber、钻孔、BOM、坐标、装配图、钢网与板厂预览组成的完整制造包。
 
-自动动作只处理白名单内的审计留痕、明确属性更新（`pcb.modify_attribute`）、位号丝印避让移动和模块分区矩形创建（`sch.add_rectangle`）；受控修复模式额外允许经来源/几何/样式校验的 `sch.remove_rectangle`，仅用于删除可证明由旧版本 Skill 创建且未被修改的旧模块框；封装内建丝印的最终可读性、原始布局遗留碰撞、分区框标题位置/美学及制造预览仍须人工复核，不能以自动修改替代上述工程决策。
+自动动作只处理白名单内的审计留痕、明确属性更新（`pcb.modify_attribute`，含位号丝印碰撞避让与远离所属器件的近位归位，均只平移位号文本）、模块分区矩形创建（`sch.add_rectangle`）；物料价格/库存与最优搭配仅输出只读建议（`sch_bom_cost_stock`/`bom-quote.json`），不生成任何 BOM 写入动作；受控修复模式额外允许经来源/几何/样式校验的 `sch.remove_rectangle`，仅用于删除可证明由旧版本 Skill 创建且未被修改的旧模块框；封装内建丝印的最终可读性、原始布局遗留碰撞、分区框标题位置/美学及制造预览仍须人工复核，不能以自动修改替代上述工程决策。

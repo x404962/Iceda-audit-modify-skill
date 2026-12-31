@@ -785,10 +785,11 @@ function compareNetlists(schematicNetlist, pcbNetlist) {
   };
 }
 
-function auditSnapshot(snapshot) {
+function auditSnapshot(snapshot, options) {
   if (!snapshot || snapshot.schema !== 'jlc-eda-live/snapshot/1') {
     throw new Error('审计输入不是 jlc-eda-live/snapshot/1 快照');
   }
+  const bomQuoteData = (options && options.bomQuote) || snapshot.bomQuote || null;
   const sch = snapshot.schematic || {};
   const pcb = snapshot.pcb || {};
   const pages = sch.pages || [];
@@ -2479,6 +2480,117 @@ function auditSnapshot(snapshot) {
     metrics: silkCollisionMetrics
   }));
 
+  // 2027-01-01：位号归属可读性（与 plan.js designatorAssociationState 同口径）。
+  // 位号距所属器件本体（焊盘包围盒）超过 max(40, 字号) mil 判为远离；与另一器件更近则标记易误比对。
+  const associationBodies = planLib.buildComponentBodyMap(pcb);
+  const associationRows = [];
+  const associationThresholds = new Set();
+  for (const item of visibleDesignators) {
+    if (!item || item.Key !== 'Designator') continue;
+    const ownerId = common.text(item.ParentPrimitiveId);
+    const state = ownerId ? planLib.designatorAssociationState(item, ownerId, associationBodies) : null;
+    if (!state) continue;
+    associationThresholds.add(state.threshold);
+    associationRows.push({
+      primitiveId: common.text(item.PrimitiveId) || null,
+      designator: common.text(item.Value) || null,
+      layer: common.finite(item.Layer),
+      fontSize: common.finite(item.FontSize),
+      ownerId: state.ownerId,
+      ownerDesignator: state.ownerDesignator,
+      ownerBody: state.ownerBody,
+      box: state.frame,
+      ownerGapMil: state.gap,
+      thresholdMil: state.threshold,
+      far: state.far,
+      ambiguous: state.ambiguous,
+      nearestOtherId: state.nearestOtherId,
+      nearestOtherDesignator: state.nearestOtherDesignator,
+      nearestOtherGapMil: state.nearestOtherGap,
+      issue: state.issue,
+      reason: state.reason
+    });
+  }
+  const associationIssueRows = associationRows
+    .filter((row) => row.issue)
+    .sort((left, right) => right.ownerGapMil - left.ownerGapMil);
+  const associationFarCount = associationRows.filter((row) => row.far).length;
+  const associationAmbiguousCount = associationRows.filter((row) => row.ambiguous).length;
+  const associationMaxGap = associationRows.reduce((max, row) => Math.max(max, row.ownerGapMil), 0);
+  const associationThresholdMin = associationThresholds.size
+    ? Math.min(...associationThresholds)
+    : planLib.DESIGNATOR_ASSOCIATION_MIN_MARGIN;
+  const associationThresholdMax = associationThresholds.size ? Math.max(...associationThresholds) : associationThresholdMin;
+  const associationThresholdRule = associationThresholdMin === associationThresholdMax
+    ? `max(${planLib.DESIGNATOR_ASSOCIATION_MIN_MARGIN}, ceil(1.1×fontSize))=${associationThresholdMin} mil`
+    : `max(${planLib.DESIGNATOR_ASSOCIATION_MIN_MARGIN}, ceil(1.1×fontSize)) mil（本板 ${associationThresholdMin}~${associationThresholdMax}）`;
+  const associationUnownedCount = visibleDesignators.filter((item) => (
+    item && item.Key === 'Designator'
+    && !associationRows.some((row) => row.primitiveId === common.text(item.PrimitiveId))
+  )).length;
+  const associationStatus = visibleDesignators.length === 0
+    ? 'not_applicable'
+    : (associationBodies.size === 0
+      ? 'unknown'
+      : (associationIssueRows.length ? 'warning' : 'pass'));
+  rules.push(makeRule({
+    id: 'pcb_designator_association',
+    category: 'PCB 布局与丝印',
+    group: '11类基础规范',
+    name: '位号丝印贴近所属器件易比对',
+    actionType: '自动修改',
+    severity: 'warning',
+    status: associationStatus,
+    evidence: [
+      evidence('pcb.designators+components+pads+componentPins', `可见位号 ${visibleDesignators.length} 个，可按 ParentPrimitiveId 归属到器件本体（焊盘包围盒）的 ${associationRows.length} 个（无法归属 ${associationUnownedCount} 个）；阈值 ${associationThresholdRule}（正文高度一致才便于比对）；判定远离所属器件 ${associationFarCount} 个、比所属器件更贴近其他器件 ${associationAmbiguousCount} 个，合计需归位 ${associationIssueRows.length} 个；最大位号-器件间距 ${common.round(associationMaxGap, 2)} mil。`, {
+        visibleDesignatorCount: visibleDesignators.length,
+        ownedCount: associationRows.length,
+        unownedCount: associationUnownedCount,
+        farCount: associationFarCount,
+        ambiguousCount: associationAmbiguousCount,
+        issueCount: associationIssueRows.length,
+        maxGapMil: common.round(associationMaxGap, 2),
+        thresholdRule: associationThresholdRule,
+        thresholdMinMil: associationThresholdMin,
+        thresholdMaxMil: associationThresholdMax,
+        samples: associationIssueRows.slice(0, 60).map((row) => ({
+          primitiveId: row.primitiveId,
+          designator: row.designator,
+          ownerDesignator: row.ownerDesignator,
+          ownerGapMil: row.ownerGapMil,
+          thresholdMil: row.thresholdMil,
+          nearestOtherDesignator: row.nearestOtherDesignator,
+          nearestOtherGapMil: row.nearestOtherGapMil,
+          reason: row.reason,
+          box: row.box,
+          ownerBody: row.ownerBody
+        })),
+        sampleLimit: 60,
+        totalIssueCount: associationIssueRows.length
+      })
+    ],
+    suggestion: associationStatus === 'not_applicable'
+      ? '当前 PCB 无可比对的可见位号。'
+      : associationStatus === 'unknown'
+        ? '快照缺少组件/焊盘归属信息，无法评估位号与器件对应关系；先确认 PCB 快照完整。'
+        : associationIssueRows.length
+          ? `共 ${associationIssueRows.length} 个位号远离所属器件或更贴近其他器件（最远 ${common.round(associationMaxGap, 2)} mil）：默认 modify 计划会生成 pcb.modify_attribute 位号归位动作（在所属器件四周按贴近优先/上下优先/安全间距 ${planLib.PCB_DESIGNATOR_SAFETY} 单位搜索，不移动器件、不改铜箔走线，validatePlan 与执行前置复核同口径），实测最严重者：${associationIssueRows.slice(0, 6).map((row) => `${row.designator || row.primitiveId}(${row.ownerGapMil}mil${row.ambiguous ? `, 距${row.nearestOtherDesignator || '其他器件'}仅${row.nearestOtherGapMil}mil` : ''})`).join('、')}。只需建议不改动时用 --designator-align advise，禁用用 --designator-align off。`
+          : '全部可见位号均贴近所属器件且无更贴近其他器件的情况，便于人工比对位号与器件。',
+    metrics: {
+      visibleDesignatorCount: visibleDesignators.length,
+      ownedCount: associationRows.length,
+      unownedCount: associationUnownedCount,
+      farCount: associationFarCount,
+      ambiguousCount: associationAmbiguousCount,
+      issueCount: associationIssueRows.length,
+      maxGapMil: common.round(associationMaxGap, 2),
+      thresholdRule: associationThresholdRule,
+      thresholdMinMil: associationThresholdMin,
+      thresholdMaxMil: associationThresholdMax,
+      safetyMargin: planLib.PCB_DESIGNATOR_SAFETY
+    }
+  }));
+
   const traceLengthByLayer = new Map();
   let totalTraceLength = 0;
   const widths = [];
@@ -2969,6 +3081,144 @@ function auditSnapshot(snapshot) {
       ? '评估在散热焊盘附近增加 GND 过孔，并验证回流与焊接工艺；Skill 不自动添加散热过孔。'
         : '大面积 GND 焊盘附近已有 GND 过孔；仍需结合热仿真或实测温升确认数量。',
     metrics: { candidateCount: heatCandidates.length, insufficientCount: insufficientHeat.length }
+  }));
+
+  // 2027-01-01：物料价格/库存对比与最优搭配（只读建议；数据来自 run.js 预先采集的 bomQuote 或离线输入文件）。
+  const quoteSummary = bomQuoteData && bomQuoteData.summary ? bomQuoteData.summary : null;
+  const quoteItems = bomQuoteData && Array.isArray(bomQuoteData.items) ? bomQuoteData.items : [];
+  const quoteSource = bomQuoteData ? common.text(bomQuoteData.source) || null : null;
+  const quoteRawStatus = bomQuoteData ? common.text(bomQuoteData.status) : '';
+  let bomCostStatus = 'unknown';
+  if ((!bom || bom.ok !== true) && !quoteItems.length) {
+    bomCostStatus = bom && bom.status === 'blocked' ? 'blocked' : 'unknown';
+  } else if (bom && bom.ok === true && (!Array.isArray(bom.rows) || bom.rows.length === 0) && !quoteItems.length) {
+    bomCostStatus = 'not_applicable';
+  } else if (!bomQuoteData) {
+    bomCostStatus = 'unknown';
+  } else if (quoteRawStatus === 'disabled') {
+    bomCostStatus = 'unknown';
+  } else if (quoteRawStatus === 'not_applicable' || !quoteItems.length) {
+    bomCostStatus = 'not_applicable';
+  } else if (quoteSummary && (quoteSummary.quotedCount || 0) === 0) {
+    bomCostStatus = 'unknown';
+  } else if (quoteSummary && (
+    (quoteSummary.unknownCount || 0) > 0
+    || (quoteSummary.outOfStockCount || 0) > 0
+    || (quoteSummary.shortageCount || 0) > 0
+    || (quoteSummary.replaceCount || 0) > 0
+    || (quoteSummary.manualCount || 0) > 0
+  )) {
+    bomCostStatus = 'warning';
+  } else if (quoteSummary) {
+    bomCostStatus = 'pass';
+  }
+  const quoteRowSummary = quoteItems.map((item) => ({
+    rowNo: item.rowNo,
+    designators: item.designators,
+    quantity: item.quantity,
+    value: item.value,
+    footprint: item.footprint,
+    supplierPart: item.supplierPart,
+    quote: item.quote ? {
+      ok: item.quote.ok === true,
+      code: item.quote.code || null,
+      stock: item.quote.stock,
+      stockSufficient: item.quote.stockSufficient,
+      unitPrice: item.quote.unitPrice,
+      extendedCost: item.quote.extendedCost,
+      minBuyNumber: item.quote.minBuyNumber,
+      minOrderCost: item.quote.minOrderCost,
+      currency: item.quote.currency || 'USD',
+      source: item.quote.source || null,
+      error: item.quote.error || null
+    } : null,
+    recommendation: item.recommendation ? {
+      action: item.recommendation.action,
+      code: item.recommendation.code,
+      unitPrice: item.recommendation.unitPrice,
+      extendedCost: item.recommendation.extendedCost,
+      stock: item.recommendation.stock,
+      savingsUsd: item.recommendation.savingsUsd,
+      reasons: item.recommendation.reasons || []
+    } : null,
+    alternatives: (item.alternatives || []).slice(0, 3).map((alt) => ({
+      code: alt.code,
+      model: alt.model,
+      brand: alt.brand,
+      stock: alt.stock,
+      unitPrice: alt.unitPrice,
+      extendedCost: alt.extendedCost,
+      libraryType: alt.libraryType,
+      footprint: alt.footprint,
+      spec: alt.spec
+    }))
+  }));
+  const replaceRows = quoteRowSummary.filter((item) => item.recommendation && /^replace-/.test(item.recommendation.action));
+  const shortageRows = quoteRowSummary.filter((item) => item.quote && item.quote.ok
+    && (item.quote.stock === 0 || (item.quote.stock !== null && item.quote.stock < item.quantity)));
+  const unknownRows = quoteRowSummary.filter((item) => !item.quote || !item.quote.ok);
+  let bomCostSuggestion;
+  if (bomCostStatus === 'not_applicable') {
+    bomCostSuggestion = '当前工程未解析到 BOM 行，无法做物料价格/库存对比。';
+  } else if (bomCostStatus === 'blocked') {
+    bomCostSuggestion = 'BOM 读取被阻塞，先确认原理图/PCB BOM 可导出。';
+  } else if (bomCostStatus === 'unknown') {
+    bomCostSuggestion = '未取得有效报价/库存（查询关闭、网络不可用、BOM 缺 LCSC 料号或料号未被收录）：使用 --bom-quote online 联网查询，或用 --bom-quote-file <json> 提供离线报价/库存/替代料数据后重跑。';
+  } else if (replaceRows.length || shortageRows.length || unknownRows.length) {
+    const replaceText = replaceRows.map((item) => {
+      const rec = item.recommendation;
+      const saveNote = rec.savingsUsd > 0 ? `省 $${rec.savingsUsd}` : ((rec.reasons && rec.reasons[0]) || '库存替代');
+      return `${item.supplierPart}→${rec.code}(${saveNote})`;
+    }).join('、');
+    const shortageText = shortageRows.map((item) => {
+      const stockText = item.quote.stock === null ? '库存未知' : `库存${item.quote.stock}<需求${item.quantity}`;
+      return `${item.supplierPart}(${stockText})`;
+    }).join('、');
+    const unknownText = unknownRows.map((item) => item.supplierPart || (item.designators || []).join('/')).join('、');
+    bomCostSuggestion = `共 ${quoteRowSummary.length} 行物料：`
+      + (replaceRows.length ? `建议替换 ${replaceText}；` : '')
+      + (shortageRows.length ? `库存不足/缺货 ${shortageText}；` : '')
+      + (unknownRows.length ? `未取得报价 ${unknownText}；` : '')
+      + '请工程师核对等效替代的耐压/介质/精度/封装与装配工艺后更新 BOM；本 Skill 只读查询并给出建议，不自动改写 BOM/器件属性。';
+  } else {
+    bomCostSuggestion = '当前 BOM 全部行均有有效报价与足够库存，且未发现 ≥10% 降本的等效替代，维持现用料号即为当前最优搭配。';
+  }
+  rules.push(makeRule({
+    id: 'sch_bom_cost_stock',
+    category: '物料与生产优化',
+    group: '扩展优化',
+    name: '物料价格与库存对比及最优搭配',
+    actionType: '自动检测',
+    severity: 'warning',
+    status: bomCostStatus,
+    evidence: [
+      evidence('schematic.bom+bomQuote(LCSC/JLCPCB)', quoteSummary
+        ? `BOM 共 ${quoteSummary.rowCount} 行 / ${quoteSummary.totalQuantity} 个器件；已取得有效报价 ${quoteSummary.quotedCount} 行、未取得 ${quoteSummary.unknownCount} 行；缺货 ${quoteSummary.outOfStockCount} 行、库存不足 ${quoteSummary.shortageCount} 行；建议保持 ${quoteSummary.keepCount} 行、建议替换 ${quoteSummary.replaceCount} 行、需人工确认 ${quoteSummary.manualCount} 行。当前 BOM 估算成本 ${quoteSummary.currentTotalUsd === null ? `未取得（存在未报价行${quoteSummary.quotedCurrentSubtotalUsd === null || quoteSummary.quotedCurrentSubtotalUsd === undefined ? '' : `；已报价行小计 $${quoteSummary.quotedCurrentSubtotalUsd}→建议 $${quoteSummary.quotedRecommendedSubtotalUsd}`}）` : `$${quoteSummary.currentTotalUsd}`}，建议搭配成本 ${quoteSummary.recommendedTotalUsd === null ? '未取得' : `$${quoteSummary.recommendedTotalUsd}`}，潜在节省 $${quoteSummary.savingsUsd}（币种 ${bomQuoteData.currency || 'USD'}，数据源 ${quoteSource || '未取得'}）。`
+        : '尚未取得 BOM 报价/库存数据（可能未执行报价采集或查询被关闭）；无法给出最优搭配，先确认 --bom-quote online 或提供 --bom-quote-file。', {
+        source: quoteSource,
+        generatedAt: bomQuoteData && bomQuoteData.generatedAt || null,
+        inputFile: bomQuoteData && bomQuoteData.inputFile || null,
+        currency: bomQuoteData && bomQuoteData.currency || 'USD',
+        priceSourceNote: bomQuoteData && bomQuoteData.priceSourceNote || null,
+        warnings: bomQuoteData && Array.isArray(bomQuoteData.warnings) ? bomQuoteData.warnings : [],
+        summary: quoteSummary,
+        recommendationCount: replaceRows.length,
+        shortageCount: shortageRows.length,
+        unknownCount: unknownRows.length,
+        rows: quoteRowSummary.slice(0, 60),
+        totalRowCount: quoteRowSummary.length
+      })
+    ],
+    suggestion: bomCostSuggestion,
+    metrics: Object.assign({
+      source: quoteSource,
+      currency: bomQuoteData && bomQuoteData.currency || 'USD',
+      statusDetail: quoteRawStatus || null,
+      warningCount: bomQuoteData && Array.isArray(bomQuoteData.warnings) ? bomQuoteData.warnings.length : 0,
+      replaceCount: replaceRows.length,
+      shortageCount: shortageRows.length,
+      unknownCount: unknownRows.length
+    }, quoteSummary || {})
   }));
 
   const boardBounds = pcb.boardBounds || null;

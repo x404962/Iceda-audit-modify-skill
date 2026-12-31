@@ -145,6 +145,17 @@ const PCB_VIA_TYPES = new Set([0, 1, 2]);
 const RECTANGLE_ROTATIONS = new Set([0]);
 const PCB_DESIGNATOR_SAFETY = 12;
 const MAX_AUTOMATIC_DESIGNATOR_MOVES = 32;
+// 2027-01-01：位号归属可读性（位号距所属器件本体超过 max(40, 字号) mil 判为远离/易误比对）。
+const DESIGNATOR_ASSOCIATION_MIN_MARGIN = 40;
+const DESIGNATOR_ASSOCIATION_MAX_MARGIN = 120;
+const DESIGNATOR_ALIGN_SCHEMA = 'jlc-eda-live/designator-align/v1';
+
+function normalizeDesignatorAlignMode(value) {
+  const raw = common.text(value).toLowerCase();
+  if (raw === 'off' || raw === 'false' || raw === '0' || raw === 'no' || raw === 'disable') return 'off';
+  if (raw === 'advise' || raw === 'plan' || raw === 'suggest' || raw === 'dry-run') return 'advise';
+  return 'auto';
+}
 const SCHEMATIC_RECTANGLE_HARD_CLEARANCE = 2;
 // 2026-12-30：受控自动铺铜。层号沿用技能实时口径：1=顶层铜、2=底层铜、11=板框。
 const PCB_COPPER_LAYERS = new Set([1, 2]);
@@ -1320,9 +1331,207 @@ function designatorCollisionPriority(collision) {
   return score;
 }
 
+function componentBodyFrame(pcb, component) {
+  if (!component || typeof component !== 'object') return null;
+  const pads = common.padsOfComponent(pcb, component);
+  const boxes = pads.map((pad) => padFrame(pad)).filter(Boolean);
+  if (boxes.length) return unionBoxes(boxes);
+  const x = finiteNumber(component.X);
+  const y = finiteNumber(component.Y);
+  if (x === null || y === null) return null;
+  return pointBox(x, y, 10);
+}
+
+function boxGapBetween(left, right) {
+  if (!left || !right) return null;
+  const dx = Math.max(0, left.minX - right.maxX, right.minX - left.maxX);
+  const dy = Math.max(0, left.minY - right.maxY, right.minY - left.maxY);
+  return Math.hypot(dx, dy);
+}
+
+function designatorAssociationThreshold(item) {
+  const font = finiteNumber(item && item.FontSize);
+  const size = font === null ? 30 : font;
+  // 2027-01-01 标定：阈值 = max(40, ceil(1.1×字号)) mil、上限 120；45 号字→50mil，
+  // 紧贴连接器本体下方 45.2mil 的位号视为可接受，避免把“已贴近”误判为远离。
+  return Math.max(
+    DESIGNATOR_ASSOCIATION_MIN_MARGIN,
+    Math.min(DESIGNATOR_ASSOCIATION_MAX_MARGIN, Math.ceil(size * 1.1))
+  );
+}
+
+function buildComponentBodyMap(pcb) {
+  const map = new Map();
+  const components = Array.isArray(pcb && pcb.components) ? pcb.components : [];
+  for (const component of components) {
+    const id = common.text(component && (
+      component.PrimitiveId !== undefined ? component.PrimitiveId : component.primitiveId
+    ));
+    if (!id) continue;
+    const body = componentBodyFrame(pcb, component);
+    if (!body) continue;
+    map.set(id, {
+      id,
+      designator: common.text(component.Designator) || null,
+      body
+    });
+  }
+  return map;
+}
+
+// 位号归属可读性：位号文本框与所属器件本体（焊盘包围盒，缺焊盘时组件原点）间距超过
+// max(40, 字号) mil 视为远离；若与另一器件本体更近则标记为易误比对（closer-to-other）。
+function designatorAssociationState(item, ownerId, componentBodies) {
+  const frame = designatorFrame(item);
+  if (!frame) return null;
+  const bodyMap = componentBodies instanceof Map ? componentBodies : new Map();
+  const owner = ownerId ? bodyMap.get(ownerId) : null;
+  if (!owner || !owner.body) return null;
+  const gap = boxGapBetween(frame, owner.body);
+  if (gap === null) return null;
+  const threshold = designatorAssociationThreshold(item);
+  let nearestOther = null;
+  for (const [id, info] of bodyMap.entries()) {
+    if (id === ownerId || !info || !info.body) continue;
+    const otherGap = boxGapBetween(frame, info.body);
+    if (otherGap === null) continue;
+    if (!nearestOther || otherGap < nearestOther.gap) {
+      nearestOther = { id, designator: info.designator, gap: otherGap };
+    }
+  }
+  const far = gap > threshold + 1e-6;
+  const closerToOther = Boolean(nearestOther && nearestOther.gap + 10 < gap - 1e-6);
+  return {
+    ownerId,
+    ownerDesignator: owner.designator,
+    ownerBody: owner.body,
+    frame,
+    gap: common.round(gap, 2),
+    threshold: common.round(threshold, 2),
+    far,
+    ambiguous: closerToOther,
+    nearestOtherId: nearestOther ? nearestOther.id : null,
+    nearestOtherDesignator: nearestOther ? nearestOther.designator : null,
+    nearestOtherGap: nearestOther ? common.round(nearestOther.gap, 2) : null,
+    issue: far || closerToOther,
+    reason: far ? (closerToOther ? 'far-and-closer-to-other' : 'far-from-owner') : (closerToOther ? 'closer-to-other' : null)
+  };
+}
+
+function designatorAlignShiftList(maxShift, step) {
+  const unit = Math.max(2, finiteNumber(step) || 4);
+  const limit = Math.max(unit, Math.ceil((finiteNumber(maxShift) || 80) / unit) * unit);
+  const shifts = [0];
+  for (let value = unit; value <= limit; value += unit) {
+    shifts.push(value, -value);
+  }
+  return shifts;
+}
+
+// 2027-01-01：在所属器件本体四周寻找“贴近且不压焊盘/丝印/其他位号”的归位文本框。
+// 仅平移（dx,dy 相对于原位号文本框），保持旋转/字号/对齐不变，安全间距与 validatePlan 同口径。
+function findAssociatedDesignatorPosition(item, frame, body, obstacles, bounds, safety, threshold, otherBodies) {
+  const originalX = finiteNumber(item && item.X);
+  const originalY = finiteNumber(item && item.Y);
+  if (!frame || !body || originalX === null || originalY === null || !bounds) return null;
+  const otherBodyBoxes = (Array.isArray(otherBodies) ? otherBodies : []).filter(Boolean);
+  const margin = Math.max(0, finiteNumber(safety) || 0);
+  const limit = Math.max(margin + 4, finiteNumber(threshold) || DESIGNATOR_ASSOCIATION_MIN_MARGIN);
+  const frameCenter = boxCenter(frame);
+  const bodyCenter = boxCenter(body);
+  const boxWidth = frame.maxX - frame.minX;
+  const boxHeight = frame.maxY - frame.minY;
+  const bodyWidth = body.maxX - body.minX;
+  const bodyHeight = body.maxY - body.minY;
+  // 构图安全余量：在 validatePlan/执行端 12 单位硬间距上再加 0.05 抗浮点/三位小数舍入误差。
+  const checkMargin = margin + 0.05;
+  const gaps = [];
+  for (let gap = margin + 4; gap <= limit + 1e-6; gap += 4) gaps.push(gap);
+  if (!gaps.length) gaps.push(margin + 4);
+  const maxShift = Math.min(240, Math.max(80, Math.max(bodyWidth, boxWidth, bodyHeight, boxHeight) + 40));
+  const shifts = designatorAlignShiftList(maxShift, 4);
+  const sides = [
+    { name: 'top', penalty: 0 },
+    { name: 'bottom', penalty: 1 },
+    { name: 'right', penalty: 2 },
+    { name: 'left', penalty: 3 }
+  ];
+  const specs = [];
+  for (const gap of gaps) {
+    for (const side of sides) {
+      for (const shift of shifts) {
+        const score = side.penalty * 12 + Math.abs(shift) + (gap - margin) * 1.5;
+        specs.push({ gap, side: side.name, penalty: side.penalty, shift, score });
+      }
+    }
+  }
+  specs.sort((left, right) => (
+    left.score - right.score
+    || left.penalty - right.penalty
+    || Math.abs(left.shift) - Math.abs(right.shift)
+    || left.gap - right.gap
+    || left.side.localeCompare(right.side)
+  ));
+  for (const spec of specs) {
+    let targetCenterX = bodyCenter.x;
+    let targetCenterY = bodyCenter.y;
+    if (spec.side === 'top') {
+      targetCenterX += spec.shift;
+      targetCenterY = body.minY - spec.gap - boxHeight / 2;
+    } else if (spec.side === 'bottom') {
+      targetCenterX += spec.shift;
+      targetCenterY = body.maxY + spec.gap + boxHeight / 2;
+    } else if (spec.side === 'right') {
+      targetCenterX = body.maxX + spec.gap + boxWidth / 2;
+      targetCenterY += spec.shift;
+    } else {
+      targetCenterX = body.minX - spec.gap - boxWidth / 2;
+      targetCenterY += spec.shift;
+    }
+    let dx = targetCenterX - frameCenter.x;
+    let dy = targetCenterY - frameCenter.y;
+    // 先按计划输出的三位小数取整坐标回算位移，再校验几何，避免舍入误差压掉安全间距。
+    const roundedX = common.round(originalX + dx, 3);
+    const roundedY = common.round(originalY + dy, 3);
+    dx = roundedX - originalX;
+    dy = roundedY - originalY;
+    const candidate = translateBox(frame, dx, dy);
+    const actualGap = boxGapBetween(candidate, body);
+    if (actualGap > limit + 1e-6) continue;
+    // 归属唯一性：归位后不得比所属器件更贴近其他器件（允许 8mil 容差），
+    // 与审计 ambiguous（距其他器件近 10mil 以上）同口径，避免“移完仍易误比对”。
+    if (otherBodyBoxes.length) {
+      let nearestOtherGap = Infinity;
+      for (const otherBody of otherBodyBoxes) {
+        const otherGap = boxGapBetween(candidate, otherBody);
+        if (otherGap !== null && otherGap < nearestOtherGap) nearestOtherGap = otherGap;
+      }
+      if (nearestOtherGap + 8 < actualGap) continue;
+    }
+    if (!common.rectInside(expandBox(candidate, checkMargin), bounds)) continue;
+    if (obstacles.some((obstacle) => obstacleHit(obstacle, candidate, checkMargin))) continue;
+    return {
+      x: roundedX,
+      y: roundedY,
+      dx,
+      dy,
+      distance: Math.hypot(dx, dy),
+      frame: candidate,
+      gap: common.round(actualGap, 2),
+      side: spec.side,
+      shift: spec.shift,
+      edgeGap: spec.gap,
+      score: spec.score
+    };
+  }
+  return null;
+}
+
 function buildDesignatorActions(context) {
   const { pcb, bounds, ruleIds } = context;
+  const alignMode = normalizeDesignatorAlignMode(context.designatorAlignMode);
   const baseObstacles = silkObstacles(pcb);
+  const componentBodies = buildComponentBodyMap(pcb);
   const attributes = Array.isArray(pcb && pcb.attributes) && pcb.attributes.length
     ? pcb.attributes
     : pcb && pcb.designators || [];
@@ -1338,10 +1547,13 @@ function buildDesignatorActions(context) {
       common.text(obstacle.id) !== id
     ));
     const collision = designatorCollisionDetails(item, obstacles, bounds);
-    movable.push({ item, id, collision });
+    const ownerId = common.text(item.ParentPrimitiveId);
+    const association = ownerId ? designatorAssociationState(item, ownerId, componentBodies) : null;
+    movable.push({ item, id, collision, association, alignStatus: null, alignGapAfter: null });
   }
   movable.sort((left, right) => (
     designatorCollisionPriority(right.collision) - designatorCollisionPriority(left.collision)
+    || (right.association && right.association.gap || 0) - (left.association && left.association.gap || 0)
     || common.refKey(common.text(left.item.Value)).localeCompare(
       common.refKey(common.text(right.item.Value)),
       'en',
@@ -1349,60 +1561,179 @@ function buildDesignatorActions(context) {
     )
   ));
   const colliding = movable.filter((entry) => entry.collision.collisionCount > 0);
+  const associationEntries = movable
+    .filter((entry) => entry.collision.collisionCount === 0 && entry.association && entry.association.issue)
+    .sort((left, right) => (
+      (right.association.gap || 0) - (left.association.gap || 0)
+      || common.refKey(common.text(left.item.Value)).localeCompare(
+        common.refKey(common.text(right.item.Value)),
+        'en',
+        { numeric: true }
+      )
+    ));
+  const allAssociationEntries = movable.filter((entry) => entry.association && entry.association.issue);
   const actions = [];
   const skipped = [];
+  const maxAssociationGap = movable.reduce((max, entry) => Math.max(max, entry.association ? entry.association.gap : 0), 0);
+  const designatorAlign = {
+    schema: DESIGNATOR_ALIGN_SCHEMA,
+    mode: alignMode,
+    thresholdRule: `max(${DESIGNATOR_ASSOCIATION_MIN_MARGIN}, ceil(1.1×fontSize)) mil（上限 ${DESIGNATOR_ASSOCIATION_MAX_MARGIN}）`,
+    safetyMargin: PCB_DESIGNATOR_SAFETY,
+    visibleDesignatorCount: movable.length,
+    ownedCount: movable.filter((entry) => entry.association).length,
+    farCount: movable.filter((entry) => entry.association && entry.association.far).length,
+    ambiguousCount: movable.filter((entry) => entry.association && entry.association.ambiguous).length,
+    associationIssueCount: allAssociationEntries.length,
+    maxGapMil: common.round(maxAssociationGap, 2),
+    plannedCount: 0,
+    deferredCount: 0,
+    noPositionCount: 0,
+    candidates: []
+  };
+  const alignCommand = 'node scripts/run.js <工程.eprj3> --mode modify --designator-align auto';
   if (!bounds) {
-    if (colliding.length) {
+    if (colliding.length || associationEntries.length) {
       skipped.push({
         target: 'pcb.modify_attribute',
         reason: '基线 PCB 缺少有效板框，禁止自动移动位号。',
         evidence: {
           collidingCount: colliding.length,
-          primitiveIds: colliding.slice(0, 40).map((entry) => entry.id)
+          associationIssueCount: associationEntries.length,
+          primitiveIds: [...colliding, ...associationEntries].slice(0, 40).map((entry) => entry.id)
         }
       });
     }
-    return { actions, skipped, obstacles: baseObstacles };
+    return { actions, skipped, obstacles: baseObstacles, designatorAlign };
   }
-  const virtualObstacles = baseObstacles.map((obstacle) => Object.assign({}, obstacle));
-  let movedCount = 0;
-  for (let index = 0; index < colliding.length; index += 1) {
-    const entry = colliding[index];
-    if (movedCount >= MAX_AUTOMATIC_DESIGNATOR_MOVES) {
+  // advise 模式只输出建议与证据，不生成任何位号归位/碰撞移动动作。
+  if (alignMode === 'advise') {
+    for (const entry of movable) {
+      if (entry.association && entry.association.issue) entry.alignStatus = 'advise';
+    }
+    if (allAssociationEntries.length) {
       skipped.push({
         target: 'pcb.modify_attribute',
-        reason: `达到每次计划自动移动位号上限 ${MAX_AUTOMATIC_DESIGNATOR_MOVES}，其余碰撞位号保留供人工复核。`,
+        reason: `--designator-align advise：检测到 ${allAssociationEntries.length} 个位号远离所属器件或更贴近其他器件（阈值 ${designatorAlign.thresholdRule}），仅输出建议；启用自动近位归位：--designator-align auto。`,
         evidence: {
-          remainingCount: colliding.length - index,
-          remainingDesignators: colliding.slice(index).map((row) => ({
+          command: alignCommand,
+          thresholdRule: designatorAlign.thresholdRule,
+          safetyMargin: PCB_DESIGNATOR_SAFETY,
+          maxGapMil: designatorAlign.maxGapMil,
+          candidates: allAssociationEntries.slice(0, 60).map((entry) => ({
+            primitiveId: entry.id,
+            designator: entry.item.Value || null,
+            ownerDesignator: entry.association.ownerDesignator,
+            ownerGapMil: entry.association.gap,
+            thresholdMil: entry.association.threshold,
+            nearestOtherDesignator: entry.association.nearestOtherDesignator,
+            nearestOtherGapMil: entry.association.nearestOtherGap,
+            reason: entry.association.reason
+          }))
+        }
+      });
+    }
+    designatorAlign.candidates = buildDesignatorAlignCandidates(movable);
+    return { actions, skipped, obstacles: baseObstacles, designatorAlign };
+  }
+  const virtualObstacles = baseObstacles.map((obstacle) => Object.assign({}, obstacle));
+  if (alignMode === 'off') {
+    for (const entry of allAssociationEntries) entry.alignStatus = 'off';
+  }
+  const queue = alignMode === 'auto' ? [...colliding, ...associationEntries] : [...colliding];
+  let movedCount = 0;
+  for (let index = 0; index < queue.length; index += 1) {
+    const entry = queue[index];
+    const hasCollision = entry.collision.collisionCount > 0;
+    const canAlign = alignMode === 'auto' && entry.association && entry.association.issue;
+    if (movedCount >= MAX_AUTOMATIC_DESIGNATOR_MOVES) {
+      for (const rest of queue.slice(index)) {
+        if (rest.association && rest.association.issue) {
+          rest.alignStatus = 'deferred';
+          designatorAlign.deferredCount += 1;
+        }
+      }
+      skipped.push({
+        target: 'pcb.modify_attribute',
+        reason: `达到每次计划自动移动位号上限 ${MAX_AUTOMATIC_DESIGNATOR_MOVES}，其余碰撞/远离位号保留供下一轮或人工复核。`,
+        evidence: {
+          remainingCount: queue.length - index,
+          remainingDesignators: queue.slice(index).map((row) => ({
             primitiveId: row.id,
             designator: row.item.Value || null,
-            collisionCount: row.collision.collisionCount
+            collisionCount: row.collision.collisionCount,
+            ownerGapMil: row.association ? row.association.gap : null,
+            issue: row.association ? row.association.reason : null
           }))
         }
       });
       break;
     }
-    const maxMoveDistance = designatorMaxMoveDistance(entry.collision.frame);
-    const offsets = candidateOffsets(bounds, 4, maxMoveDistance);
-    // 只保留可能影响搜索区域的障碍，避免整板障碍反复参与候选判定。
-    const searchArea = expandBox(entry.collision.frame, maxMoveDistance + PCB_DESIGNATOR_SAFETY + 4);
-    const otherObstacles = virtualObstacles.filter((obstacle) => (
-      common.text(obstacle.id) !== entry.id
-      && obstacle.box
-      && common.rectIntersects(searchArea, obstacle.box)
-    ));
-    const position = findSafeDesignatorPosition(
-      entry.item,
-      otherObstacles,
-      bounds,
-      PCB_DESIGNATOR_SAFETY,
-      offsets
-    );
+    let position = null;
+    let strategyKind = null;
+    if (canAlign) {
+      const body = entry.association.ownerBody;
+      const bodyWidth = body.maxX - body.minX;
+      const bodyHeight = body.maxY - body.minY;
+      const searchArea = expandBox(body, Math.max(320, bodyWidth + 240, bodyHeight + 240));
+      const otherObstacles = virtualObstacles.filter((obstacle) => (
+        common.text(obstacle.id) !== entry.id
+        && obstacle.box
+        && common.rectIntersects(searchArea, obstacle.box)
+      ));
+      const otherBodies = [];
+      for (const [componentId, info] of componentBodies.entries()) {
+        if (componentId === entry.association.ownerId) continue;
+        if (info && info.body) otherBodies.push(info.body);
+      }
+      const aligned = findAssociatedDesignatorPosition(
+        entry.item,
+        entry.collision.frame || entry.association.frame,
+        body,
+        otherObstacles,
+        bounds,
+        PCB_DESIGNATOR_SAFETY,
+        entry.association.threshold,
+        otherBodies
+      );
+      if (aligned) {
+        position = aligned;
+        strategyKind = hasCollision ? 'association+collision' : 'association';
+      }
+    }
+    if (!position && hasCollision) {
+      const maxMoveDistance = designatorMaxMoveDistance(entry.collision.frame);
+      const offsets = candidateOffsets(bounds, 4, maxMoveDistance);
+      // 只保留可能影响搜索区域的障碍，避免整板障碍反复参与候选判定。
+      const searchArea = expandBox(entry.collision.frame, maxMoveDistance + PCB_DESIGNATOR_SAFETY + 4);
+      const otherObstacles = virtualObstacles.filter((obstacle) => (
+        common.text(obstacle.id) !== entry.id
+        && obstacle.box
+        && common.rectIntersects(searchArea, obstacle.box)
+      ));
+      const escaped = findSafeDesignatorPosition(
+        entry.item,
+        otherObstacles,
+        bounds,
+        PCB_DESIGNATOR_SAFETY,
+        offsets
+      );
+      if (escaped) {
+        position = Object.assign({}, escaped, { gap: null, side: null, shift: null });
+        strategyKind = 'collision-escape';
+      }
+    }
     if (!position) {
+      const associationOnly = !hasCollision && entry.association && entry.association.issue;
+      if (associationOnly) {
+        entry.alignStatus = 'no-position';
+        designatorAlign.noPositionCount += 1;
+      }
       skipped.push({
         target: 'pcb.modify_attribute',
-        reason: '所属器件附近未找到满足安全间距的位号候选位置，未自动移动，保留供人工调整。',
+        reason: associationOnly
+          ? '所属器件周边未找到既贴近器件又满足安全间距的位号候选位置，未自动归位，保留供人工调整。'
+          : '所属器件附近未找到满足安全间距的位号候选位置，未自动移动，保留供人工调整。',
         evidence: {
           primitiveId: entry.id,
           designator: entry.item.Value || null,
@@ -1411,10 +1742,18 @@ function buildDesignatorActions(context) {
           bbox: entry.collision.frame,
           collisionCount: entry.collision.collisionCount,
           collisions: entry.collision.collisions.slice(0, 12),
+          ownership: entry.association ? {
+            ownerDesignator: entry.association.ownerDesignator,
+            ownerGapMil: entry.association.gap,
+            thresholdMil: entry.association.threshold,
+            nearestOtherDesignator: entry.association.nearestOtherDesignator,
+            nearestOtherGapMil: entry.association.nearestOtherGap,
+            reason: entry.association.reason
+          } : null,
           safetyMargin: PCB_DESIGNATOR_SAFETY,
-          maxMoveDistance,
+          maxMoveDistance: hasCollision ? designatorMaxMoveDistance(entry.collision.frame) : undefined,
           layoutStatus: 'skipped',
-          issueType: 'designator-no-local-position',
+          issueType: associationOnly ? 'designator-association-no-position' : 'designator-no-local-position',
           requiresManualAction: true
         }
       });
@@ -1427,13 +1766,34 @@ function buildDesignatorActions(context) {
       });
     }
     movedCount += 1;
+    if (entry.association && entry.association.issue) entry.alignStatus = 'planned';
+    if (strategyKind === 'association' || strategyKind === 'association+collision') {
+      entry.alignGapAfter = position.gap;
+      designatorAlign.plannedCount += 1;
+    }
+    const maxMoveDistance = hasCollision ? designatorMaxMoveDistance(entry.collision.frame) : null;
+    const associationEvidence = entry.association ? {
+      ownerId: entry.association.ownerId,
+      ownerDesignator: entry.association.ownerDesignator,
+      ownerBody: entry.association.ownerBody,
+      ownerGapBeforeMil: entry.association.gap,
+      ownerGapAfterMil: position.gap === null ? null : position.gap,
+      thresholdMil: entry.association.threshold,
+      nearestOtherDesignator: entry.association.nearestOtherDesignator,
+      nearestOtherGapMil: entry.association.nearestOtherGap,
+      reasonBefore: entry.association.reason,
+      placementGapMil: position.gap === null ? null : position.gap,
+      placementSide: position.side || null,
+      placementShiftMil: position.shift === null || position.shift === undefined ? null : position.shift
+    } : null;
     actions.push({
       type: 'pcb.modify_attribute',
       target: {
         primitiveId: entry.id,
         designator: common.text(entry.item.Value) || null,
         layer: entry.item.Layer,
-        autoDesignator: true
+        autoDesignator: true,
+        autoDesignatorAlign: strategyKind === 'association' || strategyKind === 'association+collision'
       },
       params: {
         primitiveId: entry.id,
@@ -1453,14 +1813,39 @@ function buildDesignatorActions(context) {
         safetyMargin: PCB_DESIGNATOR_SAFETY,
         collisionCount: entry.collision.collisionCount,
         collisions: entry.collision.collisions.slice(0, 12),
-        strategy: '仅对焊盘/其他丝印/开窗过孔/板边等真实丝印碰撞，在所属器件附近以 4 单位步长、按最小位移由近到远搜索候选位置；普通盖油走线与盖油过孔不作为障碍，搜索半径受 maxMoveDistance 限制。'
+        alignStrategy: strategyKind,
+        association: associationEvidence,
+        strategy: strategyKind === 'collision-escape'
+          ? '仅对焊盘/其他丝印/开窗过孔/板边等真实丝印碰撞，在所属器件附近以 4 单位步长、按最小位移由近到远搜索候选位置；普通盖油走线与盖油过孔不作为障碍，搜索半径受 maxMoveDistance 限制。'
+          : '位号归属可读性归位：以所属器件焊盘本体为基准，在上下左右四周按“贴近优先、居中优先、上/下优先于左/右”的顺序搜索满足安全间距且不压焊盘/封装内建丝印/其他位号/板边的位置，仅平移位号文本（保持旋转、字号、对齐与器件本体不动）。'
       },
-      reason: `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；保持旋转不变，在最大位移 ${maxMoveDistance} 内平移至至少 ${PCB_DESIGNATOR_SAFETY} 单位安全间距的位置。`,
-      sourceRuleIds: ruleIds.filter((id) => id === 'pcb_silk_no_overlap'),
-      expectedChange: `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 平移至 (${position.x}, ${position.y})。`
+      reason: strategyKind === 'collision-escape'
+        ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；保持旋转不变，在最大位移 ${maxMoveDistance} 内平移至至少 ${PCB_DESIGNATOR_SAFETY} 单位安全间距的位置。`
+        : `${hasCollision ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；` : ''}位号 ${entry.item.Value || entry.id} 距所属器件 ${entry.association.ownerDesignator || entry.association.ownerId} 本体 ${entry.association.gap} mil（阈值 ${entry.association.threshold} mil${entry.association.closerToOther ? `，且距 ${entry.association.nearestOtherDesignator || '其他器件'} 仅 ${entry.association.nearestOtherGap} mil，易误比对` : ''}）；平移至所属器件${position.side === 'top' ? '上方' : position.side === 'bottom' ? '下方' : position.side === 'left' ? '左侧' : '右侧'} ${position.gap} mil 处并保持 ${PCB_DESIGNATOR_SAFETY} 单位安全间距。`,
+      sourceRuleIds: ruleIds.filter((id) => id === 'pcb_silk_no_overlap' || id === 'pcb_designator_association'),
+      expectedChange: `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 平移至 (${position.x}, ${position.y})${strategyKind === 'collision-escape' ? '' : `，使其紧邻所属器件 ${entry.association.ownerDesignator || entry.association.ownerId}（间距 ${entry.association.gap}→${position.gap} mil）`}；不修改器件、焊盘、走线与铜皮。`
     });
   }
-  return { actions, skipped, obstacles: virtualObstacles };
+  designatorAlign.candidates = buildDesignatorAlignCandidates(movable);
+  return { actions, skipped, obstacles: virtualObstacles, designatorAlign };
+}
+
+function buildDesignatorAlignCandidates(movable) {
+  return (movable || [])
+    .filter((entry) => entry.association && entry.association.issue)
+    .map((entry) => ({
+      primitiveId: entry.id,
+      designator: entry.item.Value || null,
+      ownerDesignator: entry.association.ownerDesignator,
+      ownerGapMil: entry.association.gap,
+      thresholdMil: entry.association.threshold,
+      nearestOtherDesignator: entry.association.nearestOtherDesignator,
+      nearestOtherGapMil: entry.association.nearestOtherGap,
+      reason: entry.association.reason,
+      status: entry.alignStatus || 'none',
+      gapAfterMil: entry.alignGapAfter === null || entry.alignGapAfter === undefined ? null : entry.alignGapAfter
+    }))
+    .sort((left, right) => (right.ownerGapMil || 0) - (left.ownerGapMil || 0));
 }
 
 function titleObstacleConflict(obstacle, candidate, clearance) {
@@ -4759,6 +5144,7 @@ function buildPlan(options) {
     || id === 'sch_title_info'
     || id === 'sch_modular_zone'
     || id === 'pcb_silk_no_overlap'
+    || id === 'pcb_designator_association'
   ));
   const actions = [];
   const skipped = [];
@@ -4826,7 +5212,8 @@ function buildPlan(options) {
     audit,
     pcb,
     bounds: pcb && pcb.boardBounds,
-    ruleIds
+    ruleIds,
+    designatorAlignMode: o.designatorAlignMode
   });
   actions.push(...designators.actions);
   skipped.push(...designators.skipped);
@@ -4917,10 +5304,11 @@ function buildPlan(options) {
       repairExistingFrames,
       trustedFrameCount: trustedFrames.length,
       baselineSummary: audit.summary || null,
-      policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号（最多 32 个），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
+      policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号并把远离所属器件的位号就近归位（仅平移位号文本，最多 32 个；--designator-align auto|advise|off），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
     },
     moduleLayout: rectangleResult.moduleLayout || [],
     copperPourAdvice: copperPour.advice,
+    designatorAlign: designators.designatorAlign || null,
     actions,
     skipped,
     manualItems,
@@ -6150,6 +6538,15 @@ module.exports = {
   ALLOWED_PARAM_FIELDS,
   PCB_DESIGNATOR_SAFETY,
   MAX_AUTOMATIC_DESIGNATOR_MOVES,
+  DESIGNATOR_ASSOCIATION_MIN_MARGIN,
+  DESIGNATOR_ASSOCIATION_MAX_MARGIN,
+  DESIGNATOR_ALIGN_SCHEMA,
+  normalizeDesignatorAlignMode,
+  componentBodyFrame,
+  boxGapBetween,
+  designatorAssociationThreshold,
+  buildComponentBodyMap,
+  designatorAssociationState,
   estimateTextWidth,
   rectangleFrame,
   geometryFrame,

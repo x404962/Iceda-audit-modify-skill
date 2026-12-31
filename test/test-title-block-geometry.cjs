@@ -1388,6 +1388,395 @@ test('报告渲染：铺铜建议模式输出判断证据与启用命令；动�
   assert.ok(mdAction.includes('pcb_PrimitivePour.create'));
 });
 
+// ---------- 2027-01-01：位号丝印归属可读性 + BOM 物料价格/库存最优搭配 ----------
+
+function designatorSnapshot(options) {
+  const o = options || {};
+  const snapshot = minimalSchSnapshot();
+  const c1 = {
+    PrimitiveId: 'comp-c1', Designator: 'C1', X: 500, Y: 500, Rotation: 0, Layer: 1
+  };
+  const r1 = {
+    PrimitiveId: 'comp-r1', Designator: 'R1', X: 920, Y: 900, Rotation: 0, Layer: 1
+  };
+  const attributes = [
+    {
+      PrimitiveId: 'attr-c1', Key: 'Designator', Value: 'C1', ParentPrimitiveId: 'comp-c1',
+      Layer: 3, KeyVisible: true, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+      FontSize: 45, LineWidth: 6, AlignMode: 1, InfoAlignMode: 1, X: 830, Y: 1040, Rotation: 0,
+      Reverse: false, Expansion: 0, Mirror: false, BBox: { minX: 830, minY: 1040, maxX: 880, maxY: 1085 }
+    },
+    {
+      PrimitiveId: 'attr-r1', Key: 'Designator', Value: 'R1', ParentPrimitiveId: 'comp-r1',
+      Layer: 3, KeyVisible: true, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+      FontSize: 45, LineWidth: 6, AlignMode: 1, InfoAlignMode: 1, X: 900, Y: 930, Rotation: 0,
+      Reverse: false, Expansion: 0, Mirror: false, BBox: { minX: 900, minY: 930, maxX: 945, maxY: 975 }
+    }
+  ];
+  snapshot.pcb = Object.assign({
+    boardBounds: { minX: 0, minY: 0, maxX: 2200, maxY: 1300, width: 2200, height: 1300 },
+    components: [c1, r1],
+    componentPins: {
+      'comp-c1': [
+        { ParentComponentPrimitiveId: 'comp-c1', PrimitiveId: 'pad-c1-1' },
+        { ParentComponentPrimitiveId: 'comp-c1', PrimitiveId: 'pad-c1-2' }
+      ],
+      'comp-r1': [
+        { ParentComponentPrimitiveId: 'comp-r1', PrimitiveId: 'pad-r1-1' },
+        { ParentComponentPrimitiveId: 'comp-r1', PrimitiveId: 'pad-r1-2' }
+      ]
+    },
+    pads: [
+      { PrimitiveId: 'pad-c1-1', X: 480, Y: 500, Pad: ['R', 30, 30, 0, 0] },
+      { PrimitiveId: 'pad-c1-2', X: 520, Y: 500, Pad: ['R', 30, 30, 0, 0] },
+      { PrimitiveId: 'pad-r1-1', X: 900, Y: 900, Pad: ['R', 30, 30, 0, 0] },
+      { PrimitiveId: 'pad-r1-2', X: 940, Y: 900, Pad: ['R', 30, 30, 0, 0] }
+    ],
+    attributes,
+    designators: attributes,
+    pours: [], poured: [], fills: [], regions: [], vias: [], lines: [], polylines: [], nets: []
+  }, o.pcb || {});
+  return snapshot;
+}
+
+test('位号归属：远离所属器件/更贴近其他器件的位号生成近位归位动作，validatePlan 零错误；advise/off 不发动作', () => {
+  const planLib = require('../scripts/plan.js');
+  const snapshot = designatorSnapshot();
+  const built = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_silk_no_overlap', 'pcb_designator_association'], designatorAlignMode: 'auto'
+  });
+  assert.strictEqual(built.actions.length, 1, '仅属性名 C1 远离所属器件，应生成 1 个归位动作');
+  assert.strictEqual(built.actions[0].type, 'pcb.modify_attribute');
+  assert.strictEqual(built.actions[0].target.primitiveId, 'attr-c1');
+  assert.strictEqual(built.actions[0].target.autoDesignatorAlign, true);
+  assert.ok(/association/.test(built.actions[0].placement.alignStrategy));
+  const association = built.actions[0].placement.association;
+  assert.ok(association.ownerGapBeforeMil > 400, '归位前应远超阈值');
+  assert.ok(association.ownerGapAfterMil <= association.thresholdMil, '归位后间距必须回到阈值内');
+  assert.ok(['top', 'bottom', 'left', 'right'].includes(association.placementSide));
+  assert.strictEqual(built.designatorAlign.mode, 'auto');
+  assert.strictEqual(built.designatorAlign.plannedCount, 1);
+  assert.strictEqual(built.designatorAlign.farCount, 1);
+  assert.strictEqual(built.designatorAlign.ambiguousCount, 1, 'C1 位号也更贴近 R1，应标记易误比对');
+
+  const plan = {
+    schema: planLib.PLAN_SCHEMA,
+    meta: { projectId: 'pid-test-1' },
+    actions: [Object.assign({}, built.actions[0], { id: 'ACT-001' })]
+  };
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, [], '位号归位动作必须通过 validatePlan: ' + errors.join('；'));
+
+  const advice = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_designator_association'], designatorAlignMode: 'advise'
+  });
+  assert.strictEqual(advice.actions.length, 0, 'advise 模式不得生成动作');
+  assert.ok(advice.skipped.some((item) => /--designator-align advise/.test(item.reason || '') && /--designator-align auto/.test(item.reason || '')));
+  assert.strictEqual(advice.designatorAlign.mode, 'advise');
+
+  const off = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_designator_association'], designatorAlignMode: 'off'
+  });
+  assert.strictEqual(off.actions.length, 0, 'off 模式不得生成动作');
+  assert.strictEqual(off.skipped.filter((item) => /位号|designator/.test(item.reason || '')).length, 0, 'off 模式不得生成 no-position 噪声');
+  assert.strictEqual(off.designatorAlign.noPositionCount, 0);
+});
+
+test('位号归属：真实 555 快照审计告警且自动归位计划通过 validatePlan（本机产物守卫）', () => {
+  const planLib = require('../scripts/plan.js');
+  const auditLib = require('../scripts/audit.js');
+  const snapshotFile = path.join(USER_RUN_DIR, 'before-snapshot.json');
+  if (!localArtifactAvailable(snapshotFile)) return;
+  const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  const audit = auditLib.auditSnapshot(snapshot);
+  assert.strictEqual(audit.rules.length, 40, '新增两条规则后应为 40 条规则');
+  const rule = audit.rules.find((item) => item.id === 'pcb_designator_association');
+  assert.ok(rule, '缺少 pcb_designator_association 规则');
+  assert.strictEqual(rule.status, 'warning');
+  assert.ok(rule.metrics.farCount >= 1 && rule.metrics.issueCount >= 1);
+  assert.ok(rule.metrics.maxGapMil > 200, '真实工程应存在 >200mil 的远距位号');
+  const plan = planLib.buildPlan({ snapshot, audit, designatorAlignMode: 'auto' });
+  const alignActions = plan.actions.filter((action) => action.type === 'pcb.modify_attribute'
+    && action.target && action.target.autoDesignatorAlign === true);
+  assert.ok(alignActions.length >= 1, '真实快照应生成位号归位动作');
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, [], '真实快照位号归位计划必须零错误: ' + errors.slice(0, 3).join('；'));
+  for (const action of alignActions) {
+    const assoc = action.placement && action.placement.association;
+    assert.ok(assoc && assoc.ownerGapAfterMil <= assoc.thresholdMil, `位号 ${action.target.designator} 归位后应在阈值内`);
+  }
+  // 归位后的位号框两两不相交（避免新造重叠）。
+  const boxes = alignActions.map((action) => action.placement.actualFrame);
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      assert.ok(!rectsOverlap(boxes[i], boxes[j]), '归位后的位号不得彼此重叠');
+    }
+  }
+  // 应用归位动作到快照副本后重跑审计：位号归属应全部通过（不新增远离/易误比对）。
+  const mutated = JSON.parse(JSON.stringify(snapshot));
+  for (const action of alignActions) {
+    const id = action.target.primitiveId;
+    for (const collection of [mutated.pcb.attributes || [], mutated.pcb.designators || []]) {
+      for (const attr of collection) {
+        if (String(attr.PrimitiveId) !== String(id)) continue;
+        const dx = action.params.x - Number(attr.X);
+        const dy = action.params.y - Number(attr.Y);
+        attr.X = action.params.x;
+        attr.Y = action.params.y;
+        if (attr.BBox) {
+          attr.BBox = Object.assign({}, attr.BBox, {
+            minX: attr.BBox.minX + dx, maxX: attr.BBox.maxX + dx,
+            minY: attr.BBox.minY + dy, maxY: attr.BBox.maxY + dy
+          });
+        }
+      }
+    }
+  }
+  const afterRule = auditLib.auditSnapshot(mutated).rules.find((item) => item.id === 'pcb_designator_association');
+  assert.strictEqual(afterRule.status, 'pass', `归位后位号归属应通过，实际 ${afterRule.status}`);
+  assert.strictEqual(afterRule.metrics.issueCount, 0);
+  const advice = planLib.buildPlan({ snapshot, audit, designatorAlignMode: 'advise' });
+  assert.strictEqual(advice.actions.filter((action) => action.type === 'pcb.modify_attribute' && action.target && action.target.autoDesignatorAlign).length, 0, 'advise 模式不生成位号归位动作');
+});
+
+function rectsOverlap(left, right) {
+  return left.minX < right.maxX - 1e-6 && right.minX < left.maxX - 1e-6
+    && left.minY < right.maxY - 1e-6 && right.minY < left.maxY - 1e-6;
+}
+
+test('BOM 选型纯函数：规格/封装解析、阶梯价、等效替代过滤（耐压/介质/精度/封装）、最优搭配推荐', () => {
+  const bomLib = require('../scripts/bom-quote.js');
+  assert.strictEqual(bomLib.normalizeBomQuoteMode('auto'), 'online');
+  assert.strictEqual(bomLib.normalizeBomQuoteMode('file'), 'file');
+  assert.strictEqual(bomLib.normalizeBomQuoteMode('0'), 'off');
+  assert.strictEqual(bomLib.normalizeLcscCode('c1713'), 'C1713');
+  assert.strictEqual(bomLib.normalizeLcscCode('ABC'), null);
+
+  const snapshot = minimalSchSnapshot();
+  snapshot.schematic.bom = {
+    ok: true,
+    rows: [
+      { 'No.': '1', Comment: '10uF', Designator: 'C1, C2', Quantity: 5, Footprint: 'C0805', 'Supplier Part': 'C1713', 'Manufacturer Part': 'CL21A106KPFNNNE' },
+      { 'No.': '2', Comment: '100kΩ', Designator: 'R1', Quantity: 2, Footprint: 'R0603', 'Supplier Part': 'C25803', 'Manufacturer Part': '0603WAF1002T5E' }
+    ]
+  };
+  const items = bomLib.parseBomItems(snapshot);
+  assert.strictEqual(items.length, 2);
+  assert.deepStrictEqual(items[0].designators, ['C1', 'C2']);
+  assert.strictEqual(items[0].quantity, 5);
+  assert.strictEqual(items[0].lcscCode, 'C1713');
+
+  const ladders = [{ minQty: 1, price: 0.02 }, { minQty: 100, price: 0.01 }, { minQty: 500, price: 0.005 }];
+  assert.strictEqual(bomLib.effectiveUnitPrice(ladders, 5), 0.02);
+  assert.strictEqual(bomLib.effectiveUnitPrice(ladders, 100), 0.01);
+  assert.strictEqual(bomLib.effectiveUnitPrice(ladders, 999), 0.005);
+  assert.strictEqual(bomLib.effectiveUnitPrice([], 1), null);
+
+  const capItem = items[0];
+  const capQuote = {
+    ok: true, code: 'C1713', stock: 5000, priceLadders: [{ minQty: 1, price: 0.02 }],
+    description: 'CAP CER 10uF 16V X5R 0805', footprint: '0805', productModel: 'CL21A106KPFNNNE'
+  };
+  const alts = bomLib.evaluateAlternatives(capItem, capQuote, [
+    { code: 'C100', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.01 }], componentSpecificationEn: '0805', describe: '10uF 16V X5R ±10% 0805', componentModelEn: 'ALT-100', source: 'test' },
+    { code: 'C101', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.005 }], componentSpecificationEn: '0805', describe: '10uF 10V X5R ±10% 0805', componentModelEn: 'ALT-101' },
+    { code: 'C102', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.005 }], componentSpecificationEn: '0805', describe: '10uF 16V Y5V ±10% 0805', componentModelEn: 'ALT-102' },
+    { code: 'C103', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.005 }], componentSpecificationEn: '0603', describe: '10uF 16V X5R ±10% 0603', componentModelEn: 'ALT-103' },
+    { code: 'C104', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.005 }], componentSpecificationEn: '0805', describe: '10uF 25V X5R ±10% 0805', componentModelEn: 'ALT-104' },
+    { code: 'C105', stock: 0, componentPrices: [{ startNumber: 1, productPrice: 0.001 }], componentSpecificationEn: '0805', describe: '10uF 16V X5R ±10% 0805', componentModelEn: 'ALT-105' }
+  ]);
+  const altCodes = alts.map((alt) => alt.code);
+  assert.ok(altCodes.includes('C100'), '同规格同封装同耐压同介质应列为等效替代');
+  assert.ok(altCodes.includes('C104'), '更高耐压同介质应列为等效替代');
+  assert.ok(!altCodes.includes('C101'), '耐压不足必须剔除');
+  assert.ok(!altCodes.includes('C102'), '介质不一致必须剔除');
+  assert.ok(!altCodes.includes('C103'), '封装不一致必须剔除');
+  assert.ok(!altCodes.includes('C105'), '无库存必须剔除');
+  assert.strictEqual(alts[0].code, 'C104', '同库充足时按成本升序（C104 最低价）');
+  assert.strictEqual(alts[0].extendedCost, 5 * 0.005);
+
+  const quoteRow = { current: capQuote, alternatives: [
+    { code: 'C104', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.005 }], componentSpecificationEn: '0805', describe: '10uF 25V X5R ±10% 0805', componentModelEn: 'ALT-104' },
+    { code: 'C200', stock: 9000, componentPrices: [{ startNumber: 1, productPrice: 0.015 }], componentSpecificationEn: '0805', describe: '10uF 25V X5R ±10% 0805', componentModelEn: 'ALT-200' }
+  ] };
+  const cheaper = bomLib.optimizeBom([capItem], [quoteRow]);
+  assert.strictEqual(cheaper.items[0].recommendation.action, 'replace-cheaper');
+  assert.strictEqual(cheaper.items[0].recommendation.code, 'C104');
+  assert.strictEqual(cheaper.summary.savingsUsd, 0.075);
+  assert.strictEqual(cheaper.summary.currentTotalUsd, 0.1);
+  assert.strictEqual(cheaper.summary.recommendedTotalUsd, 0.025);
+
+  const lowStock = bomLib.optimizeBom([Object.assign({}, capItem, { quantity: 6000, designators: ['C1', 'C2'] })], [quoteRow]);
+  assert.strictEqual(lowStock.items[0].recommendation.action, 'replace-stock', '现用库存不足且替代库存充足 → replace-stock');
+  assert.strictEqual(lowStock.items[0].recommendation.code, 'C200', '库存不足应按“库存充足优先”选 C200（C104 库存 1000 不足 6000）');
+
+  const manual = bomLib.optimizeBom([Object.assign({}, capItem, { supplierPart: 'C9900000001', lcscCode: 'C9900000001' })], [{ current: { ok: false, code: 'C9900000001', error: '未收录' }, alternatives: [] }]);
+  assert.strictEqual(manual.items[0].recommendation.action, 'manual');
+
+  const keep = bomLib.optimizeBom([capItem], [{ current: capQuote, alternatives: [
+    { code: 'C100', stock: 1000, componentPrices: [{ startNumber: 1, productPrice: 0.019 }], componentSpecificationEn: '0805', describe: '10uF 16V X5R ±10% 0805', componentModelEn: 'ALT-100' }
+  ] }]);
+  assert.strictEqual(keep.items[0].recommendation.action, 'keep', '不到 10% 降本阈值应保持现用料号');
+
+  // 离线输入文件解析（schema 校验 + 按料号索引）。
+  const tmpFile = path.join(os.tmpdir(), `jlc-bom-quote-test-${process.pid}.json`);
+  fs.writeFileSync(tmpFile, JSON.stringify({
+    schema: bomLib.BOM_QUOTE_INPUT_SCHEMA,
+    currency: 'USD',
+    rows: [
+      { supplierPart: 'C1713', stock: 5000, priceLadders: [{ minQty: 1, price: 0.02 }], description: 'CAP CER 10uF 16V X5R 0805', footprint: '0805', alternatives: [] },
+      { supplierPart: 'C25803', stock: 100, priceLadders: [{ minQty: 1, price: 0.001 }], description: 'RES 100kΩ 1% 0603', footprint: '0603', alternatives: [] }
+    ]
+  }, null, 2));
+  try {
+    const loaded = bomLib.readInputFile(tmpFile);
+    assert.strictEqual(loaded.rows.length, 2);
+    const map = bomLib.fileQuotesByCode(loaded.rows);
+    assert.ok(map.has('C1713') && map.has('C25803'));
+    assert.strictEqual(map.get('C1713').current.stock, 5000);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+});
+
+test('BOM 审计规则：合成快照 + 报价证据生成 sch_bom_cost_stock（warning/pass/unknown/not_applicable）并计入 40 条规则', () => {
+  const auditLib = require('../scripts/audit.js');
+  const snapshot = designatorSnapshot();
+  snapshot.schematic.bom = {
+    ok: true,
+    rowCount: 2,
+    rows: [
+      { 'No.': '1', Comment: '10uF', Designator: 'C1', Quantity: 5, Footprint: 'C0805', 'Supplier Part': 'C1713', 'Manufacturer Part': 'CL21A106KPFNNNE' },
+      { 'No.': '2', Comment: '100kΩ', Designator: 'R1', Quantity: 2, Footprint: 'R0603', 'Supplier Part': 'C25803', 'Manufacturer Part': '0603WAF1002T5E' }
+    ]
+  };
+  const qty = { rowCount: 2, totalQuantity: 7 };
+  const warningQuote = {
+    schema: 'jlc-eda-live/bom-quote/v1',
+    source: 'file', generatedAt: '2027-01-01T00:00:00.000Z', currency: 'USD', status: 'ok',
+    priceSourceNote: '测试报价', warnings: [],
+    summary: Object.assign({}, qty, {
+      quotedCount: 1, unknownCount: 1, outOfStockCount: 0, shortageCount: 0,
+      keepCount: 0, replaceCount: 1, manualCount: 1,
+      currentTotalUsd: null, recommendedTotalUsd: null, quotedCurrentSubtotalUsd: 0.1,
+      quotedRecommendedSubtotalUsd: 0.025, savingsUsd: 0
+    }),
+    items: [
+      {
+        rowNo: '1', designators: ['C1'], quantity: 5, value: '10uF', footprint: 'C0805', supplierPart: 'C1713',
+        quote: { ok: true, code: 'C1713', stock: 5000, stockSufficient: true, unitPrice: 0.02, extendedCost: 0.1, currency: 'USD', source: 'lcsc-detail' },
+        alternatives: [{ code: 'C104', model: 'ALT-104', brand: 'TEST', stock: 1000, unitPrice: 0.005, extendedCost: 0.025, footprint: '0805', libraryType: 'base' }],
+        recommendation: { action: 'replace-cheaper', code: 'C104', unitPrice: 0.005, extendedCost: 0.025, stock: 1000, savingsUsd: 0.075, reasons: ['等效替代 C104 可省 0.075 USD'] }
+      },
+      {
+        rowNo: '2', designators: ['R1'], quantity: 2, value: '100kΩ', footprint: 'R0603', supplierPart: 'C25803',
+        quote: { ok: false, code: 'C25803', error: '测试未收录' },
+        alternatives: [],
+        recommendation: { action: 'manual', code: 'C25803', reasons: ['未取得报价'] }
+      }
+    ]
+  };
+  const warningAudit = auditLib.auditSnapshot(snapshot, { bomQuote: warningQuote });
+  assert.strictEqual(warningAudit.rules.length, 40);
+  const costRule = warningAudit.rules.find((rule) => rule.id === 'sch_bom_cost_stock');
+  assert.ok(costRule, '缺少 sch_bom_cost_stock 规则');
+  assert.strictEqual(costRule.status, 'warning');
+  assert.strictEqual(costRule.category, '物料与生产优化');
+  assert.strictEqual(costRule.group, '扩展优化');
+  assert.ok(costRule.suggestion.includes('C104'), '建议应列出替换料号');
+  assert.ok(costRule.suggestion.includes('不自动改写 BOM'), '必须声明只读建议口径');
+  assert.strictEqual(costRule.metrics.replaceCount, 1);
+  assert.strictEqual(costRule.metrics.unknownCount, 1);
+
+  const passQuote = JSON.parse(JSON.stringify(warningQuote));
+  passQuote.summary.quotedCount = 2;
+  passQuote.summary.unknownCount = 0;
+  passQuote.summary.replaceCount = 0;
+  passQuote.summary.keepCount = 2;
+  passQuote.summary.manualCount = 0;
+  passQuote.summary.currentTotalUsd = 0.1;
+  passQuote.summary.recommendedTotalUsd = 0.1;
+  passQuote.items = [warningQuote.items[0]];
+  passQuote.items[0].recommendation = { action: 'keep', code: 'C1713', unitPrice: 0.02, extendedCost: 0.1, stock: 5000, savingsUsd: 0, reasons: ['有库存'] };
+  passQuote.items.push({
+    rowNo: '2', designators: ['R1'], quantity: 2, value: '100kΩ', footprint: 'R0603', supplierPart: 'C25803',
+    quote: { ok: true, code: 'C25803', stock: 100, stockSufficient: true, unitPrice: 0, extendedCost: 0, currency: 'USD' },
+    alternatives: [],
+    recommendation: { action: 'keep', code: 'C25803', unitPrice: 0, extendedCost: 0, stock: 100, savingsUsd: 0, reasons: ['有库存'] }
+  });
+  const passAudit = auditLib.auditSnapshot(snapshot, { bomQuote: passQuote });
+  assert.strictEqual(passAudit.rules.find((rule) => rule.id === 'sch_bom_cost_stock').status, 'pass');
+
+  const unknownAudit = auditLib.auditSnapshot(snapshot, { bomQuote: { schema: 'jlc-eda-live/bom-quote/v1', source: 'off', status: 'disabled', items: [], summary: null } });
+  assert.strictEqual(unknownAudit.rules.find((rule) => rule.id === 'sch_bom_cost_stock').status, 'unknown');
+
+  const noBomSnapshot = designatorSnapshot();
+  noBomSnapshot.schematic.bom = { ok: true, rowCount: 0, rows: [] };
+  const naAudit = auditLib.auditSnapshot(noBomSnapshot, { bomQuote: null });
+  assert.strictEqual(naAudit.rules.find((rule) => rule.id === 'sch_bom_cost_stock').status, 'not_applicable');
+});
+
+test('报告渲染：输出位号丝印归属与近位归位、物料价格/库存对比及最优搭配，并保留只读/工程师确认边界', () => {
+  const report = require('../scripts/report.js');
+  const planLib = require('../scripts/plan.js');
+  const auditLib = require('../scripts/audit.js');
+  const snapshot = designatorSnapshot();
+  const plan = planLib.buildPlan({
+    snapshot,
+    audit: { schema: 'jlc-eda-live/audit/1', summary: { statusCounts: {} }, rules: [] },
+    designatorAlignMode: 'auto'
+  });
+  const bomQuote = {
+    schema: 'jlc-eda-live/bom-quote/v1', source: 'file', generatedAt: '2027-01-01T00:00:00.000Z',
+    currency: 'USD', status: 'ok', priceSourceNote: '测试报价口径', warnings: ['示例告警'],
+    summary: {
+      rowCount: 1, totalQuantity: 5, quotedCount: 1, unknownCount: 0, outOfStockCount: 0,
+      shortageCount: 0, keepCount: 0, replaceCount: 1, manualCount: 0,
+      currentTotalUsd: 0.1, recommendedTotalUsd: 0.025, quotedCurrentSubtotalUsd: 0.1,
+      quotedRecommendedSubtotalUsd: 0.025, savingsUsd: 0.075
+    },
+    items: [{
+      rowNo: '1', designators: ['C1'], quantity: 5, value: '10uF', footprint: 'C0805', supplierPart: 'C1713',
+      quote: { ok: true, code: 'C1713', stock: 5000, unitPrice: 0.02, extendedCost: 0.1, currency: 'USD', source: 'lcsc-detail', minBuyNumber: 10, minOrderCost: 0.2 },
+      alternatives: [{ code: 'C104', model: 'ALT-104', brand: 'TEST', footprint: '0805', stock: 1000, unitPrice: 0.005, extendedCost: 0.025, deltaExtendedCost: -0.075, libraryType: 'base', description: '10uF 25V X5R 0805' }],
+      recommendation: { action: 'replace-cheaper', code: 'C104', unitPrice: 0.005, extendedCost: 0.025, stock: 1000, savingsUsd: 0.075, reasons: ['等效替代 C104 可省 0.075 USD'] }
+    }]
+  };
+  const audit = auditLib.auditSnapshot(snapshot, { bomQuote });
+  const md = report.renderReport({
+    mode: 'modify', ok: true, stage: 'complete', runId: 'new-feature-report-test',
+    beforeAudit: audit, afterAudit: audit, beforeSnapshot: snapshot, afterSnapshot: snapshot,
+    bomQuote, plan, readback: { items: [] }, applyResult: null
+  });
+  assert.ok(md.includes('## 位号丝印归属与近位归位'), '必须输出位号归属章节');
+  assert.ok(md.includes('C1') && md.includes('far-and-closer-to-other'), '必须输出远距/易误比对证据');
+  assert.ok(md.includes('## 物料价格与库存对比及最优搭配'), '必须输出物料价格/库存章节');
+  assert.ok(md.includes('replace-cheaper') && md.includes('C104'), '必须输出最优搭配建议');
+  assert.ok(md.includes('不自动改写 BOM'), '必须声明只读建议边界');
+  assert.ok(md.includes('## 40 条规则实时证据'), '规则章节标题随实时规则数动态输出 40');
+});
+
+test('集成守卫：run.js 采集 bomQuote 并传给审计/计划/报告；plan/audit/report 新特性源码齐备', () => {
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  const auditSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'audit.js'), 'utf8');
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(runSrc.includes('collectBomQuoteStage'), 'run.js 必须定义 BOM 报价采集阶段');
+  assert.ok(runSrc.includes("writeArtifact(state, 'bomQuote', 'bom-quote.json'"), '必须落盘 bom-quote.json');
+  assert.ok(runSrc.includes('auditLib.auditSnapshot(state.beforeSnapshot, { bomQuote: state.bomQuote })'), '前后审计必须带 bomQuote 证据');
+  assert.ok(runSrc.includes('designatorAlignMode: state.designatorAlignMode'), '计划必须透传 designatorAlignMode');
+  assert.ok(runSrc.includes("bomQuote: state.bomQuote || null"), '报告负载必须传递 bomQuote');
+  assert.ok(runSrc.includes('JLC_DESIGNATOR_ALIGN') && runSrc.includes("flagString(flags, 'designator-align')"), '必须支持 --designator-align 参数');
+  assert.ok(runSrc.includes('bom-quote-file') && runSrc.includes('bom-quote-timeout'), '必须支持离线报价文件与超时参数');
+  assert.ok(planSrc.includes('findAssociatedDesignatorPosition') && planSrc.includes('buildComponentBodyMap'), 'plan.js 必须含位号归属与近位搜索');
+  assert.ok(planSrc.includes('designatorAlign: designators.designatorAlign'), 'plan 必须输出 designatorAlign 摘要');
+  assert.ok(auditSrc.includes("id: 'pcb_designator_association'") && auditSrc.includes("id: 'sch_bom_cost_stock'"), 'audit.js 必须注册两条新规则');
+  assert.ok(reportSrc.includes('renderDesignatorAlignSection') && reportSrc.includes('renderBomCostStockSection'), 'report.js 必须渲染两个新章节');
+});
+
 // ---------- 汇总 ----------
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);

@@ -10,15 +10,17 @@
 
 | 模式 | 行为 |
 | --- | --- |
-| `inspect` | 只读巡检：强制新会话快照 + 38 条规则审计 + 报告，不改动工程 |
+| `inspect` | 只读巡检：强制新会话快照 + 40 条规则审计（含 BOM 价格/库存询价）+ 报告，不改动工程 |
 | `modify` | 备份 → 快照审计 → 白名单计划 → 实时修改/保存 → 全新会话回读 → 报告 |
 | `apply` | 执行外部 `--plan` 计划（先校验计划与实时基线一致），同样回读与出报告 |
 
 ## 核心能力
 
-- **38 条设计规则审计**：基础规范 27 条（原理图 16 / PCB 11）+ 扩展检查 8 条 + 扩展优化 3 条，覆盖模块化分区、器件参数、电源/地、BOM、网络命名、布局、丝印、走线、阻抗、差分、线宽、间距、焊盘等；每条输出 `pass / warning / error / blocked / unknown / not_applicable / manual` 明确状态，高风险工程判断（电源拓扑、地分割、高速布线、散热、制造包）保留人工边界。
-- **20 类受控动作**：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、丝印避让移动、铺铜、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
+- **40 条设计规则审计**：基础规范 28 条（原理图 16 / PCB 12）+ 扩展检查 8 条 + 扩展优化 4 条，覆盖模块化分区、器件参数、电源/地、BOM 成本与库存、网络命名、布局、丝印（碰撞 + 位号贴近所属器件）、走线、阻抗、差分、线宽、间距、焊盘等；每条输出 `pass / warning / error / blocked / unknown / not_applicable / manual` 明确状态，高风险工程判断（电源拓扑、地分割、高速布线、散热、制造包）保留人工边界。
+- **20 类受控动作**：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、位号避让与近位归位、铺铜、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
+- **位号丝印归属可读性**：审计按位号到所属器件焊盘本体的间距（阈值 `max(40, ceil(1.1×字号))` mil，上限 120）识别“远离所属器件 / 更贴近其他器件”的位号；默认 modify 生成 `pcb.modify_attribute` 仅平移位号文本到所属器件四周最近安全位置（避让焊盘、封装内建丝印、其他位号与板边，且不比其他器件更近，保持旋转/字号/对齐，不移动器件、不改走线、无需重布线），`--designator-align auto|advise|off` 可切换。
 - **丝印碰撞自愈**：按碰撞边分组求器件最小逃逸位移（mil 单位、≤2mm、板内、整组可解），默认每轮 1 个移动，移动后自动重布线并过官方 DRC 门禁；失败自动回滚且单器件失败隔离，重跑即逐轮收敛。
+- **物料价格/库存对比与最优搭配**：默认 `--bom-quote online` 按 BOM 的 LCSC 料号实时查询 LCSC/JLCPCB 公开价格与库存，并按同规格同封装筛选等效替代（电容要求耐压不降、介质相同、精度不放宽），给出逐行 `keep / replace-cheaper / replace-stock / replace-unavailable / manual` 最优搭配建议、整单/已报价小计成本与节省；支持 `--bom-quote-file <json>` 离线报价、`--bom-quote off` 关闭；只读建议，不自动改写 BOM。
 - **原理图自动化**：模块分区框 + 标题栏几何避让/自动调框；技能戳“黑字压框”经 Source 源数据通道删旧增新并刷新真实计数；器件移动做“导线顶点联动 + 锚定属性跟随”，不撕导线。
 - **PCB 布局兜底**：局部逃逸穷尽时输出 `layout-manifest.json`（板框/器件/网络/机械锚点/碰撞分组），支持大模型回灌 `pcb-layout-plan/v1` 布局计划，或显式 `--pcb-relayout native` 原生盲排（默认不触发）。
 - **条件判断自动铺铜**：默认 `--pcb-copper-pour advise` 仅给建议；显式 `on` 且同时满足“四通道确认无铺铜（absent/high）、板框有效、目标网络存在（默认 GND）、基线 DRC=0、层合法”才创建铺铜（默认顶层+底层），创建后重建铜皮并过 DRC=0 门禁，失败删除回滚，全新会话核对 Net/Layer/名称/成品；已有铺铜时幂等拒绝重复创建。
@@ -35,6 +37,9 @@ node scripts/run.js "<工程>.eprj3" --mode inspect
 node scripts/run.js "<工程>.eprj3" --mode modify
 # 条件满足时自动铺顶层+底层 GND
 node scripts/run.js "<工程>.eprj3" --mode modify --pcb-copper-pour on
+# 位号就近归位仅建议 / 关闭 BOM 联网询价 / 离线报价文件
+node scripts/run.js "<工程>.eprj3" --mode modify --designator-align advise --bom-quote off
+node scripts/run.js "<工程>.eprj3" --mode modify --bom-quote-file bom-quote-input.json
 # 执行外部计划
 node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline before-snapshot.json
 ```
@@ -49,6 +54,8 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--sch-layout-plan <file>`、`--sch-grid-align` | 原理图批量布局计划 / 显式启用 100mil 网格吸附（默认关） |
 | `--pcb-copper-pour advise\|on\|off` | 铺铜策略，默认 `advise`；环境变量 `JLC_PCB_COPPER_POUR` |
 | `--copper-pour-net <GND\|网络名\|none>`、`--copper-pour-layers 1,2`、`--copper-pour-inset-mil <20>` | 铺铜网络（默认 GND）/ 层（默认顶+底）/ 矩形兜底内缩 |
+| `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
+| `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
 | `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
 
 运行真实工程前请关闭 EDA 客户端中打开的同一工程，避免工程锁与 Source 通道占用。
@@ -61,7 +68,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **66 项**，不依赖嘉立创 EDA CLI；少量真实快照回放用例在文件缺失或 `CI=true` 时自动跳过，其余为夹具、合成快照与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行。
+套件共 **72 项**，不依赖嘉立创 EDA CLI 与联网；少量真实快照回放用例在文件缺失或 `CI=true` 时自动跳过，其余为夹具、合成快照、选型算法与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行。
 
 ## 目录结构
 
@@ -71,7 +78,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 66 项回归套件与 esch2 夹具
+└── test/                       # 72 项回归套件与 esch2 夹具
 ```
 
 ## 运行环境

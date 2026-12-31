@@ -50,6 +50,8 @@
 
 铺铜呈现硬要求（2026-12-30 补，受功能回归保护）：④PCB 章节必须渲染 `- 自动铺铜条件判断：mode=…，网络=…，目标层=…；铺铜状态=…，板框=…，板框轮廓源=…，网络存在=…，基线 DRC=…；结论=**全部条件满足/条件未全部满足**`（取自 `plan.copperPourAdvice`），未满足时逐条列 `blockers`；`advise` 模式必须显式写明“默认仅建议模式，未创建任何铺铜”并给出 `--pcb-copper-pour on` 启用命令；⑤计划含 `pcb.add_copper_pour` 动作时必须输出动作摘要行（动作 ID、网络、层、铺铜名、填充法）与执行链（create→rebuild→DRC 门禁→删除回滚→新会话回读）；⑥铺铜动作日志的 `#### API 返回值` 必须保留 `primitiveId/net/layer/pourName/polygonSourceKind/rebuild/drc`，门禁回滚时复用③的 `gateDrc/postRestoreDrc/deleteResult` 证据块；⑦报告不得把 advise 建议模式描述成“已铺铜”，也不得把 rebuild 软警告（定义已落盘、成品需客户端重建）写成动作失败。
 
+位号归属与 BOM 选型呈现硬要求（2027-01-01 补，受功能回归保护）：⑧存在 `pcb_designator_association` 规则或 `plan.designatorAlign` 时必须输出 `## 位号丝印归属与近位归位` 章节：规则状态、模式（auto/advise/off）、阈值、安全间距、可见/可归属/远离/更贴近其他器件/需归位计数与最大间距；候选表逐行给出位号、所属器件、原间距、阈值、最近其他器件及间距、判定（`far-from-owner` / `closer-to-other` / `far-and-closer-to-other`）、归位状态（`planned|advise|no-position|deferred|off`）与归位后间距；列出本次 `pcb.modify_attribute` 归位动作的原→新坐标与间距变化；`advise` 必须写明仅建议并给出 `--designator-align auto` 启用命令，`off` 写明已禁用；不得把归位描述成移动器件或重布线。⑨报告必须在 `## 40 条规则实时证据` 之前输出 `## 物料价格与库存对比及最优搭配`：数据源/采集时间/币种/状态/离线输入文件与报价口径、采集告警、BOM 汇总（行数/数量/有效报价/未取得/缺货/库存不足/保持/替换/人工）、成本对比（当前整单/建议整单/节省；存在未报价行时整单写“未取得”并给出已报价行小计与建议小计）；逐行表（行号/位号/规格/封装/数量/现用料号/现单价/现成本/现库存/建议动作/推荐料号/推荐单价/推荐成本/节省）；对存在候选或有推荐理由的行输出现用报价明细（含最小起订/起订成本）与候选对比表（候选料号/型号/品牌/封装/库存/单价/成本/降本差/JLCPCB 库类型/说明）；报告必须保留“只读建议、不自动改写 BOM/器件属性、等效替代需工程师确认耐压/介质/精度/温升与装配工艺、价格库存以下单页面为准”的边界声明。`--bom-quote off` 时写“未执行联网询价”，不得伪造报价；所有未取得价格/库存一律写“未取得”。
+
 ## 实时指标与 DFM
 
 报告需对比修改前、修改后至少以下指标：原理图 ERC、PCB DRC、DFM、PCB 飞线、原理图 BOM、PCB BOM、原理图网表和 PCB 网表。
@@ -81,7 +83,7 @@ DFM 必须原样保留并展示：
 
 ## 模块布局结论
 
-报告在动作执行日志之后、38 条规则证据之前插入 `## 模块布局结论` 章节：
+报告在动作执行日志之后、规则证据之前插入 `## 模块布局结论` 章节：
 
 - 表格展示每个模块的模块名、`layoutStatus`、覆盖率（覆盖对象数/应覆盖对象数）、缺失数、内容侵入数、模块重叠数、边界冲突数、`titleAnchorPolicy`、`titlePlacementOk`、`titlePolicySatisfied` 和单模块结论；值来自本次审计/计划同一口径，不得用预设结论补全。
 - 展示 `### 标题栏几何与避让状态` 表格：页面、`showTitleBlock`、`titleBlockAvoidanceStatus`、`titleBlockGeometry.source`（含 `model-selected-candidate`）、`reliable`、`confidence`（含 `model-decision`）、`derivation`；`manual/blocked` 时明确写"标题栏几何不可用/来源校验失败，列出全部候选证据供大模型自主选定"，禁止伪造已避让。其下 `#### 标题栏几何证据链（原始与变换 BBox / 模板与组件定位 / 文件指纹）` 必须逐页展示：页面身份（pageKey、sourceFile 相对路径、SHA-256、size、mtime）、页面边界/标题栏 BBox/候选 BBox（含页面内外/与页面边界偏差）、模板定位（name、documentUuid、deviceUuid、recordId、start、rotation、rowSizes、colSizes、tableWidth/Height、tableDigest）、组件放置（componentUuid、partId、x、y、rotation、isMirror）、候选约定及是否落入页面、大模型自主选定的约定与最终 BBox（modelSelectedConvention/modelSelectedBox）、校准规则（matchedEntryId、verified、referenceBox、transform）、显式 BBox 元数据（可选）、保存后 `lineage` 血缘（前后 SHA-256 与一致证据）、失败/阻塞原因与 `evidenceDigest`。
@@ -92,9 +94,9 @@ DFM 必须原样保留并展示：
 
 `## 未完成、跳过与需工程判断项` 的“需工程判断事项”表后增加 `#### 丝印遗留项与人工确认分类（pcb_silk_no_overlap）`：展示真实碰撞总数=自动可修复项+封装内建布局遗留项的等式、内建越界单列计数、连接器悬出、焊盘-焊盘诊断对数、`silkCoverage.complete`/范围/忽略计数、按类别聚合表（分类、类别、数量、严重度、可处理方式、涉及器件/封装、典型样本含坐标）、高发器件 offenders、去重忽略样本样例及焊盘-焊盘重叠样本；封装内建遗留项不得建议通过移动位号规避。
 
-## 38 条规则证据
+## 40 条规则证据
 
-报告先给出 38 条规则的修改前后状态总表，再逐条给出分类、状态、动作类型、严重度、建议、证据列表和指标。状态口径必须明确：
+报告章节标题按本次实时规则数组长度输出（当前 40 条，`## 40 条规则实时证据`），先给出修改前后状态总表，再逐条给出分类、状态、动作类型、严重度、建议、证据列表和指标。状态口径必须明确：
 
 - `manual`、`unknown`、`blocked` 不得视为通过；
 - `not_applicable` 只表示当前工程不适用；

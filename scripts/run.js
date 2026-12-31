@@ -15,6 +15,7 @@ const reportLib = require('./report');
 const titleBlockLib = require('./title-block-geometry');
 const projectIntegrity = require('./project-integrity');
 const oldFrameProvenance = require('./old-frame-provenance');
+const bomQuoteLib = require('./bom-quote');
 
 const RUN_SCHEMA = 'jlc-eda-live/run/1';
 const READBACK_TOLERANCE = 0.01;
@@ -1322,6 +1323,8 @@ function createState(options) {
     fingerprintDiff: null,
     beforeSnapshot: null,
     beforeAudit: null,
+    bomQuote: null,
+    designatorAlignMode: 'auto',
     plan: null,
     applyResult: null,
     afterSnapshot: null,
@@ -1437,6 +1440,7 @@ function reportPayload(state) {
     afterSnapshot: state.afterSnapshot,
     beforeAudit: state.beforeAudit,
     afterAudit: state.afterAudit,
+    bomQuote: state.bomQuote || null,
     plan: state.plan,
     autoRepair: state.autoRepair || null,
     preflight: state.preflight,
@@ -1478,6 +1482,12 @@ function resultSummary(state) {
       beforeAudit: state.beforeAudit ? state.beforeAudit.summary : null,
       afterAudit: state.afterAudit ? state.afterAudit.summary : null,
       plan: state.plan ? state.plan.summary : null,
+      bomQuote: state.bomQuote ? {
+        source: state.bomQuote.source || null,
+        status: state.bomQuote.status || null,
+        summary: state.bomQuote.summary || null,
+        warnings: state.bomQuote.warnings || []
+      } : null,
       apply: state.applyResult ? state.applyResult.summary : null,
       preflight: state.preflight ? {
         readyForRealExecution: state.preflight.readyForRealExecution,
@@ -1740,6 +1750,30 @@ async function prepareStage(state, parsed) {
   state.copperPourInsetMil = Number.isFinite(copperInsetParsed) && copperInsetParsed >= 0
     ? copperInsetParsed
     : planLib.DEFAULT_COPPER_POUR_INSET_MIL;
+  // 2027-01-01：位号归属可读性自动归位（默认 auto：远离所属器件的位号在所属器件四周就近放置）。
+  state.designatorAlignMode = planLib.normalizeDesignatorAlignMode(
+    flagString(flags, 'designator-align') || process.env.JLC_DESIGNATOR_ALIGN || 'auto'
+  );
+  // 2027-01-01：BOM 物料价格/库存对比与最优搭配（只读查询；默认 online，可 file 离线输入或 off 关闭）。
+  const bomQuoteFlag = flagString(flags, 'bom-quote') || process.env.JLC_BOM_QUOTE || 'online';
+  state.bomQuoteMode = bomQuoteLib.normalizeBomQuoteMode(bomQuoteFlag);
+  const bomQuoteFileFlag = flagString(flags, 'bom-quote-file') || process.env.JLC_BOM_QUOTE_FILE || null;
+  state.bomQuoteFile = bomQuoteFileFlag ? path.resolve(bomQuoteFileFlag) : null;
+  if (state.bomQuoteFile && !fs.existsSync(state.bomQuoteFile)) {
+    throw new Error(`BOM 报价输入文件不存在: ${state.bomQuoteFile}`);
+  }
+  if (state.bomQuoteMode === 'file' && !state.bomQuoteFile) {
+    throw new Error('--bom-quote file 必须同时提供 --bom-quote-file <json>');
+  }
+  const bomQuoteTimeoutParsed = Number.parseInt(flagString(flags, 'bom-quote-timeout') || '8000', 10);
+  state.bomQuoteTimeoutMs = Number.isFinite(bomQuoteTimeoutParsed) && bomQuoteTimeoutParsed >= 1000
+    ? bomQuoteTimeoutParsed
+    : 8000;
+  const bomQuoteConcParsed = Number.parseInt(flagString(flags, 'bom-quote-concurrency') || '3', 10);
+  state.bomQuoteConcurrency = Number.isFinite(bomQuoteConcParsed) && bomQuoteConcParsed >= 1
+    ? Math.min(8, bomQuoteConcParsed)
+    : 3;
+  state.bomQuoteAlternatives = !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on');
   // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
   // 由计划阶段依据来源闭环证据决定是否自动启用受控修复（仅删除可信旧技能框，永不删未知/手绘框）。
   const discoveredHistory = discoverHistoryDirs(state.projectInfo.projectRoot);
@@ -1770,6 +1804,7 @@ async function prepareStage(state, parsed) {
     'after-snapshot.json',
     'before-audit.json',
     'after-audit.json',
+    'bom-quote.json',
     'plan.json',
     'apply-result.json',
     'readback.json',
@@ -1791,6 +1826,54 @@ function verifyInspectFingerprint(before, after) {
   return diff;
 }
 
+// 2027-01-01：BOM 物料价格/库存对比与最优搭配采集（只读；网络失败不阻断主流程，证据写入 bom-quote.json）。
+async function collectBomQuoteStage(state) {
+  let result;
+  try {
+    result = await bomQuoteLib.collectBomQuote({
+      snapshot: state.beforeSnapshot,
+      options: {
+        bomQuoteMode: state.bomQuoteMode,
+        bomQuoteFile: state.bomQuoteFile,
+        bomQuoteTimeoutMs: state.bomQuoteTimeoutMs,
+        bomQuoteConcurrency: state.bomQuoteConcurrency,
+        bomQuoteAlternatives: state.bomQuoteAlternatives
+      }
+    });
+  } catch (error) {
+    const message = jlc.errorText(error);
+    result = {
+      schema: bomQuoteLib.BOM_QUOTE_SCHEMA,
+      generatedAt: jlc.localIso(),
+      source: state.bomQuoteMode,
+      currency: bomQuoteLib.QUOTE_CURRENCY,
+      status: 'error',
+      error: message,
+      warnings: [message],
+      priceSourceNote: null,
+      items: [],
+      summary: {
+        rowCount: 0,
+        totalQuantity: 0,
+        quotedCount: 0,
+        unknownCount: 0,
+        outOfStockCount: 0,
+        shortageCount: 0,
+        keepCount: 0,
+        replaceCount: 0,
+        manualCount: 0,
+        currentTotalUsd: null,
+        recommendedTotalUsd: null,
+        quotedCurrentSubtotalUsd: null,
+        quotedRecommendedSubtotalUsd: null,
+        savingsUsd: 0
+      }
+    };
+  }
+  state.bomQuote = result;
+  writeArtifact(state, 'bomQuote', 'bom-quote.json', result);
+}
+
 async function runInspect(state) {
   await runStage(state, 'before-fingerprint', () => {
     state.beforeFingerprint = jlc.fingerprint(state.projectInfo);
@@ -1805,8 +1888,10 @@ async function runInspect(state) {
     assertFreshSnapshotSession(snapshot.meta && snapshot.meta.session, '巡检快照');
   });
 
+  await runStage(state, 'bom-quote', () => collectBomQuoteStage(state));
+
   await runStage(state, 'audit', () => {
-    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot);
+    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot, { bomQuote: state.bomQuote });
     writeArtifact(state, 'beforeAudit', 'before-audit.json', state.beforeAudit);
   });
 
@@ -1873,7 +1958,8 @@ function buildPlanWithAutoRepair(state, overrides) {
     copperPourMode: state.copperPourMode,
     copperPourNet: state.copperPourNet,
     copperPourLayers: state.copperPourLayers,
-    copperPourInsetMil: state.copperPourInsetMil
+    copperPourInsetMil: state.copperPourInsetMil,
+    designatorAlignMode: state.designatorAlignMode
   }, overrides || {});
   const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
   const baseRequest = Object.assign({}, opts, {
@@ -2202,8 +2288,10 @@ async function runModify(state) {
     assertFreshSnapshotSession(snapshot.meta && snapshot.meta.session, '修改前快照');
   });
 
+  await runStage(state, 'bom-quote', () => collectBomQuoteStage(state));
+
   await runStage(state, 'before-audit', () => {
-    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot);
+    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot, { bomQuote: state.bomQuote });
     writeArtifact(state, 'beforeAudit', 'before-audit.json', state.beforeAudit);
   });
 
@@ -2251,8 +2339,9 @@ async function loadExternalPlanAndBaseline(state, parsed) {
 
 async function runApply(state, parsed) {
   await runStage(state, 'plan', () => loadExternalPlanAndBaseline(state, parsed));
+  await runStage(state, 'bom-quote', () => collectBomQuoteStage(state));
   await runStage(state, 'before-audit', () => {
-    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot);
+    state.beforeAudit = auditLib.auditSnapshot(state.beforeSnapshot, { bomQuote: state.bomQuote });
     writeArtifact(state, 'beforeAudit', 'before-audit.json', state.beforeAudit);
   });
   await runStage(state, 'backup', () => {
@@ -2321,7 +2410,7 @@ async function executeAndVerifyModification(state) {
   });
 
   await runStage(state, 'after-audit', () => {
-    state.afterAudit = auditLib.auditSnapshot(state.afterSnapshot);
+    state.afterAudit = auditLib.auditSnapshot(state.afterSnapshot, { bomQuote: state.bomQuote });
     writeArtifact(state, 'afterAudit', 'after-audit.json', state.afterAudit);
   });
 
