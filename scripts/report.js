@@ -4,7 +4,6 @@
 const fs = require('fs');
 const path = require('path');
 const jlc = require('./jlc');
-const common = require('./common');
 
 const REPORT_SCHEMA = 'jlc-eda-live/report/1';
 

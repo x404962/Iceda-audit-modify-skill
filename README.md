@@ -6,12 +6,13 @@
 
 #嘉立创EDA AI生态热身赛
 
-## 三种运行模式
+## 运行模式
 
 | 模式 | 行为 |
 | --- | --- |
 | `inspect` | 只读巡检：强制新会话快照 + 40 条规则审计（含 BOM 价格/库存询价）+ 报告，不改动工程 |
-| `modify` | 备份 → 快照审计 → 白名单计划 → 实时修改/保存 → 全新会话回读 → 报告 |
+| `preflight` | 只读预检：复用快照/审计/指纹校验备份、旧框来源闭环与计划 6 项门禁，输出 `preflight.json`（`readyForRealExecution`） |
+| `modify` | 备份 → 快照审计 → 白名单计划 → 实时修改/保存 → 全新会话回读 → 报告（未传 `--mode` 时的默认模式，按 Skill 执行边界设计保留） |
 | `apply` | 执行外部 `--plan` 计划（先校验计划与实时基线一致），同样回读与出报告 |
 
 ## 核心能力
@@ -57,6 +58,10 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
 | `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
 | `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
+| `--title-block-geometry-file <json>`、`--title-block-calibration-file <json>`、`--title-block-model-convention <id>`、`--title-block-template-derivation true\|false` | 标题栏几何显式 BBox / 覆盖校准规则 / 模型选定约定 / 关闭内嵌模板推导 |
+| `--help`、`-h` | 输出用法、模式、参数与退出码后退出 0；未知参数或非法 `--mode` 在进入快照/修改链路前直接以退出码 2 拒绝 |
+
+退出码：`0` 成功；`1` 运行/审计/执行失败；`2` 用法错误（未知参数、非法 `--mode` 等）。
 
 运行真实工程前请关闭 EDA 客户端中打开的同一工程，避免工程锁与 Source 通道占用。
 
@@ -68,7 +73,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **72 项**，不依赖嘉立创 EDA CLI 与联网；少量真实快照回放用例在文件缺失或 `CI=true` 时自动跳过，其余为夹具、合成快照、选型算法与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行。
+套件共 **75 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 75 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟与 `--help` 离线冒烟。
 
 ## 目录结构
 
@@ -78,7 +83,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 72 项回归套件与 esch2 夹具
+└── test/                       # 75 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境

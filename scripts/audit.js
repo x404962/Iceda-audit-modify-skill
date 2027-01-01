@@ -729,8 +729,10 @@ function capDecouplingDistances(snapshot) {
   const schematic = snapshot.schematic || {};
   const pcb = snapshot.pcb || {};
   const netlist = schematic.netlist || {};
-  const icComponents = pcb.components.filter((component) => /^U\d+/i.test(common.text(component.Designator)));
-  const caps = pcb.components.filter((component) => /^C\d+/i.test(common.text(component.Designator)));
+  // 残缺快照兜底：缺失 components 时按空数组处理，避免整轮审计 TypeError。
+  const pcbComponents = Array.isArray(pcb.components) ? pcb.components : [];
+  const icComponents = pcbComponents.filter((component) => /^U\d+/i.test(common.text(component.Designator)));
+  const caps = pcbComponents.filter((component) => /^C\d+/i.test(common.text(component.Designator)));
   const componentMap = netlistComponentMap(netlist);
   const measured = [];
   for (const cap of caps) {
@@ -790,8 +792,15 @@ function auditSnapshot(snapshot, options) {
     throw new Error('审计输入不是 jlc-eda-live/snapshot/1 快照');
   }
   const bomQuoteData = (options && options.bomQuote) || snapshot.bomQuote || null;
-  const sch = snapshot.schematic || {};
-  const pcb = snapshot.pcb || {};
+  const sch = Object.assign({}, snapshot.schematic || {});
+  const pcb = Object.assign({}, snapshot.pcb || {});
+  // 残缺快照兜底（schema 正确但集合字段缺失/为 null 时按空集合处理，不改变合法快照数值）。
+  for (const key of ['pages', 'components', 'wires', 'texts', 'polygons', 'rectangles']) {
+    if (!Array.isArray(sch[key])) sch[key] = [];
+  }
+  for (const key of ['components', 'pads', 'vias', 'lines', 'strings', 'pours', 'poured', 'fills', 'regions', 'traces', 'polygons']) {
+    if (!Array.isArray(pcb[key])) pcb[key] = [];
+  }
   const pages = sch.pages || [];
   const components = sch.components || [];
   const wires = sch.wires || [];

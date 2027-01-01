@@ -727,6 +727,21 @@ function deriveEmbeddedTemplateGeometry(page, context) {
     manual('page-source-outside-project', `页面源文件路径越出工程目录: ${relativeSource}`);
     return finalizeEmbedded(base);
   }
+  // 2027-01-01：词法校验通过后按真实路径再校验一次，防止把 sch 目录做成 junction/符号链接读到工程外。
+  if (fs.existsSync(absoluteSource)) {
+    try {
+      const realRoot = fs.realpathSync(projectRoot);
+      const realTarget = fs.realpathSync(absoluteSource);
+      const realRel = path.relative(realRoot, realTarget);
+      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        manual('page-source-outside-project', `页面源文件真实路径越出工程目录: ${relativeSource}`);
+        return finalizeEmbedded(base);
+      }
+    } catch (error) {
+      manual('page-source-unreadable', `页面源文件真实路径解析失败: ${String(error && error.message || error)}`);
+      return finalizeEmbedded(base);
+    }
+  }
   base.pageIdentity = {
     schematicName,
     pageName,

@@ -1,5 +1,11 @@
 node_modules/
 *.log
+*.tmp
+runs/
+out/
+tmp/
+.jlc-eda-live-backups/
+test-output.log
 Thumbs.db
 Desktop.ini
 .DS_Store

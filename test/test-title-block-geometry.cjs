@@ -14,19 +14,26 @@ const integrity = require('../scripts/project-integrity.js');
 const provenance = require('../scripts/old-frame-provenance.js');
 const builder = require('./fixtures/esch2-builder.cjs');
 
-const RESULTS_ROOT = 'D:\\编程\\tmp\\e2e\\drill-20261229';
+// 本机历史 E2E 大快照产物根目录；可用 JLC_E2E_ROOT 重定向到脱敏后的本地夹具目录。
+const E2E_ROOT = process.env.JLC_E2E_ROOT
+  ? path.resolve(process.env.JLC_E2E_ROOT)
+  : 'D:\\编程\\tmp\\e2e';
+const RESULTS_ROOT = path.join(E2E_ROOT, 'drill-20261229');
 const AFTER_AUDIT = path.join(RESULTS_ROOT, 'out-modify', 'after-audit.json');
 
 // 依赖本机历史 E2E 大快照产物的回放用例：GitHub Actions（CI=true）或全新克隆缺少这些绝对路径产物时
-// 在测试回调开头 return 跳过（本极简测试框架把正常 return 计为通过），保证 `npm test` 在干净环境全绿。
-// 本机完整校验时这些 D:\编程\tmp\e2e 产物存在，用例照常执行；设 JLC_TEST_ARTIFACTS=1 可强制启用。
+// 以 TestSkip 标记为 SKIP（单独计数、不计入 PASS），保证 `npm test` 在干净环境全绿且覆盖度可度量。
+// 本机完整校验时这些产物存在，用例照常执行；设 JLC_TEST_ARTIFACTS=1 可强制启用（缺产物则失败）。
+class TestSkip extends Error {}
 function localArtifactAvailable(file) {
-  if (process.env.JLC_TEST_ARTIFACTS === '1') return true;
-  if (process.env.CI === 'true') return false;
-  try { return fs.existsSync(file); } catch { return false; }
+  if (process.env.JLC_TEST_ARTIFACTS === '1' || process.env.JLC_TEST_ARTIFACTS === 'true') return true;
+  if (process.env.CI === 'true') throw new TestSkip('CI 环境跳过本机产物依赖用例');
+  try { if (fs.existsSync(file)) return true; } catch {}
+  throw new TestSkip('本机证据产物缺失');
 }
 
 let passed = 0;
+let skipped = 0;
 let failed = 0;
 const failures = [];
 
@@ -36,6 +43,11 @@ function test(name, fn) {
     passed += 1;
     process.stdout.write(`PASS ${name}\n`);
   } catch (error) {
+    if (error instanceof TestSkip) {
+      skipped += 1;
+      process.stdout.write(`SKIP ${name} (${error.message})\n`);
+      return;
+    }
     failed += 1;
     failures.push({ name, message: String(error && error.message || error) });
     process.stdout.write(`FAIL ${name}: ${error && error.message || error}\n`);
@@ -804,7 +816,7 @@ test('丝印逃逸：被四侧大障碍围困时不得给出“整组可解”�
   assert.ok(trapped === null || trapped.fullyResolved === false);
 });
 
-const USER_RUN_DIR = 'D:\\编程\\tmp\\e2e\\user-555-20261229\\out-modify';
+const USER_RUN_DIR = path.join(E2E_ROOT, 'user-555-20261229', 'out-modify');
 
 test('真实快照回放：DW01A 模块生成新框、不碰标题栏，且完整计划 validatePlan 零错误', () => {
   const snapshotFile = path.join(USER_RUN_DIR, 'before-snapshot.json');
@@ -1779,7 +1791,52 @@ test('集成守卫：run.js 采集 bomQuote 并传给审计/计划/报告；plan
 
 // ---------- 汇总 ----------
 
-process.stdout.write(`\n==== 结果: ${passed} PASS, ${failed} FAIL ====\n`);
+test('CLI 安全：--help 输出用法且退出 0；未知参数与非法 --mode 以退出码 2 拒绝', () => {
+  const { spawnSync } = require('child_process');
+  const runPath = path.join(__dirname, '..', 'scripts', 'run.js');
+  const help = spawnSync(process.execPath, [runPath, '--help'], { encoding: 'utf8' });
+  assert.strictEqual(help.status, 0, '--help 必须退出 0: ' + help.stderr);
+  assert.ok(/用法/.test(help.stdout) && /--mode/.test(help.stdout), '--help 必须输出去用法与 --mode 说明');
+  const unknown = spawnSync(process.execPath, [runPath, 'dummy.eprj3', '--definitely-unknown-flag', 'x'], { encoding: 'utf8' });
+  assert.strictEqual(unknown.status, 2, '未知参数必须退出 2');
+  assert.ok(/未知参数/.test(unknown.stderr), '未知参数必须报错');
+  const badMode = spawnSync(process.execPath, [runPath, 'dummy.eprj3', '--mode', 'nonsense'], { encoding: 'utf8' });
+  assert.strictEqual(badMode.status, 2, '非法 --mode 必须退出 2');
+  assert.ok(/不支持的 --mode/.test(badMode.stderr), '非法 --mode 必须报错');
+});
+
+test('鲁棒性：schema 正确但集合/meta 缺失的残缺快照不崩（审计 40 条规则、计划无 TypeError）', () => {
+  const auditLib = require('../scripts/audit.js');
+  const planLib = require('../scripts/plan.js');
+  const minimal = { schema: 'jlc-eda-live/snapshot/1', schematic: {}, pcb: {} };
+  const audit = auditLib.auditSnapshot(minimal);
+  assert.strictEqual(audit.rules.length, 40, '残缺快照仍应输出 40 条规则');
+  assert.ok(audit.rules.every((rule) => rule && rule.id));
+  let planError = null;
+  try { planLib.buildPlan({ snapshot: minimal, audit }); } catch (error) { planError = error; }
+  assert.ok(!(planError && planError instanceof TypeError), '残缺快照不应触发 TypeError: ' + (planError && planError.message));
+});
+
+test('安全：sch 目录为 junction/符号链接指向工程外时按越界拒绝读取', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-junction-'));
+  const projectRoot = path.join(base, 'proj');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(path.join(outside, 'Schematic1'), { recursive: true });
+  fs.mkdirSync(projectRoot, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'Schematic1', 'P1.esch2'), builder.loadRealSample());
+  try {
+    fs.symlinkSync(outside, path.join(projectRoot, 'sch'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    fs.rmSync(base, { recursive: true, force: true });
+    throw new TestSkip('当前环境不支持创建目录联接/符号链接');
+  }
+  const result = tb.classifyPageTitleBlock(drillPage(), { projectRoot, calibration: null });
+  fs.rmSync(base, { recursive: true, force: true });
+  assert.ok((result.failureReasons || []).includes('page-source-outside-project'), '必须按越界拒绝: ' + JSON.stringify(result.failureReasons));
+  assert.notStrictEqual(result.status, 'ready');
+});
+
+process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
 if (failed) {
   process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');
   process.exitCode = 1;

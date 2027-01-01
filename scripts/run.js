@@ -22,6 +22,54 @@ const READBACK_TOLERANCE = 0.01;
 const ALLOWED_MODES = new Set(['inspect', 'modify', 'apply', 'preflight']);
 const TERMINAL_SESSION_STATUSES = new Set(['closed', 'dead', 'stopped', 'exited']);
 
+// 2027-01-01：主入口 CLI 参数白名单（未知参数/非法模式在进入任何快照/修改链路前以退出码 2 拒绝）。
+const RUN_FLAGS = new Set([
+  'mode', 'out', 'report', 'backup', 'cli', 'plan', 'baseline',
+  'history-dir', 'history-artifacts', 'keep-history', 'repair-existing-frames',
+  'silk-moves-per-run', 'pcb-relayout', 'pcb-layout-plan', 'sch-layout-plan', 'sch-grid-align',
+  'pcb-copper-pour', 'copper-pour-net', 'copper-pour-layers', 'copper-pour-inset-mil',
+  'designator-align', 'bom-quote', 'bom-quote-file', 'bom-quote-timeout', 'bom-quote-concurrency', 'bom-quote-alt',
+  'title-block-geometry-file', 'title-block-calibration-file', 'title-block-model-convention', 'title-block-template-derivation',
+  'help'
+]);
+
+const RUN_USAGE = [
+  '用法:',
+  '  node scripts/run.js <工程.eprj3> --mode <inspect|preflight|modify|apply> [选项]',
+  '  node scripts/run.js --help',
+  '',
+  '模式:',
+  '  inspect    只读巡检（不修改工程）',
+  '  preflight  只读预检与门禁',
+  '  modify     备份→审计→计划→修改→回读→报告（未传 --mode 时的默认模式）',
+  '  apply      执行 --plan 与 --baseline 指定的外部计划',
+  '',
+  '常用选项:',
+  '  --out <dir> --report <file> --backup <dir> --cli <lceda-pro.exe>',
+  '  --plan <plan.json> --baseline <snapshot.json>',
+  '  --silk-moves-per-run N --pcb-relayout auto|native|off --pcb-layout-plan <file>',
+  '  --sch-layout-plan <file> --sch-grid-align',
+  '  --pcb-copper-pour advise|on|off --copper-pour-net <net|none> --copper-pour-layers 1,2 --copper-pour-inset-mil N',
+  '  --designator-align auto|advise|off',
+  '  --bom-quote online|file|off --bom-quote-file <json> --bom-quote-timeout <ms> --bom-quote-concurrency <1-8> --bom-quote-alt on|off',
+  '  --repair-existing-frames --keep-history --history-dir <dir> --history-artifacts <dir>',
+  '  --title-block-geometry-file <json> --title-block-calibration-file <json> --title-block-model-convention <id> --title-block-template-derivation true|false',
+  '',
+  '退出码: 0 成功；1 运行/审计/执行失败；2 用法错误（未知参数、非法 --mode 等）。'
+].join('\n');
+
+function validateRunCli(parsed) {
+  const flags = parsed && parsed.flags || {};
+  const errors = [];
+  if (Object.prototype.hasOwnProperty.call(flags, 'help')) return { help: true, errors };
+  const unknown = Object.keys(flags).filter((key) => !RUN_FLAGS.has(key));
+  if (unknown.length) errors.push(`未知参数: ${unknown.map((key) => `--${key}`).join(', ')}`);
+  if (flags.mode !== undefined && !ALLOWED_MODES.has(String(flags.mode))) {
+    errors.push(`不支持的 --mode: ${String(flags.mode)}（允许 inspect、preflight、modify、apply）`);
+  }
+  return { help: false, errors };
+}
+
 const PCB_STRING_FIELDS = [
   ['layer', 'Layer'],
   ['x', 'X'],
@@ -1821,11 +1869,6 @@ async function prepareStage(state, parsed) {
   state.cliInfo = jlc.requireCli({ cli: flags.cli });
 }
 
-function verifyInspectFingerprint(before, after) {
-  const diff = jlc.diffFingerprints(before, after);
-  return diff;
-}
-
 // 2027-01-01：BOM 物料价格/库存对比与最优搭配采集（只读；网络失败不阻断主流程，证据写入 bom-quote.json）。
 async function collectBomQuoteStage(state) {
   let result;
@@ -1898,7 +1941,7 @@ async function runInspect(state) {
   await runStage(state, 'after-fingerprint', () => {
     state.afterFingerprint = jlc.fingerprint(state.projectInfo);
     writeArtifact(state, 'afterFingerprint', 'after-fingerprint.json', state.afterFingerprint);
-    state.fingerprintDiff = verifyInspectFingerprint(
+    state.fingerprintDiff = jlc.diffFingerprints(
       state.beforeFingerprint,
       state.afterFingerprint
     );
@@ -1977,7 +2020,9 @@ function buildPlanWithAutoRepair(state, overrides) {
     if (badFrameSkips.length > 0) {
       const prov = oldFrameProvenance.collectOldFrameProvenance({
         snapshot: baseRequest.snapshot,
-        historyRoots: state.trustedRoots || []
+        historyRoots: state.trustedRoots || [],
+        // 复用 prepare 阶段已加载的可信旧框记录，避免再次全量扫描历史 JSON（行为不变）。
+        trustedFrames: Array.isArray(state.trustedFrames) ? state.trustedFrames : undefined
       });
       autoRepair.provenance = {
         existingRectangleCount: prov.existingRectangleCount,
@@ -2541,7 +2586,19 @@ function publicSummary(state) {
 }
 
 async function main() {
-  const parsed = jlc.parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const parsed = jlc.parseArgs(argv);
+  if ((parsed.args || []).includes('-h')) parsed.flags.help = true;
+  const cli = validateRunCli(parsed);
+  if (cli.help) {
+    process.stdout.write(`${RUN_USAGE}\n`);
+    return;
+  }
+  if (cli.errors.length) {
+    process.stderr.write(`[jlc-eda-live] 参数错误: ${cli.errors.join('；')}\n${RUN_USAGE}\n`);
+    process.exitCode = 2;
+    return;
+  }
   const state = await runPipeline({ parsed });
   process.stdout.write(`${JSON.stringify(publicSummary(state), null, 2)}\n`);
   if (state.failures.length) process.exitCode = 1;
@@ -2552,6 +2609,9 @@ if (require.main === module) main();
 module.exports = {
   RUN_SCHEMA,
   ALLOWED_MODES,
+  RUN_FLAGS,
+  RUN_USAGE,
+  validateRunCli,
   canonicalJson,
   sameValue,
   evaluateReadback,

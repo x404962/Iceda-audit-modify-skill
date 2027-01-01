@@ -28,6 +28,22 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       # 零第三方依赖（package.json 无 dependencies），无需 npm ci/install。
-      # 依赖本机 D:\编程\tmp\e2e 快照的回放用例会因 CI=true / 产物缺失自动跳过。
+      # 依赖本机 D:\编程\tmp\e2e 快照的回放用例会因 CI=true / 产物缺失标记为 SKIP（不计入 PASS）。
+      - name: Syntax + load + offline smoke
+        run: |
+          set -e
+          for f in scripts/*.js test/*.cjs test/fixtures/*.cjs; do node --check "$f"; done
+          node -e "for (const f of ['jlc','common','snapshot','audit','plan','apply-plan','report','run','project-integrity','old-frame-provenance','bom-quote','title-block-geometry']) require('./scripts/'+f+'.js'); console.log('require all ok')"
+          node scripts/run.js --help >/dev/null
+          node scripts/project-integrity.js fingerprint --dir test/fixtures/esch2 >/dev/null
       - name: Run regression tests
-        run: npm test
+        run: |
+          set -o pipefail
+          node test/test-title-block-geometry.cjs 2>&1 | tee test-output.log
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ matrix.node-version }}
+          path: test-output.log
+          if-no-files-found: ignore
