@@ -2661,7 +2661,7 @@ function auditSnapshot(snapshot, options) {
       ? '当前 PCB 无铜层走线，本项不适用。'
       : routingStatus === 'pass'
         ? '未发现可安全精简的多余弯折/绕行，也未发现异网走线穿越器件本体；走线保持 45°/90° 与较短路径。'
-        : `发现 ${routingAnalysis.unnecessaryBendCount} 个不必要弯折、${routingAnalysis.microSegmentCount} 个微短段，其中 ${routingIssueCount} 处可在官方 DRC=0 门禁下安全精简（预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折）；另有 ${routingInterference.affectedComponentCount} 个器件本体被异网走线穿越（${routingInterference.crossingLineCount} 段），可通过 --pcb-layout-optimize on 的路由感知布局建议调整器件位置后整板重布。默认 modify 自动生成 pcb.beautify_routing 精简动作（删旧段+建 45°/90° 新段、DRC=0 硬门禁、失败回滚）；只建议不改动用 --pcb-routing-optimize advise，禁用用 off。`,
+        : `发现 ${routingAnalysis.unnecessaryBendCount} 个不必要弯折、${routingAnalysis.microSegmentCount} 个微短段，其中 ${routingIssueCount} 处可在官方 DRC 增量门禁（动作前实时 DRC 为基线、基线为 0 时等价 DRC=0）下安全精简（预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折）；另有 ${routingInterference.affectedComponentCount} 个器件本体被异网走线穿越（${routingInterference.crossingLineCount} 段），可通过 --pcb-layout-optimize on 的路由感知布局建议调整器件位置后整板重布。默认 --pcb-routing-optimize advise 仅输出候选与建议（不删改走线）；显式 --pcb-routing-optimize auto 才生成 pcb.beautify_routing 精简动作（删旧段+建 45°/90° 新段、DRC 增量门禁+失败回滚）；禁用用 off。`,
     metrics: {
       lineCount: routingAnalysis.lineCount,
       copperLineCount: routingAnalysis.lineCount,

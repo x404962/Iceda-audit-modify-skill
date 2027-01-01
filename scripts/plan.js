@@ -5581,7 +5581,7 @@ function buildPlan(options) {
       createdAt: jlc.localIso(now),
       projectName: snapshot.meta && snapshot.meta.project && snapshot.meta.project.name || o.projectInfo && o.projectInfo.name || null,
       projectPath: snapshot.meta && snapshot.meta.project && snapshot.meta.project.index || o.projectInfo && o.projectInfo.projectIndex || null,
-      projectId: snapshot.meta && snapshot.meta.project && (snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null) || null,
+      projectId: (snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null) || null,
       version: versionInfo,
       trigger: o.trigger || '默认自动巡检整改',
       repairExistingFrames,
@@ -5801,7 +5801,7 @@ function validatePlan(plan, snapshot) {
     return errors;
   }
   const snapshotProjectId = common.text(
-    snapshot.meta && snapshot.meta.project && (snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null)
+    snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null
   );
   const planProjectId = common.text(plan.meta && plan.meta.projectId);
   if (!snapshotProjectId) {
