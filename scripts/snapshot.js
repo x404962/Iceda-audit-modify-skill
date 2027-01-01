@@ -4,6 +4,7 @@
 const path = require('path');
 const jlc = require('./jlc');
 const common = require('./common');
+const pcbStructure = require('./pcb-structure');
 const titleBlockGeometry = require('./title-block-geometry');
 
 const SNAPSHOT_SCHEMA = 'jlc-eda-live/snapshot/1';
@@ -2021,6 +2022,26 @@ function captureSnapshot(options) {
     modelSelectedConvention: titleBlockContext.modelSelectedConvention || null,
     enableTemplateDerivation: o.enableTitleBlockTemplateDerivation === true
   });
+  // 2027-01-01：只读解析 pcb/*.epcb2 的层定义/层叠物理参数/规则模板，作为层叠结构识别证据；
+  // 解析失败只记录 parsed=false 与缺失项，不改判为 2 层或多层。
+  const normalizedPcb = normalizePcb(raw.pcb);
+  try {
+    const firstPcb = Array.isArray(normalizedPcb.pcbs) && normalizedPcb.pcbs[0]
+      ? normalizedPcb.pcbs[0]
+      : null;
+    normalizedPcb.structure = pcbStructure.collectPcbStructure({
+      projectRoot: o.projectInfo.projectRoot,
+      pcbUuid: firstPcb && firstPcb.uuid ? firstPcb.uuid : null,
+      pcb: normalizedPcb
+    });
+  } catch (structureError) {
+    normalizedPcb.structure = {
+      schema: pcbStructure.STRUCTURE_SCHEMA,
+      parsed: false,
+      error: String(structureError && structureError.message || structureError),
+      missingParams: ['PCB 层叠/层定义/规则数据（静态解析失败）']
+    };
+  }
   return {
     schema: SNAPSHOT_SCHEMA,
     meta: {
@@ -2050,7 +2071,7 @@ function captureSnapshot(options) {
       collectionRetries: raw.collectionRetries || []
     },
     schematic: normalizedSchematic,
-    pcb: normalizePcb(raw.pcb),
+    pcb: normalizedPcb,
     collectionStatus: raw.collectionStatus || {}
   };
 }

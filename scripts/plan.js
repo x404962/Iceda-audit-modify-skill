@@ -5881,6 +5881,41 @@ function buildPcbAction(context) {
           }
         };
       }
+      // 2027-01-01：幂等保护——内容/样式/位置与基线一致且无需重定位时不生成空动作，避免每次 modify 重复改写同一丝印戳。
+      const sameNumber = (left, right) => {
+        const a = finiteNumber(left);
+        const b = finiteNumber(right);
+        if (a === null || b === null) return a === b;
+        return Math.abs(a - b) <= 0.01;
+      };
+      const unchangedMarker = !relocated
+        && common.text(existing.Text) === content
+        && sameNumber(existing.X, merged.X)
+        && sameNumber(existing.Y, merged.Y)
+        && common.text(existing.FontFamily || 'default').toLowerCase() === commonParams.fontFamily
+        && sameNumber(existing.FontSize, commonParams.fontSize)
+        && sameNumber(existing.LineWidth, commonParams.lineWidth)
+        && sameNumber(existing.AlignMode, commonParams.alignMode)
+        && sameNumber(existing.Rotation === undefined ? 0 : existing.Rotation, commonParams.rotation)
+        && Boolean(existing.Reverse) === commonParams.reverse
+        && sameNumber(existing.Expansion === undefined ? 0 : existing.Expansion, commonParams.expansion)
+        && Boolean(existing.Mirror) === commonParams.mirror
+        && Boolean(existing.PrimitiveLock) === commonParams.primitiveLock;
+      if (unchangedMarker) {
+        return {
+          skipped: {
+            target: 'pcb.modify_string',
+            reason: '板级版本丝印的内容、样式与位置均与本次实时版本一致，无需重复修改。',
+            evidence: {
+              primitiveId: existingId,
+              x: merged.X,
+              y: merged.Y,
+              content,
+              unchanged: true
+            }
+          }
+        };
+      }
       return {
         action: {
           id: 'ACT-002',

@@ -1505,7 +1505,7 @@ test('位号归属：真实 555 快照审计告警且自动归位计划通过 va
   if (!localArtifactAvailable(snapshotFile)) return;
   const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
   const audit = auditLib.auditSnapshot(snapshot);
-  assert.strictEqual(audit.rules.length, 40, '新增两条规则后应为 40 条规则');
+  assert.strictEqual(audit.rules.length, 41, '新增两条规则后应为 41 条规则');
   const rule = audit.rules.find((item) => item.id === 'pcb_designator_association');
   assert.ok(rule, '缺少 pcb_designator_association 规则');
   assert.strictEqual(rule.status, 'warning');
@@ -1655,7 +1655,7 @@ test('BOM 选型纯函数：规格/封装解析、阶梯价、等效替代过滤
   }
 });
 
-test('BOM 审计规则：合成快照 + 报价证据生成 sch_bom_cost_stock（warning/pass/unknown/not_applicable）并计入 40 条规则', () => {
+test('BOM 审计规则：合成快照 + 报价证据生成 sch_bom_cost_stock（warning/pass/unknown/not_applicable）并计入 41 条规则', () => {
   const auditLib = require('../scripts/audit.js');
   const snapshot = designatorSnapshot();
   snapshot.schematic.bom = {
@@ -1693,7 +1693,7 @@ test('BOM 审计规则：合成快照 + 报价证据生成 sch_bom_cost_stock（
     ]
   };
   const warningAudit = auditLib.auditSnapshot(snapshot, { bomQuote: warningQuote });
-  assert.strictEqual(warningAudit.rules.length, 40);
+  assert.strictEqual(warningAudit.rules.length, 41);
   const costRule = warningAudit.rules.find((rule) => rule.id === 'sch_bom_cost_stock');
   assert.ok(costRule, '缺少 sch_bom_cost_stock 规则');
   assert.strictEqual(costRule.status, 'warning');
@@ -1769,7 +1769,7 @@ test('报告渲染：输出位号丝印归属与近位归位、物料价格/库�
   assert.ok(md.includes('## 物料价格与库存对比及最优搭配'), '必须输出物料价格/库存章节');
   assert.ok(md.includes('replace-cheaper') && md.includes('C104'), '必须输出最优搭配建议');
   assert.ok(md.includes('不自动改写 BOM'), '必须声明只读建议边界');
-  assert.ok(md.includes('## 40 条规则实时证据'), '规则章节标题随实时规则数动态输出 40');
+  assert.ok(md.includes('## 41 条规则实时证据'), '规则章节标题随实时规则数动态输出 41');
 });
 
 test('集成守卫：run.js 采集 bomQuote 并传给审计/计划/报告；plan/audit/report 新特性源码齐备', () => {
@@ -1829,7 +1829,7 @@ test('电源布局与回流：去耦同网焊盘距、电源网线宽/过孔统�
     attributes: [], designators: [], netlist: {}, drc: { status: 'passed', totalCount: 0, groups: [] }
   };
   const audit = auditLib.auditSnapshot(snapshot);
-  assert.strictEqual(audit.rules.length, 40, '本次优化不新增规则，总数保持 40 条');
+  assert.strictEqual(audit.rules.length, 41, '本次优化不新增规则，总数保持 41 条');
   const placement = audit.rules.find((rule) => rule.id === 'pcb_placement_rational');
   assert.strictEqual(placement.status, 'warning');
   assert.strictEqual(placement.metrics.decouplingCount, 2);
@@ -2036,12 +2036,12 @@ test('模型兼容：跨模型入口文件完整、SKILL frontmatter 合规、CL
   assert.ok(skill.includes(`version: "${pkg.version}"`), 'SKILL.md metadata.version 必须与 package.json 一致');
 });
 
-test('鲁棒性：schema 正确但集合/meta 缺失的残缺快照不崩（审计 40 条规则、计划无 TypeError）', () => {
+test('鲁棒性：schema 正确但集合/meta 缺失的残缺快照不崩（审计 41 条规则、计划无 TypeError）', () => {
   const auditLib = require('../scripts/audit.js');
   const planLib = require('../scripts/plan.js');
   const minimal = { schema: 'jlc-eda-live/snapshot/1', schematic: {}, pcb: {} };
   const audit = auditLib.auditSnapshot(minimal);
-  assert.strictEqual(audit.rules.length, 40, '残缺快照仍应输出 40 条规则');
+  assert.strictEqual(audit.rules.length, 41, '残缺快照仍应输出 41 条规则');
   assert.ok(audit.rules.every((rule) => rule && rule.id));
   let planError = null;
   try { planLib.buildPlan({ snapshot: minimal, audit }); } catch (error) { planError = error; }
@@ -2188,7 +2188,7 @@ test('布线精简：审计规则 pcb_routing_clean 自动给出几何指标/候
   assert.ok(rule.metrics.unnecessaryBendCount >= 4, '应统计不必要弯折');
   assert.ok(rule.metrics.beautifyCandidateCount >= 1, '应统计可安全精简候选');
   assert.ok(rule.metrics.traceComponentInterferenceCount >= 1, '应统计异网走线穿越器件本体');
-  assert.strictEqual(audit.rules.length, 40, '规则总数保持 40 条');
+  assert.strictEqual(audit.rules.length, 41, '规则总数保持 41 条');
   const straightPcb = {
     boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
     components: [], vias: [],
@@ -2606,6 +2606,123 @@ test('复核要点 N1/N2/N3：报告状态映射、默认优先级、旋转焊�
   assert.ok(reportSrc.includes('thermalStatusOf') && reportSrc.includes('applied（已添加）') && reportSrc.includes('planned'), '报告必须把候选 planned 状态与执行结果合并显示');
   const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
   assert.ok(planSrc.includes('可能仅有数十 mil'), '板框建议必须注明保留布局时收缩/圆角幅度受限');
+});
+
+test('PCB 层叠结构与多层专项：静态解析层数/铜厚/介质/规则，按实际层数适配并由报告输出缺失项与人工复核矩阵', () => {
+  const structureLib = require('../scripts/pcb-structure.js');
+  const auditLib = require('../scripts/audit.js');
+  const reportLib = require('../scripts/report.js');
+  const rec = (header, body) => JSON.stringify(header) + '||' + JSON.stringify(body) + '|';
+  const layerRec = (id, type, name, use) => rec({ type: 'LAYER', id: JSON.stringify(['LAYER', id]) }, { layerId: id, layerType: type, layerName: name, use });
+  const physRec = (id, thickness, material, permittivity, zIndex) => rec(
+    { type: 'LAYER_PHYS', id: JSON.stringify(['LAYER_PHYS', id]) },
+    { thickness, material: material === undefined ? null : material, permittivity: permittivity === undefined ? null : permittivity, lossTangent: permittivity === undefined ? null : 0.02, zIndex }
+  );
+  const twoLayerText = [
+    rec({ type: 'DOCHEAD', ticket: 1 }, { docType: 'PCB', uuid: 'pcb-two' }),
+    layerRec(1, 'TOP', 'Top Layer', true),
+    layerRec(2, 'BOTTOM', 'Bottom Layer', true),
+    layerRec(15, 'SIGNAL', 'Inner1', false),
+    layerRec(361, 'SUBSTRATE', 'Dielectric1', false),
+    physRec(1, 1.379, null, null, 1000),
+    physRec(361, 59.449, 'FR4', 4.5, 1001),
+    physRec(2, 1.378, null, null, 9000),
+    rec({ type: 'RULE_TEMPLATE', id: 'RULE_TEMPLATE' }, { name: 'JLCPCB Capability(Two Layers Board)' }),
+    rec({ type: 'RULE', id: JSON.stringify(['RULE', 'BLIND', 'blindVia']) }, { ruleState: 'DEFAULT', ruleContext: { blinds: { content: [] } } }),
+    rec({ type: 'RULE', id: JSON.stringify(['RULE', 'RADIUS', 'viaSize']) }, { ruleState: 'DEFAULT', ruleContext: { unit: 'mm', minRadius: 9.8425, defRadius: 12.0079, minInner: 5.9055, defInner: 6.0039 } })
+  ].join('\n');
+  const twoSections = structureLib.splitPcbSections(structureLib.parseEpcb2Text(twoLayerText));
+  assert.strictEqual(twoSections.length, 1);
+  assert.strictEqual(twoSections[0].docUuid, 'pcb-two');
+  const twoPcb = { lines: [{ Layer: 1 }], pads: [], vias: [{ ViaType: 0 }], nets: ['GND', 'VCC'] };
+  const twoStructure = structureLib.buildPcbStructure(twoSections[0].records, { file: 'pcb/two.epcb2', projectRoot: 'C:/proj', docUuid: 'pcb-two', pcb: twoPcb });
+  assert.strictEqual(twoStructure.actualCopperLayerCount, 2, '未启用内层不应计入实际层数');
+  assert.strictEqual(twoStructure.stackup.totalThicknessMil, 62.206, '总厚应仅统计铜层+介质层');
+  assert.strictEqual(twoStructure.stackup.symmetric, true, '1.379/1.378mil 铜厚应按对称处理');
+  assert.deepStrictEqual(twoStructure.missingParams, [], '完整两层叠层不应有缺失项');
+  assert.strictEqual(twoStructure.rules.template, 'JLCPCB Capability(Two Layers Board)');
+
+  const fourLayerText = [
+    rec({ type: 'DOCHEAD', ticket: 1 }, { docType: 'PCB', uuid: 'pcb-four' }),
+    layerRec(1, 'TOP', 'Top Layer', true),
+    layerRec(15, 'SIGNAL', 'Inner1', true),
+    layerRec(16, 'SIGNAL', 'Inner2', true),
+    layerRec(2, 'BOTTOM', 'Bottom Layer', true),
+    layerRec(361, 'SUBSTRATE', 'Dielectric1', false),
+    layerRec(362, 'SUBSTRATE', 'Dielectric2', false),
+    layerRec(363, 'SUBSTRATE', 'Dielectric3', false),
+    physRec(1, 1.4, null, null, 1000),
+    physRec(361, 10, 'FR4', 4.3, 1001),
+    physRec(15, 0.7, null, null, 2000),
+    physRec(362, 20, 'FR4', 4.3, 2001),
+    physRec(16, 0.7, null, null, 3000),
+    physRec(363, 10, 'FR4', 4.3, 3001),
+    physRec(2, 1.4, null, null, 9000),
+    rec({ type: 'RULE_TEMPLATE', id: 'RULE_TEMPLATE' }, { name: 'JLCPCB Capability(Four Layers Board)' })
+  ].join('\n');
+  const fourSection = structureLib.splitPcbSections(structureLib.parseEpcb2Text(fourLayerText))[0];
+  const fourStructure = structureLib.buildPcbStructure(fourSection.records, { file: 'pcb/four.epcb2', projectRoot: 'C:/proj', docUuid: 'pcb-four', pcb: { lines: [{ Layer: 1 }], pads: [], vias: [], nets: [] } });
+  assert.strictEqual(fourStructure.actualCopperLayerCount, 4, '启用 2 个内层后应识别为 4 层板');
+  assert.strictEqual(fourStructure.stackup.symmetric, true, '四层镜像铜厚/介质应判定对称');
+  assert.deepStrictEqual(fourStructure.missingParams, []);
+  const fourAsym = JSON.parse(JSON.stringify(fourStructure));
+  fourAsym.stackup.entries.find((entry) => entry.layerId === 2).thickness = 2.8;
+  fourAsym.stackup.symmetric = false;
+  const fourMissing = JSON.parse(JSON.stringify(fourStructure));
+  fourMissing.missingParams = ['介质厚度/介电常数: Dielectric2'];
+
+  const baseSnap = (structure) => ({
+    schema: 'jlc-eda-live/snapshot/1',
+    meta: { label: 'structure-test', project: { name: 'fixture' } },
+    schematic: {},
+    pcb: {
+      boardBounds: { minX: 0, minY: 0, maxX: 400, maxY: 300, width: 400, height: 300 },
+      components: [], componentPins: {}, pads: [], vias: [{ ViaType: 0, Net: 'GND', X: 10, Y: 10, HoleDiameter: 12, Diameter: 24 }],
+      lines: [{ Layer: 1, Net: 'VCC', StartX: 0, StartY: 0, EndX: 10, EndY: 0, LineWidth: 10 }],
+      nets: ['GND', 'VCC'], pours: [], poured: [], fills: [], regions: [],
+      polylines: [], arcs: [], strings: [], attributes: [], bom: { rows: [] }, structure
+    }
+  });
+  const twoAudit = auditLib.auditSnapshot(baseSnap(twoStructure));
+  assert.strictEqual(twoAudit.rules.length, 41);
+  const twoRule = twoAudit.rules.find((rule) => rule.id === 'pcb_structure_stackup');
+  assert.strictEqual(twoRule.status, 'pass', '两层完整层叠应通过结构检查: ' + JSON.stringify(twoRule.metrics && twoRule.metrics.missingParams));
+  assert.strictEqual(twoRule.metrics.layerCount, 2);
+  assert.strictEqual(twoRule.metrics.domains.si.status, 'not_applicable', '两层低速度板 SI 不应伪造为 PASS');
+  assert.strictEqual(twoRule.metrics.domains.pi.status, 'manual', '未仿真 PI 必须保持 MANUAL');
+  assert.strictEqual(twoRule.metrics.domains.emi.status, 'manual');
+  assert.strictEqual(twoRule.metrics.domains.via.status, 'pass');
+
+  const fourSnap = baseSnap(fourStructure);
+  fourSnap.pcb.lines = [{ Layer: 15, Net: 'VCC', StartX: 0, StartY: 0, EndX: 10, EndY: 0, LineWidth: 10 }];
+  const fourAudit = auditLib.auditSnapshot(fourSnap);
+  const fourRule = fourAudit.rules.find((rule) => rule.id === 'pcb_structure_stackup');
+  assert.strictEqual(fourRule.metrics.layerCount, 4);
+  assert.strictEqual(fourRule.status, 'warning', '四层内层信号线未见 GND/PWR 参考平面应给出 warning，同时列出缺失证据');
+  assert.ok(fourRule.metrics.missingParams.some((item) => /内层 GND\/电源平面/.test(item)), '应明确列出内层参考平面缺失证据');
+  assert.ok(fourRule.metrics.domains.si.status === 'not_applicable' || fourRule.metrics.domains.si.status === 'manual');
+
+  const asymSnap = baseSnap(fourAsym);
+  const asymRule = auditLib.auditSnapshot(asymSnap).rules.find((rule) => rule.id === 'pcb_structure_stackup');
+  assert.strictEqual(asymRule.status, 'warning', '层叠不对称应给出 warning');
+  const missingRule = auditLib.auditSnapshot(baseSnap(fourMissing)).rules.find((rule) => rule.id === 'pcb_structure_stackup');
+  assert.strictEqual(missingRule.status, 'manual', '缺失介质参数应降级 manual 而不是猜测通过');
+  const legacyRule = auditLib.auditSnapshot({ schema: 'jlc-eda-live/snapshot/1', schematic: {}, pcb: {} }).rules.find((rule) => rule.id === 'pcb_structure_stackup');
+  assert.strictEqual(legacyRule.status, 'manual', '无结构数据快照不得臆测层数，应 manual');
+
+  const report = reportLib.renderReport({
+    mode: 'modify', stage: 'complete', ok: true, startedAt: 't0', finishedAt: 't1',
+    beforeAudit: twoAudit, afterAudit: twoAudit, beforeSnapshot: baseSnap(twoStructure), afterSnapshot: baseSnap(twoStructure),
+    applyResult: { actions: [] }, plan: { actions: [], skipped: [] }
+  });
+  assert.ok(report.includes('## PCB 层叠结构与多层专项检查'), '报告应输出层叠结构专项章节');
+  assert.ok(report.includes('实际铜层：**2 层**') && report.includes('层叠结构表'), '报告应包含层数与层叠表');
+  assert.ok(report.includes('不代表 SI、PI、EMI/EMC 和热设计已验证通过'), '报告必须声明 DRC 通过不代表仿真验证');
+  assert.ok(report.includes('MANUAL') && report.includes('N/A'), '报告应保留人工复核与 N/A 域状态');
+  const snapshotSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'snapshot.js'), 'utf8');
+  assert.ok(snapshotSrc.includes('collectPcbStructure'), 'snapshot.js 必须接入 pcb-structure 静态识别');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(planSrc.includes('unchangedMarker') && planSrc.includes('无需重复修改'), 'plan.js 必须对内容/样式/位置一致的 PCB 版本丝印做幂等跳过，避免每轮重复空动作');
 });
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);

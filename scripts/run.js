@@ -1945,7 +1945,7 @@ function buildCapabilities() {
       shell: 'any shell able to execute node (PowerShell, cmd, bash, sh)'
     },
     modes: [
-      { name: 'inspect', default: false, mutatesProject: false, summary: '只读巡检：强制新会话快照 + 40 条规则审计 + BOM 只读询价 + 报告 / Read-only snapshot, 40-rule audit, read-only BOM quote, report.' },
+      { name: 'inspect', default: false, mutatesProject: false, summary: '只读巡检：强制新会话快照 + 41 条规则审计 + BOM 只读询价 + 报告 / Read-only snapshot, 41-rule audit, read-only BOM quote, report.' },
       { name: 'preflight', default: false, mutatesProject: false, summary: '只读预检：复用快照/审计/指纹校验备份、旧框来源闭环与计划 6 项门禁，输出 preflight.json / Read-only preflight gates and preflight.json.' },
       { name: 'modify', default: true, mutatesProject: true, summary: '默认：备份→快照→审计→白名单计划→实时修改/保存→全新会话回读→报告 / Default guarded modify with backup, plan, apply, fresh-session readback, report.' },
       { name: 'apply', default: false, mutatesProject: true, summary: '执行 --plan 与 --baseline 指定的外部计划并强制新会话回读 / Execute an external plan against its baseline and verify by fresh-session readback.' }
@@ -1963,7 +1963,7 @@ function buildCapabilities() {
         { name: 'result.json', schema: RUN_SCHEMA, description: '运行摘要；含 ok/stage/failures/artifacts/summaries/readback/nextSteps / Run summary with machine-readable nextSteps.' },
         { name: 'report.md', schema: 'jlc-eda-live/report/1', description: '带证据链的 Markdown 报告 / Evidence-backed Markdown report.' },
         { name: 'before-snapshot.json', schema: 'jlc-eda-live/snapshot/1', description: '修改前实时快照 / Pre-change live snapshot.' },
-        { name: 'before-audit.json', schema: 'jlc-eda-live/audit/1', description: '修改前审计（40 条规则）/ Pre-change audit.' },
+        { name: 'before-audit.json', schema: 'jlc-eda-live/audit/1', description: '修改前审计（41 条规则）/ Pre-change audit.' },
         { name: 'plan.json', schema: 'jlc-eda-live/plan/1', description: '白名单受限计划与建议 / Whitelisted plan and advice.' },
         { name: 'layout-manifest.json', schema: 'jlc-eda-live/layout-manifest/v1', description: '供模型生成布局计划的 PCB 清单（mil）/ PCB layout manifest for model-generated plans.' },
         { name: 'pcb-layout-suggestion.json', schema: 'jlc-eda-live/pcb-layout-plan/v1', description: '可直接经 --pcb-layout-plan 回灌的布局建议 / Directly feedable layout suggestion plan.' },

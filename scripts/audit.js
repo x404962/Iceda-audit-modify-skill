@@ -3625,6 +3625,245 @@ function auditSnapshot(snapshot, options) {
     metrics: { bomOk: pcbBom.ok === true, netlistOk: pcbNetlist.ok === true }
   }));
 
+  // 2027-01-01：PCB 层叠结构自动识别与按实际层数适配的多层专项检查（不新增改写动作）。
+  // 只读取工程 pcb/*.epcb2 的 LAYER/LAYER_PHYS/RULE 证据；缺失项显式列出，不臆测层数/参数。
+  const structure = pcb && pcb.structure && typeof pcb.structure === 'object' ? pcb.structure : null;
+  let structureRule;
+  if (!structure || structure.parsed !== true) {
+    const structureError = structure && structure.error ? String(structure.error) : '快照未包含 pcb.structure 层叠静态数据';
+    const structureMissing = structure && Array.isArray(structure.missingParams) && structure.missingParams.length
+      ? structure.missingParams.slice()
+      : ['PCB 层叠/层数/层类型/铜厚/介质/规则数据'];
+    structureRule = makeRule({
+      id: 'pcb_structure_stackup',
+      category: 'PCB 工艺与可靠性',
+      group: '扩展检查',
+      name: 'PCB 层叠结构与多层专项适配',
+      actionType: '需工程判断',
+      severity: 'warning',
+      status: 'manual',
+      evidence: [
+        evidence('pcb.structure', `未取得可解析的工程层叠结构数据（${structureError}）；无法确认实际层数，不套用两层或多层规则。缺失项：${structureMissing.join('；')}。`, {
+          parsed: false,
+          error: structureError,
+          missingParams: structureMissing
+        })
+      ],
+      suggestion: '确认工程存在 pcb/*.epcb2 且 DOCHEAD docType=PCB 段包含 LAYER/LAYER_PHYS/RULE 记录后重新采集快照；层数/层叠确认前仅执行通用检查，SI/PI/EMI/热与阻抗/差分保持人工复核，不得把未仿真项标为通过。',
+      metrics: {
+        available: false,
+        parsed: false,
+        layerCount: null,
+        missingParams: structureMissing,
+        designInputsUnmodeled: []
+      }
+    });
+  } else {
+    const structureWarnings = [];
+    const structureManualNotes = [];
+    const structureMissing = Array.isArray(structure.missingParams) ? structure.missingParams.slice() : [];
+    const copperLayers = Array.isArray(structure.copperLayers) ? structure.copperLayers : [];
+    const layerCount = common.finite(structure.actualCopperLayerCount);
+    const stackup = structure.stackup || {};
+    const stackupEntries = Array.isArray(stackup.entries) ? stackup.entries : [];
+    const innerCopperLayers = Array.isArray(structure.innerCopperLayers) ? structure.innerCopperLayers : [];
+    const innerIds = new Set(innerCopperLayers.map((layer) => Number(layer.id)));
+    const viaList = Array.isArray(pcb.vias) ? pcb.vias : [];
+    const viaTypeCounts = {};
+    for (const via of viaList) {
+      const rawType = common.finite(via && via.ViaType);
+      const key = String(rawType === null ? 0 : rawType);
+      viaTypeCounts[key] = (viaTypeCounts[key] || 0) + 1;
+    }
+    const nonThroughViaCount = Object.entries(viaTypeCounts)
+      .filter(([key]) => Number(key) !== 0)
+      .reduce((sum, [, count]) => sum + count, 0);
+    const blindRuleInfo = structure.viaDesignRules || {};
+    const blindViaDefsCount = common.finite(blindRuleInfo.blindViaDefsCount) || 0;
+    if (layerCount === null || layerCount < 2) {
+      structureMissing.push('有效铜层数（无法识别至少 TOP/BOTTOM 两层）');
+    }
+    const viaWarnings = [];
+    if (layerCount !== null && layerCount <= 2 && nonThroughViaCount > 0) {
+      viaWarnings.push(`两层板出现 ${nonThroughViaCount} 个非通孔过孔（ViaType≠0），需确认盲/埋孔工艺与板厂能力`);
+    }
+    if (layerCount !== null && layerCount >= 4 && nonThroughViaCount > 0) {
+      if (blindViaDefsCount === 0) {
+        viaWarnings.push(`使用 ${nonThroughViaCount} 个非通孔过孔但 blindVia 规则未定义任何盲/埋孔（制造可行性与压合工艺需确认）`);
+      } else {
+        structureManualNotes.push(`使用 ${nonThroughViaCount} 个非通孔过孔，blindVia 规则已定义 ${blindViaDefsCount} 项；残桩/压合/对准与跨层回流仍需工艺确认`);
+      }
+    }
+    if (stackup.symmetric === false) {
+      structureWarnings.push('层叠铜厚/介质厚度上下不对称（对称性偏差超过 5%），存在翘曲/层压应力风险');
+    } else if (stackup.symmetric === null && layerCount !== null && layerCount >= 2) {
+      structureManualNotes.push('层叠对称性所需铜厚/介质厚度数据不完整，无法判定对称性');
+    }
+    // 4 层及以上：从实时铜面图元检查内层参考/电源平面分配与相邻参考。
+    const innerPlaneLayers = new Map();
+    if (innerIds.size) {
+      for (const source of [...(pcb.pours || []), ...(pcb.poured || []), ...(pcb.fills || []), ...(pcb.regions || [])]) {
+        const layer = common.finite(source && source.Layer);
+        const net = common.text(source && source.Net);
+        if (layer === null || !innerIds.has(layer)) continue;
+        if (!isGroundNetName(net) && !isPowerNetName(net)) continue;
+        if (!innerPlaneLayers.has(layer)) innerPlaneLayers.set(layer, new Set());
+        innerPlaneLayers.get(layer).add(net);
+      }
+    }
+    const innerLayersWithLines = new Set((pcb.lines || [])
+      .map((line) => common.finite(line && line.Layer))
+      .filter((layer) => layer !== null && innerIds.has(layer)));
+    const innerPlaneSummary = innerCopperLayers.map((layer) => ({
+      id: layer.id,
+      name: layer.name,
+      hasSignalLines: innerLayersWithLines.has(Number(layer.id)),
+      planeNets: innerPlaneLayers.has(Number(layer.id))
+        ? [...innerPlaneLayers.get(Number(layer.id))].sort()
+        : []
+    }));
+    if (layerCount !== null && layerCount >= 4) {
+      if (innerCopperLayers.length === 0) {
+        structureMissing.push('内层铜层定义（实际层数≥4 但未发现启用的内层 SIGNAL/PLANE 层）');
+      }
+      if (innerPlaneLayers.size === 0) {
+        structureManualNotes.push('内层未发现 GND/PWR 铜面对象（铺铜/填充/区域），无法从实时图元确认内层参考平面与电源平面分配');
+        structureMissing.push('内层 GND/电源平面的网络分配证据');
+      }
+      const innerSignalNoPlane = innerPlaneSummary
+        .filter((item) => item.hasSignalLines && item.planeNets.length === 0)
+        .map((item) => `${item.name}(L${item.id})`);
+      if (innerSignalNoPlane.length) {
+        structureWarnings.push(`内层信号层 ${innerSignalNoPlane.join('、')} 未见 GND/PWR 参考平面证据，跨层/回流路径需确认`);
+      }
+    }
+    if (!structure.rules || !(common.finite(structure.rules.count) > 0)) {
+      structureMissing.push('工程 DRC/设计规则记录（RULE）');
+    }
+
+    const diffRule = rules.find((rule) => rule.id === 'pcb_diff_route') || null;
+    const impedanceRule = rules.find((rule) => rule.id === 'pcb_impedance_control') || null;
+    const groundRule = rules.find((rule) => rule.id === 'pcb_ground_return') || null;
+    const dfmRule = rules.find((rule) => rule.id === 'pcb_dfm') || null;
+    const manufactureRule = rules.find((rule) => rule.id === 'pcb_manufacture_data') || null;
+    const highSpeedNets = [...new Set((pcb.nets || [])
+      .map((net) => (typeof net === 'string' ? net : common.text(net && (net.Name || net.Net || net.name))))
+      .filter((name) => name && /(CLK|CLOCK|USB|HDMI|LVDS|ETH|MIPI|DIFF|D\+$|D-$|TX|RX|SDA|SCL|SPI|SCK|MISO|MOSI)/i.test(name)))];
+    const siNeeded = highSpeedNets.length > 0
+      || Boolean(diffRule && diffRule.status !== 'not_applicable')
+      || Boolean(impedanceRule && impedanceRule.status !== 'not_applicable');
+    const stackupComplete = structureMissing.length === 0;
+    const domains = {
+      si: {
+        status: siNeeded ? 'manual' : 'not_applicable',
+        detail: siNeeded
+          ? `识别到潜在高速/时钟/差分对象（${highSpeedNets.join('/') || '规则要求'}）；未执行 SI 仿真/阻抗计算，必须人工或仿真复核，DRC 通过不代表 SI 通过。`
+          : `实际 ${layerCount === null ? '未知' : layerCount} 层且未识别到高速/时钟/差分网络或阻抗控制要求；未执行 SI 仿真，N/A 不代表已做 SI 验证。`
+      },
+      pi: {
+        status: 'manual',
+        detail: '未执行载流/压降/IR drop/温升仿真；现有 pcb_trace_width / pcb_via_reliability / pcb_ground_return 仅为规则检查，电源/地平面分配与载流仍需工程判断。'
+      },
+      emi: {
+        status: 'manual',
+        detail: '未执行 EMI/EMC 仿真、近场或辐射评估；跨分割走线、开关电源高频回路面积、接口防护与地平面分割需人工复核。'
+      },
+      thermal: {
+        status: 'manual',
+        detail: '未执行热仿真；铜厚/载流/散热过孔/温升与局部发热需工程判断。'
+      },
+      via: {
+        status: viaWarnings.length ? 'warning' : 'pass',
+        detail: viaWarnings.length
+          ? viaWarnings.join('；')
+          : `共 ${viaList.length} 个过孔，ViaType 统计 ${Object.entries(viaTypeCounts).map(([key, count]) => `${key}=${count}`).join('、') || '无'}；${layerCount !== null && layerCount <= 2 ? '两层板仅使用通孔（ViaType=0）符合工艺习惯' : '孔型/残桩/跨层回流需结合叠层与仿真复核'}。`
+      },
+      manufacture: {
+        status: dfmRule ? dfmRule.status : 'manual',
+        detail: `实时 DFM=${dfmRule ? dfmRule.status : '未取得'}；完整制造数据=${manufactureRule ? manufactureRule.status : '未取得'}；规则模板=${structure.rules && structure.rules.template ? structure.rules.template : '未取得'}。`
+      }
+    };
+    const overallStatus = structureWarnings.length
+      ? 'warning'
+      : (!stackupComplete || structureManualNotes.length ? 'manual' : 'pass');
+    const layerLabel = layerCount === null ? '未取得' : `${layerCount} 层`;
+    const copperNames = copperLayers.map((layer) => `${layer.name}(L${layer.id})`).join('、') || '未取得';
+    const totalThickness = common.finite(stackup.totalThicknessMil);
+    const ruleTemplate = structure.rules && structure.rules.template || '未取得';
+    const metrics = {
+      available: true,
+      parsed: true,
+      layerCount,
+      copperLayers,
+      layerNames: copperLayers.map((layer) => `${layer.name}(L${layer.id})`),
+      stackup,
+      stackupComplete,
+      viaSummary: {
+        total: viaList.length,
+        viaTypeCounts,
+        nonThroughViaCount,
+        blindViaRulePresent: blindRuleInfo.blindViaRulePresent === true,
+        blindViaDefsCount
+      },
+      innerPlaneSummary,
+      rulesTemplate: ruleTemplate,
+      rulesCount: structure.rules && common.finite(structure.rules.count) || 0,
+      ruleStates: (structure.rules && Array.isArray(structure.rules.list) ? structure.rules.list : [])
+        .reduce((acc, rule) => { const key = `${rule.category}/${rule.name}=${rule.state}`; acc.push(key); return acc; }, []),
+      board: {
+        bounds: pcb.boardBounds || null,
+        outlineCount: Array.isArray(pcb.polylines) ? pcb.polylines.length : 0,
+        viaCount: viaList.length,
+        netCount: Array.isArray(pcb.nets) ? pcb.nets.length : 0,
+        componentCount: Array.isArray(pcb.components) ? pcb.components.length : 0,
+        padCount: Array.isArray(pcb.pads) ? pcb.pads.length : 0
+      },
+      gndCopperLayers: groundRule && groundRule.metrics ? groundRule.metrics.gndCopperLayers || [] : [],
+      highSpeedNets,
+      domains,
+      warnings: structureWarnings.concat(viaWarnings),
+      manualNotes: structureManualNotes,
+      missingParams: structureMissing,
+      designInputsUnmodeled: Array.isArray(structure.designInputsUnmodeled) ? structure.designInputsUnmodeled : [],
+      source: structure.source || null
+    };
+    const evidenceRows = [
+      evidence('pcb.structure', `自动识别实际铜层 ${layerLabel}：${copperNames}；层叠条目 ${stackupEntries.length} 项（铜厚 ${(stackup.copperThicknessMil || []).join('/') || '未取得'}mil，介质 ${(stackup.dielectricThicknessMil || []).join('/') || '未取得'}mil，总厚约 ${totalThickness === null ? '未取得' : totalThickness}mil）；对称性=${stackup.symmetric === null ? '未取得' : stackup.symmetric}；规则模板=${ruleTemplate}（${metrics.rulesCount} 条规则）；过孔 ${viaList.length} 个（ViaType ${Object.entries(viaTypeCounts).map(([key, count]) => `${key}=${count}`).join('、') || '无'}）。`, {
+        layerCount,
+        copperLayers,
+        stackup,
+        rulesTemplate: ruleTemplate,
+        rulesCount: metrics.rulesCount,
+        viaSummary: metrics.viaSummary,
+        board: metrics.board,
+        source: metrics.source
+      }),
+      evidence('pcb.structure+audit', `专项状态：SI=${domains.si.status}、PI=${domains.pi.status}、EMI/EMC=${domains.emi.status}、热=${domains.thermal.status}、过孔=${domains.via.status}、制造/DFM=${domains.manufacture.status}；结构/规则缺失项 ${structureMissing.length} 项；警告 ${metrics.warnings.length} 条；人工复核 ${structureManualNotes.length} 条；未建模输入 ${metrics.designInputsUnmodeled.length} 项。`, {
+        domains,
+        warnings: metrics.warnings,
+        manualNotes: structureManualNotes,
+        missingParams: structureMissing,
+        designInputsUnmodeled: metrics.designInputsUnmodeled,
+        innerPlaneSummary
+      })
+    ];
+    structureRule = makeRule({
+      id: 'pcb_structure_stackup',
+      category: 'PCB 工艺与可靠性',
+      group: '扩展检查',
+      name: 'PCB 层叠结构与多层专项适配',
+      actionType: '需工程判断',
+      severity: 'warning',
+      status: overallStatus,
+      evidence: evidenceRows,
+      suggestion: layerCount !== null && layerCount <= 2
+        ? `按实际 ${layerCount} 层板规则检查：保持底层/顶层 GND 回流连续、减少非 GND 走线切割参考区；两层板无内层参考平面，不套用多层盲埋孔/内电层规则；若升级为多层需重新评估层叠、阻抗与差分。SI/PI/EMI/热未仿真，须保留人工复核。${structureMissing.length ? ` 缺失项：${structureMissing.join('；')}。` : ''}`
+        : `按实际 ${layerLabel} 板规则检查：确认每个信号层相邻连续参考平面、电源/地平面分配与层叠对称性；核对阻抗/差分规则、盲埋孔工艺与残桩；SI/PI/EMI/热未仿真，须保留人工复核。${structureMissing.length ? ` 缺失项：${structureMissing.join('；')}。` : ''}`,
+      metrics
+    });
+  }
+  rules.push(structureRule);
+
   const counts = {};
   for (const rule of rules) counts[rule.status] = (counts[rule.status] || 0) + 1;
   const actionCounts = {};

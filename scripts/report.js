@@ -994,6 +994,80 @@ function renderBoardFitAndThermalSection(d, push) {
   }
 }
 
+function renderPcbStructureSection(d, push) {
+  const rule = ruleById(d.afterAudit, 'pcb_structure_stackup') || ruleById(d.beforeAudit, 'pcb_structure_stackup');
+  const snapshot = d.afterSnapshot || d.beforeSnapshot || null;
+  const structure = snapshot && snapshot.pcb && snapshot.pcb.structure ? snapshot.pcb.structure : null;
+  if (!rule && !structure) return;
+  const m = rule && rule.metrics ? rule.metrics : {};
+  const show = (value) => (value === undefined || value === null || value === '' ? '未取得' : value);
+  const statusLabel = (status) => {
+    const map = { pass: 'PASS', warning: 'WARNING', manual: 'MANUAL', blocked: 'BLOCKED', not_applicable: 'N/A', unknown: 'UNKNOWN', error: 'ERROR' };
+    return map[status] || status || '未取得';
+  };
+  push('## PCB 层叠结构与多层专项检查', '');
+  if (m.available !== true) {
+    push(`- 结构识别：未取得可解析的工程层叠数据（${inline(m.error || (structure && structure.error) || rule && rule.evidence && rule.evidence[0] && rule.evidence[0].summary || '未提供')}）；不猜测实际层数，不套用两层/多层规则。`);
+    push(`- 缺失项：${(m.missingParams || []).length ? m.missingParams.map(inline).join('；') : '层叠结构/层数/层类型/铜厚/介质/规则数据'}。`);
+    push('- SI/PI/EMI/热与阻抗/差分保持人工复核；未仿真项不得标为验证通过。', '');
+    return;
+  }
+  const stackup = m.stackup || {};
+  const entries = Array.isArray(stackup.entries) ? stackup.entries : [];
+  const domains = m.domains || {};
+  const viaSummary = m.viaSummary || {};
+  const board = m.board || {};
+  push(`- 数据来源：${inline(m.source && m.source.file || '未取得')}${m.source && m.source.docUuid ? `（PCB 文档 ${inline(m.source.docUuid)}）` : ''}；规则模板 ${inline(m.rulesTemplate || '未取得')}（${show(m.rulesCount)} 条规则）。`);
+  push(`- 自动识别实际铜层：**${m.layerCount === null || m.layerCount === undefined ? '未取得' : `${m.layerCount} 层`}**（${(m.layerNames || []).join('、') || '未取得'}）；未启用内层不计入实际层数。`);
+  push(`- 板框/机械概览：板框 ${board.bounds ? `${Math.round((board.bounds.width || 0) * 1000) / 1000}×${Math.round((board.bounds.height || 0) * 1000) / 1000}mil` : '未取得'}；轮廓对象 ${show(board.outlineCount)}；器件 ${show(board.componentCount)}；焊盘 ${show(board.padCount)}；网络 ${show(board.netCount)}；过孔 ${show(board.viaCount)}；GND 覆铜层 ${(m.gndCopperLayers || []).length ? m.gndCopperLayers.map((layer) => `L${layer}`).join('/') : '无'}。`);
+  push(`- 板厚/层叠：总厚约 ${show(stackup.totalThicknessMil)}mil（仅统计有厚度的铜层+介质层）；铜厚 ${(stackup.copperThicknessMil || []).join('/') || '未取得'}mil；介质厚度 ${(stackup.dielectricThicknessMil || []).join('/') || '未取得'}mil；对称性 ${stackup.symmetric === null || stackup.symmetric === undefined ? '未取得（数据不完整）' : stackup.symmetric ? '对称（铜厚/介质厚度偏差≤5%）' : '不对称（偏差>5%）'}。`);
+  if (entries.length) {
+    push('', '### 层叠结构表（工程源文件 LAYER/LAYER_PHYS 实时证据）', '');
+    push('| 顺序 | 层ID | 层名 | 类型 | 作用 | 材料 | 厚度(mil) | 介电常数 εr | 损耗角 tanδ |');
+    push('| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: |');
+    for (const entry of entries.slice(0, 40)) {
+      push(`| ${show(entry.order)} | ${show(entry.layerId)} | ${inline(entry.name)} | ${inline(entry.layerType)} | ${inline(entry.role)} | ${inline(entry.material === null ? '未定义（铜箔/未填）' : entry.material)} | ${show(entry.thickness)} | ${show(entry.permittivity)} | ${show(entry.lossTangent)} |`);
+    }
+    push('');
+  }
+  const missingParams = Array.isArray(m.missingParams) ? m.missingParams : [];
+  const unmodeled = Array.isArray(m.designInputsUnmodeled) ? m.designInputsUnmodeled : [];
+  push(`- 结构参数缺失项：${missingParams.length ? missingParams.map(inline).join('；') : '无（工程内层定义/铜厚/介质/规则均已取得）'}。`);
+  push(`- 未建模/未仿真的设计输入（不编造）：${unmodeled.length ? unmodeled.map(inline).join('；') : '无记录'}。`);
+
+  push('', '### 过孔专项检查', '');
+  const viaCounts = Object.entries(viaSummary.viaTypeCounts || {}).map(([key, count]) => `ViaType=${key}:${count}`).join('、') || '无';
+  push(`- 过孔总数 ${show(viaSummary.total)}；${viaCounts}；非通孔 ${show(viaSummary.nonThroughViaCount)} 个；盲/埋孔规则 ${viaSummary.blindViaRulePresent && Number(viaSummary.blindViaDefsCount) > 0 ? `已定义 ${show(viaSummary.blindViaDefsCount)} 项` : '未定义任何盲/埋孔'}；结论 ${statusLabel(domains.via && domains.via.status)}：${inline(domains.via && domains.via.detail || '未取得')}。`);
+  if (m.layerCount !== null && m.layerCount !== undefined && m.layerCount >= 4) {
+    const inner = Array.isArray(m.innerPlaneSummary) ? m.innerPlaneSummary : [];
+    push(`- 内层参考/电源平面证据：${inner.length ? inner.map((item) => `${inline(item.name)}(L${item.id}) 平面网络=${(item.planeNets || []).join('/') || '未识别'}，信号线=${item.hasSignalLines ? '有' : '无'}`).join('；') : '未取得内层铜层'}。`);
+  } else {
+    push('- 内层参考/电源平面：不适用（实际为两层板，无内层铜层；参考回流以顶层/底层 GND 铜面与走线证据为准）。');
+  }
+
+  push('', '### 分层适配检查矩阵（按实际层数执行，不混用规则）', '');
+  push('| 检查域 | 状态 | 证据与边界 |');
+  push('| --- | --- | --- |');
+  const domainRows = [
+    ['信号完整性 SI', domains.si],
+    ['电源完整性 PI', domains.pi],
+    ['EMI/EMC', domains.emi],
+    ['热设计', domains.thermal],
+    ['过孔专项', domains.via],
+    ['制造工艺/DFM', domains.manufacture]
+  ];
+  for (const [label, item] of domainRows) {
+    push(`| ${label} | ${statusLabel(item && item.status)} | ${inline(item && item.detail || '未取得')} |`);
+  }
+  push('');
+  push('- 声明：官方 DRC 通过只代表实时 DRC 规则通过，**不代表 SI、PI、EMI/EMC 和热设计已验证通过**；未执行仿真的项目保持 MANUAL/N/A，不得改写为 PASS。');
+  push(`- 自动优化/修改清单：本次可写动作由计划执行（见“修改动作与回读明细”），结构/层叠检查本身只读、不修改层数、层叠、铜厚、介质、阻抗或载流参数；${m.warnings && m.warnings.length ? `结构警告：${m.warnings.map(inline).join('；')}` : '结构警告：无'}。`);
+  if (m.manualNotes && m.manualNotes.length) push(`- 人工复核事项：${m.manualNotes.map(inline).join('；')}。`);
+  else push('- 人工复核事项：上述 SI/PI/EMI/热/制造域均保留工程判断；高电流载流、安规爬电/电气间隙、板厂工艺能力与完整制造包需人工确认。');
+  const actions = d.applyResult && Array.isArray(d.applyResult.actions) ? d.applyResult.actions : [];
+  push(`- 优化前后对比：结构/层叠为只读检查（层数/层叠/规则未改动）；本次实际修改动作 ${actions.length} 个${actions.length ? `（${actions.map((a) => a.type).join('、')}），修改前后规则状态与指标见“修改前后指标对比”及动作回读明细` : '，修改前后结构证据一致'}。`, '');
+}
+
 function renderBomCostStockSection(d, push) {
   const quote = d.bomQuote || null;
   const rule = ruleById(d.afterAudit, 'sch_bom_cost_stock') || ruleById(d.beforeAudit, 'sch_bom_cost_stock');
@@ -1270,6 +1344,7 @@ function renderReport(data) {
   renderDesignatorAlignSection(d, push);
   renderRoutingOptimizeSection(d, push);
   renderBoardFitAndThermalSection(d, push);
+  renderPcbStructureSection(d, push);
   renderBomCostStockSection(d, push);
 
   push('## 未完成、跳过与需工程判断项', '');
@@ -1306,7 +1381,7 @@ function renderReport(data) {
   renderSilkManualDetail(d, push);
   push('');
 
-  const ruleCountForHeading = ruleSource && Array.isArray(ruleSource.rules) ? ruleSource.rules.length : 40;
+  const ruleCountForHeading = ruleSource && Array.isArray(ruleSource.rules) ? ruleSource.rules.length : 41;
   push(`## ${ruleCountForHeading} 条规则实时证据`, '');
   push('> 状态口径：`manual`、`unknown`、`blocked` 均不能视为通过；`not_applicable` 仅表示当前工程不适用。高风险拓扑、地分割、防反接、差分、重布线与制造包仍需工程判断。', '');
   if (!ruleSource) {

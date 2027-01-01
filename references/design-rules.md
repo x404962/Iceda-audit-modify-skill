@@ -1,6 +1,6 @@
 # 设计规则与判断边界
 
-实时审计固定输出 40 条规则，分为三类：11类基础规范 28 条（原理图 16 条、PCB 12 条）、扩展检查 8 条（原理图 2 条、PCB 6 条）、扩展优化 4 条（PCB 3 条、物料与生产优化 1 条）。规则结论必须来自本次 CLI 实时快照，不使用静态导入或旧 Skill 结果。
+实时审计固定输出 41 条规则，分为三类：11类基础规范 28 条（原理图 16 条、PCB 12 条）、扩展检查 9 条（原理图 2 条、PCB 7 条）、扩展优化 4 条（PCB 3 条、物料与生产优化 1 条）。规则结论必须来自本次 CLI 实时快照，不使用静态导入或旧 Skill 结果。
 
 ## 11类基础规范（28 条）
 
@@ -49,7 +49,7 @@
 - `sch_erc`：原理图 ERC 实时检查。
 - `sch_bom_coverage`：原理图 BOM 覆盖完整。
 
-### PCB 扩展检查（6 条）
+### PCB 扩展检查（7 条）
 
 - `pcb_board_outline`：板框完整性与几何范围。
 - `pcb_drc`：PCB DRC 实时检查。
@@ -57,6 +57,7 @@
 - `pcb_dfm`：DFM 可制造性实时检查。
 - `pcb_bom_consistency`：原理图、PCB、BOM 与网表一致性。
 - `pcb_manufacture_data`：完整制造数据导出与复核。
+- `pcb_structure_stackup`：PCB 层叠结构与多层专项适配（2027-01-01 新增，只读）：从 `pcb.structure`（工程 `pcb/*.epcb2` 的 LAYER/LAYER_PHYS/RULE/RULE_TEMPLATE 解析）识别实际铜层数与层叠；缺失参数显式列 `missingParams`，解析不到保持 `manual`、不猜测层数；两层只评估外层/通孔/对称性，四层及以上检查内层 GND/PWR 平面与内层信号参考证据；`domains.{si,pi,emi,thermal,via,manufacture}` 按实际层数输出状态（未仿真项保持 `manual`/`not_applicable`，不得标为验证通过）；不修改层数/层叠/铜厚/介质/阻抗/载流参数。
 
 ## 扩展优化（4 条）
 
