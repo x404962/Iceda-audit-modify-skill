@@ -726,36 +726,88 @@ function nearestDistance(a, b) {
   return Math.hypot(dx, dy);
 }
 
-function capDecouplingDistances(snapshot) {
-  const schematic = snapshot.schematic || {};
-  const pcb = snapshot.pcb || {};
-  const netlist = schematic.netlist || {};
-  // 残缺快照兜底：缺失 components 时按空数组处理，避免整轮审计 TypeError。
-  const pcbComponents = Array.isArray(pcb.components) ? pcb.components : [];
-  const icComponents = pcbComponents.filter((component) => /^U\d+/i.test(common.text(component.Designator)));
-  const caps = pcbComponents.filter((component) => /^C\d+/i.test(common.text(component.Designator)));
-  const componentMap = netlistComponentMap(netlist);
-  const measured = [];
-  for (const cap of caps) {
-    const ref = common.text(cap.Designator);
-    const sample = componentMap.get(ref);
-    const nets = new Set(Object.values(sample && sample.pins || {}).map(common.text));
-    if (![...nets].some((net) => /^(VCC|VDD|VBUS|BAT\+|VIN)$/i.test(net))) continue;
-    const capPoint = { x: common.finite(cap.X), y: common.finite(cap.Y) };
-    if (capPoint.x === null || capPoint.y === null) continue;
-    let nearest = null;
-    for (const ic of icComponents) {
-      const icPoint = { x: common.finite(ic.X), y: common.finite(ic.Y) };
-      if (icPoint.x === null || icPoint.y === null) continue;
-      const distance = nearestDistance(capPoint, icPoint);
-      if (!nearest || distance < nearest.distance) {
-        nearest = { ic: common.text(ic.Designator), distance: common.round(distance, 1) };
-      }
-    }
-    if (nearest) measured.push({ ref, ...nearest });
+// 2027-01-01：电源/地网名统一口径（供线宽、过孔、地回流与去耦分析共用，避免各规则正则漂移）。
+function isGroundNetName(net) {
+  return /^(?:[ADP]?GND|VSS|VEE|GROUND|0V)$/i.test(common.text(net));
+}
+
+function isPowerNetName(net) {
+  const name = common.text(net);
+  if (!name) return false;
+  if (isGroundNetName(name)) return true;
+  return /^(?:(?:[AD]?VCC|[AD]?VDD|VBUS|VSYS|VBAT|BAT[+-]?|VIN|VOUT|VSW|SW(?:_NODE)?|LX|PH|BST|VPH|VDDIO|V\d+V\d*|\d+V\d*|[+-]?\d+(?:\.\d+)?V[A-Z0-9_+-]*)(?:_[A-Z0-9]+)?)$/i.test(name);
+}
+
+const DECOUPLING_FAR_MIL = 250;
+
+// 按 PCB 焊盘真实网络识别“电源网—地”去耦/滤波电容：用同网焊盘中心距衡量连接路径下界，
+// 不再用“电容中心到最近 IC 中心”的粗略距离；缺少焊盘网络时保持空结果，不猜测。
+function analyzeDecouplingPlacement(snapshot) {
+  const pcb = (snapshot && snapshot.pcb) || {};
+  const components = Array.isArray(pcb.components) ? pcb.components : [];
+  const vias = Array.isArray(pcb.vias) ? pcb.vias : [];
+  const entries = components.map((component) => {
+    const designator = common.text(component && component.Designator);
+    const pads = padsOfComponent(pcb, component).map((pad) => ({
+      net: common.text(pad && pad.Net),
+      padNumber: common.text(pad && pad.PadNumber),
+      x: common.finite(pad && pad.X),
+      y: common.finite(pad && pad.Y)
+    })).filter((pad) => pad.net && pad.x !== null && pad.y !== null);
+    return {
+      designator,
+      isCap: /^C\d+/i.test(designator),
+      isIc: /^(?:U|IC)\d+/i.test(designator),
+      pads
+    };
+  });
+  const icPads = [];
+  for (const entry of entries) {
+    if (!entry.isIc) continue;
+    for (const pad of entry.pads) icPads.push({ ref: entry.designator, pin: pad.padNumber, net: pad.net, x: pad.x, y: pad.y });
   }
-  measured.sort((a, b) => b.distance - a.distance);
-  return measured;
+  const groundVias = vias.map((via) => ({
+    x: common.finite(via && via.X),
+    y: common.finite(via && via.Y),
+    ground: isGroundNetName(via && via.Net)
+  })).filter((via) => via.ground && via.x !== null && via.y !== null);
+  const items = [];
+  for (const cap of entries) {
+    if (!cap.isCap) continue;
+    const powerPads = cap.pads.filter((pad) => isPowerNetName(pad.net) && !isGroundNetName(pad.net));
+    const groundPads = cap.pads.filter((pad) => isGroundNetName(pad.net));
+    if (!powerPads.length || !groundPads.length) continue;
+    for (const powerPad of powerPads) {
+      let nearest = null;
+      for (const icPad of icPads) {
+        if (icPad.net !== powerPad.net) continue;
+        const distance = nearestDistance(powerPad, icPad);
+        if (!nearest || distance < nearest.distance) {
+          nearest = { ic: icPad.ref, pin: icPad.pin, distance };
+        }
+      }
+      let groundViaDistance = null;
+      for (const groundPad of groundPads) {
+        for (const via of groundVias) {
+          const distance = nearestDistance(groundPad, via);
+          if (groundViaDistance === null || distance < groundViaDistance) groundViaDistance = distance;
+        }
+      }
+      items.push({
+        ref: cap.designator,
+        powerNet: powerPad.net,
+        groundNets: [...new Set(groundPads.map((pad) => pad.net))],
+        nearestIc: nearest ? nearest.ic : null,
+        nearestIcPin: nearest ? nearest.pin : null,
+        padDistanceMil: nearest ? common.round(nearest.distance, 1) : null,
+        groundViaDistanceMil: groundViaDistance === null ? null : common.round(groundViaDistance, 1),
+        far: nearest ? nearest.distance > DECOUPLING_FAR_MIL : null,
+        role: nearest ? 'decoupling' : 'power-filter'
+      });
+    }
+  }
+  items.sort((a, b) => (b.padDistanceMil === null ? -1 : b.padDistanceMil) - (a.padDistanceMil === null ? -1 : a.padDistanceMil));
+  return { thresholdMil: DECOUPLING_FAR_MIL, items, far: items.filter((item) => item.far === true) };
 }
 
 function compareNetlists(schematicNetlist, pcbNetlist) {
@@ -1574,12 +1626,15 @@ function auditSnapshot(snapshot, options) {
         ercCounts
       })
     ],
-    suggestion: '在物理样机上验证供电、阈值、振荡频率、LED 电流与温升；依据实时数据判断，不预设电路一定正确。',
+    suggestion: '在物理样机上验证供电、阈值、振荡频率、LED 电流与温升；同时核对电容耐压/容量/纹波电流/温度等级、电阻功率/耐压、按键与连接器引脚定义/极性/机械空间及涉电安规间距；依据实时数据判断，不预设电路一定正确。',
     metrics: { ercCounts, netlistStats: netlist.stats || null }
   }));
 
-  const decouplingDistances = capDecouplingDistances(snapshot);
-  const farthestDecoupling = decouplingDistances[0] || null;
+  const decoupling = analyzeDecouplingPlacement(snapshot);
+  const decouplingItems = decoupling.items;
+  const farthestDecoupling = decouplingItems[0] || null;
+  const farDecoupling = decoupling.far;
+  const farDecouplingRefs = [...new Set(farDecoupling.map((item) => item.ref))];
   rules.push(makeRule({
     id: 'pcb_placement_rational',
     category: 'PCB 布局与丝印',
@@ -1587,14 +1642,26 @@ function auditSnapshot(snapshot, options) {
     name: '器件布局与去耦就近',
     actionType: '需工程判断',
     severity: 'warning',
-    status: 'manual',
+    status: decouplingItems.length === 0 ? 'manual' : (farDecoupling.length ? 'warning' : 'manual'),
     evidence: [
-      evidence('pcb.components+netlist', `计算到最近 IC 的电源去耦电容 ${decouplingDistances.length} 个，最远距离 ${farthestDecoupling ? `${farthestDecoupling.ref}→${farthestDecoupling.ic}=${farthestDecoupling.distance}` : '未知'}。`, {
-        distances: decouplingDistances.slice(0, 20)
+      evidence('pcb.pads+netlist', `按 PCB 焊盘实际网络识别电源—地去耦/滤波电容 ${decouplingItems.length} 个，计算同网焊盘中心距到最近 IC 电源焊盘（复核阈值 ${decoupling.thresholdMil}mil）：超阈值 ${farDecoupling.length} 个${farthestDecoupling ? `，最远 ${farthestDecoupling.ref}→${farthestDecoupling.nearestIc ? `${farthestDecoupling.nearestIc}#${farthestDecoupling.nearestIcPin || '-'}` : '无同网IC'}=${farthestDecoupling.padDistanceMil === null ? '未知' : `${farthestDecoupling.padDistanceMil}mil`}` : ''}；焊盘中心距为连接路径下界，地焊盘到最近 GND 过孔距离一并输出供回流复核。`, {
+        thresholdMil: decoupling.thresholdMil,
+        decouplingCount: decouplingItems.length,
+        farItems: farDecoupling.slice(0, 20),
+        items: decouplingItems.slice(0, 20)
       })
     ],
-    suggestion: '人工确认每个电源引脚的去耦回路、功能区块和接口靠边布局；单位面积间距仅作定位线索。',
-    metrics: { decouplingCount: decouplingDistances.length, farthest: farthestDecoupling }
+    suggestion: decouplingItems.length === 0
+      ? '未能从实时焊盘网络识别“电源—地”去耦/滤波电容；人工确认每个电源引脚的去耦回路、功能区块和接口靠边布局。'
+      : farDecoupling.length
+        ? `优先复核 ${farDecouplingRefs.slice(0, 5).join('/')} 是否可贴近对应 IC 电源引脚或缩短电源输入路径；若为输出储能/滤波电容可按用途保留，但需确认回路面积、耐压/纹波与就近回流过孔。其余功能区块/接口靠边布局仍需工程判断，焊盘中心距仅为定位线索。`
+        : `去耦/滤波电容到同网 IC 电源焊盘的焊盘中心距均在 ${decoupling.thresholdMil}mil 内（${decouplingItems.length} 个）；仍需按用途确认最快连接路径、回路面积与就近回流过孔，并人工确认功能区块/接口靠边布局；焊盘中心距仅为定位线索。`,
+    metrics: {
+      decouplingCount: decouplingItems.length,
+      farDecouplingCount: farDecoupling.length,
+      thresholdMil: decoupling.thresholdMil,
+      farthest: farthestDecoupling
+    }
   }));
 
   const allDesignators = Array.isArray(pcb.designators) && pcb.designators.length
@@ -2748,19 +2815,79 @@ function auditSnapshot(snapshot, options) {
     metrics: { differentialNetCount: differentialNets.length }
   }));
 
-  const powerNetPattern = /^(VBUS|VCC|VDD|GND|AGND|DGND|BAT[+-]?|VIN|VDW)$/i;
+  const powerNetStats = new Map();
+  const viaCountByNet = new Map();
+  for (const via of pcb.vias || []) {
+    const net = common.text(via && via.Net);
+    if (net) viaCountByNet.set(net, (viaCountByNet.get(net) || 0) + 1);
+  }
   const powerWidths = [];
   const signalWidths = [];
+  const allLineWidths = [];
+  const narrowSamples = [];
   for (const line of pcb.lines || []) {
     const width = common.finite(line.LineWidth);
     if (width === null) continue;
-    if (powerNetPattern.test(common.text(line.Net))) powerWidths.push(width);
+    allLineWidths.push(width);
+    const net = common.text(line.Net) || '(无网络)';
+    const power = isPowerNetName(net);
+    if (power) powerWidths.push(width);
     else signalWidths.push(width);
+    const segment = pcbLineSegment(line);
+    const length = segment ? Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) : 0;
+    const threshold = power ? 10 : 8;
+    let stat = powerNetStats.get(net);
+    if (!stat) {
+      stat = {
+        net,
+        isPower: power,
+        isGround: isGroundNetName(net),
+        segmentCount: 0,
+        totalLengthMil: 0,
+        minWidth: null,
+        maxWidth: null,
+        narrowCount: 0,
+        layers: new Set()
+      };
+      powerNetStats.set(net, stat);
+    }
+    stat.segmentCount += 1;
+    stat.totalLengthMil += length;
+    stat.minWidth = stat.minWidth === null ? width : Math.min(stat.minWidth, width);
+    stat.maxWidth = stat.maxWidth === null ? width : Math.max(stat.maxWidth, width);
+    if (width < threshold) {
+      stat.narrowCount += 1;
+      if (narrowSamples.length < 12) {
+        narrowSamples.push({
+          net,
+          layer: common.finite(line.Layer),
+          width,
+          x: segment ? common.round((segment.x1 + segment.x2) / 2, 1) : null,
+          y: segment ? common.round((segment.y1 + segment.y2) / 2, 1) : null
+        });
+      }
+    }
+    const layer = common.finite(line.Layer);
+    if (layer !== null) stat.layers.add(layer);
   }
   const minPowerWidth = powerWidths.length ? Math.min(...powerWidths) : null;
   const minSignalWidth = signalWidths.length ? Math.min(...signalWidths) : null;
   const narrowPower = powerWidths.filter((width) => width < 10).length;
   const narrowSignal = signalWidths.filter((width) => width < 8).length;
+  const powerNetDetails = [...powerNetStats.values()]
+    .filter((stat) => stat.isPower)
+    .map((stat) => ({
+      net: stat.net,
+      isGround: stat.isGround,
+      segmentCount: stat.segmentCount,
+      totalLengthMil: common.round(stat.totalLengthMil, 1),
+      minWidth: stat.minWidth,
+      maxWidth: stat.maxWidth,
+      narrowCount: stat.narrowCount,
+      viaCount: viaCountByNet.get(stat.net) || 0,
+      layers: [...stat.layers].sort((a, b) => a - b)
+    }))
+    .sort((a, b) => (b.narrowCount - a.narrowCount) || (b.totalLengthMil - a.totalLengthMil));
   rules.push(makeRule({
     id: 'pcb_trace_width',
     category: 'PCB 工艺与可靠性',
@@ -2770,18 +2897,28 @@ function auditSnapshot(snapshot, options) {
     severity: 'error',
     status: narrowPower > 0 || narrowSignal > 0 ? 'error' : 'pass',
     evidence: [
-      evidence('pcb.lines', `电源/地线最小线宽 ${minPowerWidth ?? '未知'}，窄于 10 的 ${narrowPower} 段；信号线最小线宽 ${minSignalWidth ?? '未知'}，窄于 8 的 ${narrowSignal} 段。`, {
+      evidence('pcb.lines+vias', `电源/地线最小线宽 ${minPowerWidth ?? '未知'}，窄于 10mil 的 ${narrowPower} 段；信号线最小线宽 ${minSignalWidth ?? '未知'}，窄于 8mil 的 ${narrowSignal} 段。主要电源/地网络：${powerNetDetails.slice(0, 6).map((item) => `${item.net}=${item.minWidth}~${item.maxWidth}mil/${item.segmentCount}段/过孔${item.viaCount}`).join('，') || '无'}。`, {
         powerMinWidth: minPowerWidth,
         signalMinWidth: minSignalWidth,
         narrowPowerCount: narrowPower,
         narrowSignalCount: narrowSignal,
-        widthRange: widths.length ? { min: Math.min(...widths), max: Math.max(...widths) } : null
+        widthRange: allLineWidths.length ? { min: Math.min(...allLineWidths), max: Math.max(...allLineWidths) } : null,
+        powerNets: powerNetDetails.slice(0, 20),
+        narrowSamples
       })
     ],
     suggestion: narrowPower || narrowSignal
-      ? '检查细线是否仅用于焊盘颈部短距离扇出；当前阈值下存在低于 10/8 mil 的线段。'
-      : '所有实时走线满足 10 mil 电源/地、8 mil 信号的最低检测阈值；仍需按实际电流、铜厚和温升复核。',
-    metrics: { minPowerWidth, minSignalWidth, narrowPower, narrowSignal }
+      ? '检查低于 10/8 mil 的细线是否仅为焊盘颈部短距离扇出；电源输入/输出、GND、开关回路与 IC 供电需按实际最大电流、铜厚、允许温升和工艺能力核算线宽（当前快照无电流/铜厚/温升参数，本规则只做几何阈值提示），避免盲目加宽或堆叠不必要过孔。'
+      : '所有实时走线满足 10 mil 电源/地、8 mil 信号的最低几何阈值；仍需按实际最大电流、铜厚、允许温升、过孔载流与制造工艺复核，线宽不是越宽越好。',
+    metrics: {
+      minPowerWidth,
+      minSignalWidth,
+      narrowPower,
+      narrowSignal,
+      powerNetCount: powerNetDetails.length,
+      powerNets: powerNetDetails.slice(0, 20),
+      narrowSamples
+    }
   }));
 
   // 铺铜/铜面统一判定（2026-12-29）：融合覆铜定义 pours、覆铜成品 poured、填充 fills、实心区域 regions
@@ -2866,13 +3003,13 @@ function auditSnapshot(snapshot, options) {
         groups: drc.groups || []
       })
     ],
-    suggestion: drc.status === 'passed'
+    suggestion: (drc.status === 'passed'
       ? (copperPourState.status === 'absent'
         ? '实时 DRC 未发现间距问题；已通过 pours/poured/fills/regions 四通道确认当前工程无铺铜，若后续铺铜必须重新运行 DRC。'
         : copperPourState.status === 'present'
           ? `实时 DRC 未发现间距问题；当前工程存在 ${copperPourState.totalCount} 个铜面对象（${copperPourState.nets.join('/') || '未命名网络'}），覆铜/铜面变更后必须重新运行 DRC。`
           : '实时 DRC 未发现间距问题；但铺铜采集不完整，不能确认是否已有铺铜，建议补采后再下结论；任何铺铜变更后必须重新运行 DRC。')
-      : '修复 DRC 间距问题后再生成制造数据。',
+      : '修复 DRC 间距问题后再生成制造数据。') + ' 若涉及市电/高压，另按对应安规标准核查爬电距离、电气间隙与绝缘，DRC 铜距不能替代安规间距。',
     metrics: {
       clearanceCount: clearanceViolations,
       drcTotal: drc.totalCount,
@@ -2928,7 +3065,23 @@ function auditSnapshot(snapshot, options) {
   }).filter((item) => item.ring !== null);
   const minViaRing = viaRings.length ? Math.min(...viaRings.map((item) => item.ring)) : null;
   const thinVias = viaRings.filter((item) => item.ring < 4);
-  const powerVias = (pcb.vias || []).filter((via) => powerNetPattern.test(common.text(via.Net)));
+  const powerVias = (pcb.vias || []).filter((via) => isPowerNetName(via.Net));
+  const powerViaDetails = [...powerVias.reduce((map, via) => {
+    const net = common.text(via.Net) || '无网络';
+    const hole = common.finite(via.HoleDiameter);
+    const diameter = common.finite(via.Diameter);
+    const ring = hole === null || diameter === null ? null : (diameter - hole) / 2;
+    let entry = map.get(net);
+    if (!entry) {
+      entry = { net, count: 0, minRing: null, minHole: null, minDiameter: null };
+      map.set(net, entry);
+    }
+    entry.count += 1;
+    if (ring !== null) entry.minRing = entry.minRing === null ? ring : Math.min(entry.minRing, ring);
+    if (hole !== null) entry.minHole = entry.minHole === null ? hole : Math.min(entry.minHole, hole);
+    if (diameter !== null) entry.minDiameter = entry.minDiameter === null ? diameter : Math.min(entry.minDiameter, diameter);
+    return map;
+  }, new Map()).values()].sort((a, b) => b.count - a.count);
   rules.push(makeRule({
     id: 'pcb_via_reliability',
     category: 'PCB 工艺与可靠性',
@@ -2940,21 +3093,21 @@ function auditSnapshot(snapshot, options) {
       ? 'not_applicable'
       : thinVias.length ? 'error' : 'pass',
     evidence: [
-      evidence('pcb.vias', `共 ${pcb.vias.length} 个过孔，最小焊环 ${minViaRing === null ? '未知' : minViaRing} mil；电源/地网络过孔 ${powerVias.length} 个，焊环小于 4 mil 的 ${thinVias.length} 个。`, {
+      evidence('pcb.vias', `共 ${pcb.vias.length} 个过孔，最小焊环 ${minViaRing === null ? '未知' : minViaRing} mil；电源/地网络过孔 ${powerVias.length} 个（${powerViaDetails.slice(0, 6).map((item) => `${item.net}×${item.count}`).join('、') || '无'}），焊环小于 4 mil 的 ${thinVias.length} 个。`, {
         viaCount: pcb.vias.length,
         minRing: minViaRing,
         powerViaCount: powerVias.length,
-        powerViasByNet: powerVias.reduce((out, via) => {
-          const key = common.text(via.Net) || '无网络';
-          out[key] = (out[key] || 0) + 1;
+        powerViasByNet: powerViaDetails.reduce((out, item) => {
+          out[item.net] = item.count;
           return out;
-        }, {})
+        }, {}),
+        powerViaDetails: powerViaDetails.slice(0, 20)
       })
     ],
     suggestion: thinVias.length
-      ? '增大过孔外径或减小钻孔，保证最小焊环。'
-      : '过孔焊环满足 4 mil 检测阈值；大电流路径仍需按载流能力和温升决定并联过孔数量。',
-    metrics: { minRing: minViaRing, thinViaCount: thinVias.length, powerViaCount: powerVias.length }
+      ? '增大过孔外径或减小钻孔，保证最小焊环；同时复核电源/地路径的孔径与并联过孔载流能力。'
+      : '过孔焊环满足 4 mil 检测阈值；电源输入/输出、GND 与开关回路仍需按铜厚、孔径、温升和载流能力决定并联过孔数量，散热焊盘可评估就近 GND/散热过孔阵列（见 pcb_heat_via），避免不必要的换层过孔。',
+    metrics: { minRing: minViaRing, thinViaCount: thinVias.length, powerViaCount: powerVias.length, powerViaDetails: powerViaDetails.slice(0, 20) }
   }));
 
   const pours = pcb.pours || [];
@@ -3002,13 +3155,36 @@ function auditSnapshot(snapshot, options) {
   }));
 
   const layerTraceCounts = {};
+  const layerLineStats = new Map();
   for (const line of pcb.lines || []) {
     const layer = String(common.finite(line.Layer) ?? '未知');
     layerTraceCounts[layer] = (layerTraceCounts[layer] || 0) + 1;
+    const segment = pcbLineSegment(line);
+    const length = segment ? Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) : 0;
+    let stat = layerLineStats.get(layer);
+    if (!stat) {
+      stat = { layer, count: 0, totalLengthMil: 0, gndLengthMil: 0, nonGndLengthMil: 0 };
+      layerLineStats.set(layer, stat);
+    }
+    stat.count += 1;
+    stat.totalLengthMil += length;
+    if (isGroundNetName(line.Net)) stat.gndLengthMil += length;
+    else stat.nonGndLengthMil += length;
   }
   const layerEntries = Object.entries(layerTraceCounts).map(([layer, count]) => ({ layer, count })).sort((a, b) => b.count - a.count);
   const dominantShare = layerEntries.length && pcb.lines.length
     ? layerEntries[0].count / pcb.lines.length
+    : null;
+  const layerStats = [...layerLineStats.values()].map((stat) => ({
+    layer: stat.layer,
+    count: stat.count,
+    totalLengthMil: common.round(stat.totalLengthMil, 1),
+    gndLengthMil: common.round(stat.gndLengthMil, 1),
+    nonGndLengthMil: common.round(stat.nonGndLengthMil, 1)
+  })).sort((a, b) => b.count - a.count);
+  const bottomLineStat = layerLineStats.get('2') || null;
+  const bottomNonGndShare = bottomLineStat && bottomLineStat.totalLengthMil > 0
+    ? bottomLineStat.nonGndLengthMil / bottomLineStat.totalLengthMil
     : null;
   rules.push(makeRule({
     id: 'pcb_layer_balance',
@@ -3019,19 +3195,50 @@ function auditSnapshot(snapshot, options) {
     severity: 'info',
     status: layerEntries.length < 2 ? 'manual' : dominantShare >= 0.8 ? 'warning' : 'pass',
     evidence: [
-      evidence('pcb.lines', `各层走线数量 ${layerEntries.map((item) => `L${item.layer}=${item.count}`).join('，') || '无'}；主导层占比 ${dominantShare === null ? '未知' : `${common.round(dominantShare * 100, 1)}%`}。`, {
+      evidence('pcb.lines', `各层走线数量 ${layerEntries.map((item) => `L${item.layer}=${item.count}`).join('，') || '无'}；主导层占比 ${dominantShare === null ? '未知' : `${common.round(dominantShare * 100, 1)}%`}；底层非 GND 走线 ${bottomLineStat ? `${common.round(bottomLineStat.nonGndLengthMil, 1)}mil（占底层长度 ${common.round(bottomNonGndShare * 100, 1)}%）` : '无数据'}。`, {
         layerTraceCounts,
-        dominantShare: dominantShare === null ? null : common.round(dominantShare, 4)
+        layerStats,
+        dominantShare: dominantShare === null ? null : common.round(dominantShare, 4),
+        bottomNonGndLengthMil: bottomLineStat ? common.round(bottomLineStat.nonGndLengthMil, 1) : null,
+        bottomNonGndShare: bottomNonGndShare === null ? null : common.round(bottomNonGndShare, 4)
       })
     ],
     suggestion: dominantShare !== null && dominantShare >= 0.8
-      ? '检查是否可把长距离信号或完整地回流安排到底层，减少顶层拥塞；改线前必须重建并复核 DRC。'
-      : '走线层分布未见明显单层拥塞。',
-    metrics: { layerTraceCounts, dominantShare }
+      ? '检查是否可把长距离信号或完整地回流安排到底层，减少顶层拥塞；两层板通常顶层放元件/主要电源与短信号线，底层尽量保持连续 GND 参考平面、减少非 GND 走线切割；改线前必须重建并复核 DRC。'
+      : bottomNonGndShare !== null && bottomNonGndShare > 0.35
+        ? `底层非 GND 走线占底层长度 ${common.round(bottomNonGndShare * 100, 1)}%，复核是否可缩短或移到顶层，避免切割底层 GND 参考回流；局部铺铜按电流/散热/回流需求设计，改线前必须复核 DRC。`
+        : '走线层分布未见明显单层拥塞；两层板仍建议底层尽量保留完整 GND 参考平面、减少非 GND 走线切割，局部铺铜按电流/散热/回流需求设计。',
+    metrics: {
+      layerTraceCounts,
+      layerStats,
+      dominantShare,
+      bottomNonGndLengthMil: bottomLineStat ? common.round(bottomLineStat.nonGndLengthMil, 1) : null,
+      bottomNonGndShare
+    }
   }));
 
-  const gndVias = (pcb.vias || []).filter((via) => /^GND$/i.test(common.text(via.Net)));
-  const gndLineCount = (pcb.lines || []).filter((line) => /^GND$/i.test(common.text(line.Net))).length;
+  const gndVias = (pcb.vias || []).filter((via) => isGroundNetName(via.Net));
+  const gndLines = (pcb.lines || []).filter((line) => isGroundNetName(line.Net));
+  const gndLineCount = gndLines.length;
+  const gndTraceLengthMil = common.round(gndLines.reduce((sum, line) => {
+    const segment = pcbLineSegment(line);
+    return sum + (segment ? Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) : 0);
+  }, 0), 1);
+  const copperNetObjects = [...(pcb.pours || []), ...(pcb.fills || []), ...(pcb.regions || [])]
+    .filter((item) => item && isGroundNetName(item.Net));
+  const gndCopperLayers = [...new Set(copperNetObjects
+    .map((item) => common.finite(item.Layer))
+    .filter((layer) => layer !== null))].sort((a, b) => a - b);
+  const bottomNonGndLines = (pcb.lines || []).filter((line) => common.finite(line.Layer) === 2 && !isGroundNetName(line.Net));
+  const bottomTraceLengthMil = bottomNonGndLines.reduce((sum, line) => {
+    const segment = pcbLineSegment(line);
+    return sum + (segment ? Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) : 0);
+  }, 0);
+  const groundReturnStatus = copperPourState.status === 'unknown'
+    ? 'unknown'
+    : copperPourState.status === 'absent'
+      ? 'warning'
+      : (!gndCopperLayers.length || gndVias.length === 0) ? 'warning' : 'manual';
   rules.push(makeRule({
     id: 'pcb_ground_return',
     category: 'PCB 工艺与可靠性',
@@ -3039,11 +3246,9 @@ function auditSnapshot(snapshot, options) {
     name: '地回流路径与覆铜完整性',
     actionType: '需工程判断',
     severity: 'warning',
-    status: copperPourState.status === 'present'
-      ? (gndVias.length > 0 ? 'manual' : 'warning')
-      : copperPourState.status === 'unknown' ? 'unknown' : 'warning',
+    status: groundReturnStatus,
     evidence: [
-      evidence('pcb.pours+poured+fills+regions+vias', `${copperPourState.summary} GND 过孔 ${gndVias.length} 个；GND 走线 ${gndLineCount} 段。`, {
+      evidence('pcb.pours+poured+fills+regions+vias+lines', `${copperPourState.summary} GND 铺铜层 ${gndCopperLayers.length ? gndCopperLayers.map((layer) => `L${layer}`).join('/') : '无'}；GND 过孔 ${gndVias.length} 个；GND 走线 ${gndLineCount} 段/${gndTraceLengthMil}mil；底层非 GND 走线 ${bottomNonGndLines.length} 段/${common.round(bottomTraceLengthMil, 1)}mil。`, {
         pourCount: copperPourState.pourCount,
         pouredCount: copperPourState.pouredCount,
         fillCount: copperPourState.fillCount,
@@ -3051,22 +3256,34 @@ function auditSnapshot(snapshot, options) {
         copperPourStatus: copperPourState.status,
         copperPourConfidence: copperPourState.confidence,
         copperPour: copperPourState,
+        gndCopperLayers,
         gndViaCount: gndVias.length,
-        gndLineCount
+        gndLineCount,
+        gndTraceLengthMil,
+        bottomNonGndTraceCount: bottomNonGndLines.length,
+        bottomNonGndLengthMil: common.round(bottomTraceLengthMil, 1)
       })
     ],
     suggestion: copperPourState.status === 'absent'
-      ? '四通道确认当前没有覆铜，地回流依赖布线；请评估是否增加完整 GND 覆铜与缝合过孔，并由工程师确认回流和热焊接影响。'
+      ? '四通道确认当前没有覆铜，地回流依赖布线；请评估增加完整 GND 覆铜/缝合过孔，并确认功率地与信号地的连接位置，避免大电流回流经过敏感控制参考区；覆铜后必须重跑 DRC。'
       : copperPourState.status === 'unknown'
         ? '铺铜状态采集不完整，先补采确认是否已有覆铜，再评估地回流路径、孤岛与缝合过孔。'
-        : '检查覆铜连通性、孤岛与缝合过孔；覆铜后的 DRC 必须重新运行。',
+        : !gndCopperLayers.length
+          ? '当前存在铜面对象但未识别到 GND 网络铺铜；确认 GND 回流是否仅依赖细导线，评估补铺 GND 并与工程师确认功率地/信号地连接策略。'
+          : gndVias.length === 0
+            ? '存在 GND 铺铜但未发现接地过孔；两层板需评估缝合过孔与层间回流连接，覆铜后的 DRC 必须重新运行。'
+            : '检查 GND 覆铜连通性、孤岛、断裂与狭窄回流颈及缝合过孔；两层板底层尽量保持连续 GND 参考平面、减少非 GND 走线切割；高电流开关回路地与敏感控制信号地的单点/分区连接策略需工程师确认，不盲目整板共地；覆铜后的 DRC 必须重新运行。',
     metrics: {
       pourCount: copperPourState.pourCount,
       pouredCount: copperPourState.pouredCount,
       copperPourStatus: copperPourState.status,
       copperPourConfidence: copperPourState.confidence,
+      gndCopperLayers,
       gndViaCount: gndVias.length,
-      gndLineCount
+      gndLineCount,
+      gndTraceLengthMil,
+      bottomNonGndTraceCount: bottomNonGndLines.length,
+      bottomNonGndLengthMil: common.round(bottomTraceLengthMil, 1)
     }
   }));
 

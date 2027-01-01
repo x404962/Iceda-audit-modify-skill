@@ -710,6 +710,34 @@ function renderKnownResidualRiskSection(d, push) {
       return `${code(item.id)} ${code(cp.net || 'NC')} ${code(`L${cp.layer}`)} ${inline(cp.pourName || '')}（${code(cp.fillMethod || 'solid')}）`;
     }).join('；')}。执行链：板框多边形 → pcb_PrimitivePour.create → 同会话回读 → rebuildCopperRegion 重建 → 官方 DRC=0 硬门禁；门禁失败删除新建铺铜、复检 DRC 并按隔离回滚留证，强制新会话回读 pours/poured。`);
   }
+  const summaryRule = (id) => ruleById(d.afterAudit, id) || ruleById(d.beforeAudit, id);
+  const summaryMetric = (id) => {
+    const rule = summaryRule(id);
+    return rule && rule.metrics ? rule.metrics : {};
+  };
+  const summaryIds = ['pcb_bom_consistency', 'pcb_ratlines', 'pcb_placement_rational', 'pcb_trace_width', 'pcb_ground_return', 'pcb_remove_island', 'pcb_via_reliability', 'pcb_pad_reliability', 'pcb_heat_via', 'pcb_silk_no_overlap', 'pcb_drc'];
+  if (summaryIds.some((id) => summaryRule(id))) {
+    const st = (id) => {
+      const rule = summaryRule(id);
+      return rule ? code(rule.status) : '未取得';
+    };
+    const width = summaryMetric('pcb_trace_width');
+    const ground = summaryMetric('pcb_ground_return');
+    const placement = summaryMetric('pcb_placement_rational');
+    const via = summaryMetric('pcb_via_reliability');
+    const island = summaryMetric('pcb_remove_island');
+    const heat = summaryMetric('pcb_heat_via');
+    const groundLayers = Array.isArray(ground.gndCopperLayers) && ground.gndCopperLayers.length
+      ? ground.gndCopperLayers.map((layer) => `L${layer}`).join('/')
+      : null;
+    push('### 打样前关键复核摘要（自动汇总，不替代工程判断）', '');
+    push(`- 网络/连接：${code('pcb_ratlines')}=${st('pcb_ratlines')}，${code('pcb_bom_consistency')}=${st('pcb_bom_consistency')}；打样前先确认原理图↔PCB 网络/封装/极性一致。`);
+    push(`- 电源/地线宽：${code('pcb_trace_width')}=${st('pcb_trace_width')}，电源/地最小线宽 ${show(width.minPowerWidth)}mil（窄于 10mil ${show(width.narrowPower)} 段），信号最小线宽 ${show(width.minSignalWidth)}mil（窄于 8mil ${show(width.narrowSignal)} 段）；实际电流/铜厚/温升/过孔载流需按设计输入核算，线宽不是越宽越好。`);
+    push(`- GND 回流与铺铜：${code('pcb_ground_return')}=${st('pcb_ground_return')}，${code('pcb_remove_island')}=${st('pcb_remove_island')}，铺铜状态 ${show(ground.copperPourStatus || island.copperPourStatus)}（${show(ground.copperPourConfidence || island.copperPourConfidence)}），GND 铺铜层 ${show(groundLayers)}，GND 过孔 ${show(ground.gndViaCount)} 个，底层非 GND 走线 ${show(ground.bottomNonGndLengthMil)}mil；检查孤岛/断裂/狭窄回流与底层参考完整性，功率地/信号地连接策略人工确认。`);
+    push(`- 过孔/散热/布局：${code('pcb_via_reliability')}=${st('pcb_via_reliability')}（最小焊环 ${show(via.minRing)}mil），${code('pcb_pad_reliability')}=${st('pcb_pad_reliability')}，${code('pcb_heat_via')}=${st('pcb_heat_via')}（缺就近过孔 ${show(heat.insufficientCount)} 个），${code('pcb_placement_rational')}=${st('pcb_placement_rational')}（去耦/滤波电容 ${show(placement.decouplingCount)} 个，超 ${show(placement.thresholdMil)}mil ${show(placement.farDecouplingCount)} 个）。`);
+    push(`- 丝印/DRC：${code('pcb_silk_no_overlap')}=${st('pcb_silk_no_overlap')}，${code('pcb_drc')}=${st('pcb_drc')}；先修复未连接、短路、间距与制造规则错误再打样。`);
+    push('- 必须人工复核：实际电流/铜厚/温升与线宽载流、电容耐压/容量/纹波电流/温度等级、电阻功率/耐压、LED 极性与限流电阻、按键/连接器引脚定义/极性/焊盘间距/插拔空间、高压涉电的爬电距离/电气间隙/绝缘及热设计；当前快照不含这些设计输入，自动规则只给几何证据与定位线索。', '');
+  }
   push('- 精确铜距：上一版独立焊盘形状级复核报告最小铜间距为 `6.02 mil`（VBUS / J2.1 焊盘，来源：旧版独立复核报告）；本 Skill 只读取实时官方 DRC，不重新执行焊盘形状级铜距重算，也不重提旧 D001 包围盒近似误报。若验收需要最新精确铜距，应由独立人工/工具复核并更新记录。');
   push('');
 }

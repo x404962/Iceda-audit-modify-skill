@@ -18,6 +18,7 @@
 ## 核心能力
 
 - **40 条设计规则审计**：基础规范 28 条（原理图 16 / PCB 12）+ 扩展检查 8 条 + 扩展优化 4 条，覆盖模块化分区、器件参数、电源/地、BOM 成本与库存、网络命名、布局、丝印（碰撞 + 位号贴近所属器件）、走线、阻抗、差分、线宽、间距、焊盘等；每条输出 `pass / warning / error / blocked / unknown / not_applicable / manual` 明确状态，高风险工程判断（电源拓扑、地分割、高速布线、散热、制造包）保留人工边界。
+- **电源布局/回流自动复核（增强既有规则，不新增规则/动作）**：`pcb_placement_rational` 改为按 PCB 焊盘真实网络计算去耦/滤波电容到同网 IC 电源焊盘的连接路径下界（>250mil 提示复核用途/路径）及地焊盘到最近 GND 过孔距离；`pcb_trace_width`/`pcb_via_reliability` 统一电源/地网名（GND/VCC/VDD/VBUS/VIN/VOUT/BAT±/3V3/5V/SW/LX/PH/BST 等）输出逐网最小/最大线宽、窄线计数、总长与过孔数/最小焊环；`pcb_layer_balance`/`pcb_ground_return` 输出 GND 铺铜层、底层非 GND 走线长度占比与 GND 过孔/走线统计；报告在“已知残余风险与 DRC 口径”内自动汇总“打样前关键复核摘要”。实际电流/铜厚/温升、电容/电阻降额、LED 极性限流、按键/连接器机械、功率地/信号地连接与高压安规爬电距离仍保留人工复核，不自动改线宽/移动电容/改地平面。
 - **22 类受控动作**（受控修复模式另允许 `sch.remove_rectangle`）：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、位号避让与近位归位、走线精简 `pcb.beautify_routing`、铺铜、板框适配 `pcb.modify_board_outline`、散热过孔 `pcb.add_thermal_vias`、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
 - **走线整洁度自动精简**：扩展既有 `pcb_routing_clean` 规则为自动检测（子链弯折/不必要弯折/非 45°/微短段/共享端点 <75° 锐角接入拐角/绕行比/同侧铜层异网走线穿越器件本体；障碍约束下无法安全优化的残余绕行与微短段仅作指标证据，不形成永久不可操作告警）；默认 `--pcb-routing-optimize advise` 仅输出候选与报告（高影响动作默认建议模式）；显式 `auto` 才在锚点（焊盘/过孔/分支/端点）间用最短 45°/90° 梯形/直连路径重写无分支同网子链（常规精简长度不增、弯折不增、不新增微短段、障碍间距预检、每轮上限可调；共享焊盘锐角有限修复允许 ≤40mil/处且 ≤1.5× 有界长度增量、弯折夹角至多 +1、其余分支夹角仅 90°/135°/180°），执行端删旧建新 + 重建既有铺铜成品 + 提交命令组 + 官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）+ 失败恢复旧线并重建铺铜复检（同一铺铜重建口径覆盖 `pcb.move_component`、`pcb.modify_silk` 降级移动、`pcb.apply_layout_plan`、`pcb.auto_relayout` 及其回滚路径）；`off` 关闭。
 - **路由感知布局优化**：扩展既有 `layout-manifest.json`、复用 `pcb.apply_layout_plan` 与 `pcb-layout-plan/v1`，按“总 HPWL + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚”在 10mil 网格生成非固定器件平移建议并落盘 `pcb-layout-suggestion.json`；默认 `--pcb-layout-optimize advise` 仅建议，显式 `auto` 自动应用干扰驱动建议（`on` 应用全部），固定连接器/开关/锁定/贴边器件受 `fixedDesignators` 保护，所有重布线统一显式 `autoRouting({cornerStyle:0, optimization:1})` 45° 选项并保留 DRC=0 门禁与确定性回滚。
@@ -99,7 +100,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **85 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 85 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **86 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 86 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
@@ -110,7 +111,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 85 项回归套件与脱敏 esch2 夹具
+└── test/                       # 86 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境

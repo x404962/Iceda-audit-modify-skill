@@ -1790,6 +1790,79 @@ test('集成守卫：run.js 采集 bomQuote 并传给审计/计划/报告；plan
   assert.ok(reportSrc.includes('renderDesignatorAlignSection') && reportSrc.includes('renderBomCostStockSection'), 'report.js 必须渲染两个新章节');
 });
 
+test('电源布局与回流：去耦同网焊盘距、电源网线宽/过孔统计、底层参考与打样前摘要（不新增规则/动作）', () => {
+  const auditLib = require('../scripts/audit.js');
+  const report = require('../scripts/report.js');
+  const snapshot = minimalSchSnapshot();
+  snapshot.pcb = {
+    boardBounds: { minX: 0, minY: 0, maxX: 2000, maxY: 1000, width: 2000, height: 1000 },
+    components: [
+      { PrimitiveId: 'u1', Designator: 'U1', X: 500, Y: 500 },
+      { PrimitiveId: 'c1', Designator: 'C1', X: 560, Y: 500 },
+      { PrimitiveId: 'c2', Designator: 'C2', X: 900, Y: 500 }
+    ],
+    componentPins: {
+      u1: [{ ParentComponentPrimitiveId: 'u1', PrimitiveId: 'p-u1-vcc' }, { ParentComponentPrimitiveId: 'u1', PrimitiveId: 'p-u1-gnd' }],
+      c1: [{ ParentComponentPrimitiveId: 'c1', PrimitiveId: 'p-c1-vcc' }, { ParentComponentPrimitiveId: 'c1', PrimitiveId: 'p-c1-gnd' }],
+      c2: [{ ParentComponentPrimitiveId: 'c2', PrimitiveId: 'p-c2-vcc' }, { ParentComponentPrimitiveId: 'c2', PrimitiveId: 'p-c2-gnd' }]
+    },
+    pads: [
+      { PrimitiveId: 'p-u1-vcc', Net: 'VCC', Layer: 1, X: 500, Y: 500, Pad: ['RECT', 10, 10] },
+      { PrimitiveId: 'p-u1-gnd', Net: 'GND', Layer: 1, X: 480, Y: 520, Pad: ['RECT', 10, 10] },
+      { PrimitiveId: 'p-c1-vcc', Net: 'VCC', Layer: 1, X: 545, Y: 500, Pad: ['RECT', 10, 10] },
+      { PrimitiveId: 'p-c1-gnd', Net: 'GND', Layer: 1, X: 575, Y: 500, Pad: ['RECT', 10, 10] },
+      { PrimitiveId: 'p-c2-vcc', Net: 'VCC', Layer: 1, X: 885, Y: 500, Pad: ['RECT', 10, 10] },
+      { PrimitiveId: 'p-c2-gnd', Net: 'GND', Layer: 1, X: 940, Y: 500, Pad: ['RECT', 10, 10] }
+    ],
+    vias: [{ PrimitiveId: 'v1', Net: 'GND', X: 960, Y: 500, HoleDiameter: 12, Diameter: 24 }],
+    lines: [
+      { PrimitiveId: 'l-vcc', Net: 'VCC', Layer: 1, StartX: 0, StartY: 0, EndX: 100, EndY: 0, LineWidth: 8 },
+      { PrimitiveId: 'l-vcc3', Net: 'VCC_3V3', Layer: 1, StartX: 0, StartY: 20, EndX: 100, EndY: 20, LineWidth: 6 },
+      { PrimitiveId: 'l-sig', Net: 'SIG', Layer: 2, StartX: 0, StartY: 40, EndX: 200, EndY: 40, LineWidth: 6 },
+      { PrimitiveId: 'l-gnd', Net: 'GND', Layer: 2, StartX: 0, StartY: 60, EndX: 100, EndY: 60, LineWidth: 10 }
+    ],
+    pours: [
+      { PrimitiveId: 'pour1', Net: 'GND', Layer: 1, PourName: 'GND-L1' },
+      { PrimitiveId: 'pour2', Net: 'GND', Layer: 2, PourName: 'GND-L2' }
+    ],
+    poured: [], fills: [], regions: [], strings: [], polylines: [], arcs: [],
+    attributes: [], designators: [], netlist: {}, drc: { status: 'passed', totalCount: 0, groups: [] }
+  };
+  const audit = auditLib.auditSnapshot(snapshot);
+  assert.strictEqual(audit.rules.length, 40, '本次优化不新增规则，总数保持 40 条');
+  const placement = audit.rules.find((rule) => rule.id === 'pcb_placement_rational');
+  assert.strictEqual(placement.status, 'warning');
+  assert.strictEqual(placement.metrics.decouplingCount, 2);
+  assert.strictEqual(placement.metrics.farDecouplingCount, 1, 'C2 同网焊盘中心距超 250mil');
+  assert.strictEqual(placement.metrics.farthest.ref, 'C2');
+  assert.strictEqual(placement.metrics.farthest.nearestIc, 'U1');
+  assert.strictEqual(placement.metrics.farthest.padDistanceMil, 385);
+  assert.strictEqual(placement.metrics.farthest.groundViaDistanceMil, 20);
+  const width = audit.rules.find((rule) => rule.id === 'pcb_trace_width');
+  assert.strictEqual(width.status, 'error');
+  assert.ok(width.metrics.powerNets.some((item) => item.net === 'VCC_3V3' && item.narrowCount === 1), '统一电源网名应识别 VCC_3V3 等命名');
+  assert.strictEqual(width.metrics.narrowPower, 2);
+  assert.ok(width.metrics.narrowSignal >= 1);
+  const layer = audit.rules.find((rule) => rule.id === 'pcb_layer_balance');
+  assert.strictEqual(layer.metrics.bottomNonGndLengthMil, 200);
+  assert.ok(Math.abs(layer.metrics.bottomNonGndShare - 200 / 300) < 0.01);
+  const ground = audit.rules.find((rule) => rule.id === 'pcb_ground_return');
+  assert.strictEqual(ground.status, 'manual');
+  assert.deepStrictEqual(ground.metrics.gndCopperLayers, [1, 2]);
+  assert.strictEqual(ground.metrics.bottomNonGndTraceCount, 1);
+  assert.strictEqual(ground.metrics.gndViaCount, 1);
+  const via = audit.rules.find((rule) => rule.id === 'pcb_via_reliability');
+  assert.strictEqual(via.status, 'pass');
+  assert.ok(via.metrics.powerViaDetails.some((item) => item.net === 'GND' && item.count === 1 && item.minRing === 6));
+  const md = report.renderReport({
+    mode: 'inspect', ok: true, stage: 'complete', runId: 'power-review-test',
+    beforeAudit: audit, afterAudit: audit, beforeSnapshot: snapshot, afterSnapshot: snapshot
+  });
+  assert.ok(md.includes('### 打样前关键复核摘要（自动汇总，不替代工程判断）'), '报告必须输出打样前关键复核摘要');
+  assert.ok(md.includes('超 250mil 1 个') && md.includes('底层非 GND 走线 200mil'), '摘要必须引用实时指标');
+  assert.ok(md.includes('必须人工复核') && md.includes('爬电距离'), '必须保留工程/安规人工复核边界');
+});
+
 // ---------- 汇总 ----------
 
 test('CLI 安全：--help 输出用法且退出 0；未知参数与非法 --mode 以退出码 2 拒绝', () => {
