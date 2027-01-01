@@ -1,0 +1,1290 @@
+'use strict';
+
+// 2027-01-01：PCB 布线整洁度分析、点对点/分支子链自动精简与路由感知布局建议。
+// 零外部依赖；供 audit.js（规则证据）、plan.js（生成受控动作/建议）、run.js（布局清单）共用。
+// 坐标单位与快照一致：mil。所有几何只读快照，不触碰 EDA API。
+
+const common = require('./common');
+
+const ROUTING_ANALYSIS_SCHEMA = 'jlc-eda-live/routing-analysis/v1';
+const ROUTING_BEAUTIFY_SCHEMA = 'jlc-eda-live/routing-beautify/v1';
+const LAYOUT_ADVICE_SCHEMA = 'jlc-eda-live/pcb-layout-advice/v1';
+
+const COPPER_LAYERS = new Set([1, 2]);
+const BEND_PENALTY_MIL = 20;
+const MIN_SEGMENT_MIL = 0.2;
+const DEFAULT_CLEARANCE_MIL = 6.5;
+const DEFAULT_EDGE_MARGIN_MIL = 12;
+const DEFAULT_MAX_DISPLACEMENT_MIL = 200;
+const DEFAULT_GRID_MIL = 10;
+
+function round(value, digits) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const f = 10 ** (digits === undefined ? 3 : digits);
+  return Math.round(n * f) / f;
+}
+
+function num(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function text(value) {
+  return value === null || value === undefined ? '' : String(value).trim();
+}
+
+function normalizeBox(box) {
+  const b = common.normalizeBox(box);
+  return b ? { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } : null;
+}
+
+function expandBox(box, amount) {
+  const m = Number(amount) || 0;
+  return { minX: box.minX - m, minY: box.minY - m, maxX: box.maxX + m, maxY: box.maxY + m };
+}
+
+function translateBox(box, dx, dy) {
+  return { minX: box.minX + dx, minY: box.minY + dy, maxX: box.maxX + dx, maxY: box.maxY + dy };
+}
+
+function pointBox(x, y, radius) {
+  return { minX: x - radius, minY: y - radius, maxX: x + radius, maxY: y + radius };
+}
+
+function boxInside(box, outer) {
+  return Boolean(box && outer)
+    && box.minX >= outer.minX - 1e-6
+    && box.minY >= outer.minY - 1e-6
+    && box.maxX <= outer.maxX + 1e-6
+    && box.maxY <= outer.maxY + 1e-6;
+}
+
+function boxesOverlap(a, b, gap) {
+  const g = Number(gap) || 0;
+  if (!a || !b) return false;
+  return !(a.maxX + g <= b.minX || b.maxX + g <= a.minX || a.maxY + g <= b.minY || b.maxY + g <= a.minY);
+}
+
+function segLength(x1, y1, x2, y2) {
+  return Math.hypot(x2 - x1, y2 - y1);
+}
+
+function pointSegDistance(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  if (len2 <= 1e-12) return Math.hypot(px - x1, py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function orient(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function segmentsIntersect(a, b) {
+  const o1 = orient(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1);
+  const o2 = orient(a.x1, a.y1, a.x2, a.y2, b.x2, b.y2);
+  const o3 = orient(b.x1, b.y1, b.x2, b.y2, a.x1, a.y1);
+  const o4 = orient(b.x1, b.y1, b.x2, b.y2, a.x2, a.y2);
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0))
+    && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+  const onSeg = (px, py, qx, qy, rx, ry) => (
+    Math.min(px, qx) - 1e-9 <= rx && rx <= Math.max(px, qx) + 1e-9
+    && Math.min(py, qy) - 1e-9 <= ry && ry <= Math.max(py, qy) + 1e-9
+  );
+  if (Math.abs(o1) < 1e-9 && onSeg(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1)) return true;
+  if (Math.abs(o2) < 1e-9 && onSeg(a.x1, a.y1, a.x2, a.y2, b.x2, b.y2)) return true;
+  if (Math.abs(o3) < 1e-9 && onSeg(b.x1, b.y1, b.x2, b.y2, a.x1, a.y1)) return true;
+  if (Math.abs(o4) < 1e-9 && onSeg(b.x1, b.y1, b.x2, b.y2, a.x2, a.y2)) return true;
+  return false;
+}
+
+function segSegDistance(a, b) {
+  if (segmentsIntersect(a, b)) return 0;
+  return Math.min(
+    pointSegDistance(a.x1, a.y1, b.x1, b.y1, b.x2, b.y2),
+    pointSegDistance(a.x2, a.y2, b.x1, b.y1, b.x2, b.y2),
+    pointSegDistance(b.x1, b.y1, a.x1, a.y1, a.x2, a.y2),
+    pointSegDistance(b.x2, b.y2, a.x1, a.y1, a.x2, a.y2)
+  );
+}
+
+function segIntersectsBox(seg, box) {
+  if (!seg || !box) return false;
+  const inBox = (x, y) => x >= box.minX - 1e-9 && x <= box.maxX + 1e-9
+    && y >= box.minY - 1e-9 && y <= box.maxY + 1e-9;
+  if (inBox(seg.x1, seg.y1) || inBox(seg.x2, seg.y2)) return true;
+  const edges = [
+    { x1: box.minX, y1: box.minY, x2: box.maxX, y2: box.minY },
+    { x1: box.maxX, y1: box.minY, x2: box.maxX, y2: box.maxY },
+    { x1: box.maxX, y1: box.maxY, x2: box.minX, y2: box.maxY },
+    { x1: box.minX, y1: box.maxY, x2: box.minX, y2: box.minY }
+  ];
+  return edges.some((edge) => segmentsIntersect(seg, edge));
+}
+
+function segBoxDistance(seg, box) {
+  if (!seg || !box) return Infinity;
+  if (segIntersectsBox(seg, box)) return 0;
+  return Math.min(
+    pointSegDistance(box.minX, box.minY, seg.x1, seg.y1, seg.x2, seg.y2),
+    pointSegDistance(box.maxX, box.minY, seg.x1, seg.y1, seg.x2, seg.y2),
+    pointSegDistance(box.maxX, box.maxY, seg.x1, seg.y1, seg.x2, seg.y2),
+    pointSegDistance(box.minX, box.maxY, seg.x1, seg.y1, seg.x2, seg.y2)
+  );
+}
+
+function padBox(pad) {
+  const x = num(pad && pad.X);
+  const y = num(pad && pad.Y);
+  const shape = Array.isArray(pad && pad.Pad) ? pad.Pad : [];
+  const w = num(shape[1]);
+  const h = num(shape[2]);
+  if (x === null || y === null) return null;
+  const width = w === null ? 12 : Math.abs(w);
+  const height = h === null ? 12 : Math.abs(h);
+  const rot = ((num(pad && pad.Rotation) || 0) * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rot));
+  const sin = Math.abs(Math.sin(rot));
+  const hw = (cos * width + sin * height) / 2;
+  const hh = (sin * width + cos * height) / 2;
+  return { minX: x - hw, minY: y - hh, maxX: x + hw, maxY: y + hh };
+}
+
+// 焊盘障碍统一为“盒”或“圆”：圆/椭圆焊盘用真实半径，避免外接方盒对角虚高造成误判。
+function padObstacle(pad) {
+  const box = padBox(pad);
+  if (!box) return null;
+  const shape = Array.isArray(pad && pad.Pad) ? pad.Pad : [];
+  const kind = text(shape[0]).toUpperCase();
+  const x = num(pad && pad.X);
+  const y = num(pad && pad.Y);
+  if ((kind === 'ELLIPSE' || kind === 'CIRCLE') && x !== null && y !== null) {
+    const w = num(shape[1]);
+    const h = num(shape[2]);
+    const r = Math.max(w === null ? 0 : Math.abs(w), h === null ? 0 : Math.abs(h)) / 2;
+    if (r > 0) return { box, circle: { x, y, r } };
+  }
+  return { box };
+}
+
+function segPadDistance(seg, obstacle) {
+  if (obstacle && obstacle.circle) {
+    const c = obstacle.circle;
+    return Math.max(0, pointSegDistance(c.x, c.y, seg.x1, seg.y1, seg.x2, seg.y2) - c.r);
+  }
+  return segBoxDistance(seg, obstacle.box);
+}
+
+function pointAttachedToPad(x, y, obstacle, tol) {
+  const t = tol === undefined ? 0.75 : tol;
+  if (obstacle && obstacle.circle) {
+    return Math.hypot(x - obstacle.circle.x, y - obstacle.circle.y) <= obstacle.circle.r + t;
+  }
+  return pointNearBox(x, y, obstacle.box, t);
+}
+
+function normalizeLine(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = text(raw.PrimitiveId !== undefined ? raw.PrimitiveId : raw.primitiveId);
+  const net = text(raw.Net);
+  const layer = num(raw.Layer);
+  const x1 = num(raw.StartX);
+  const y1 = num(raw.StartY);
+  const x2 = num(raw.EndX);
+  const y2 = num(raw.EndY);
+  const width = num(raw.LineWidth);
+  if (!id || layer === null || [x1, y1, x2, y2].some((v) => v === null)) return null;
+  return {
+    id, net, layer,
+    x1, y1, x2, y2,
+    width: width === null ? 10 : Math.abs(width),
+    locked: raw.PrimitiveLock === true
+  };
+}
+
+function pointKey(x, y) {
+  return `${Number(x).toFixed(2)},${Number(y).toFixed(2)}`;
+}
+
+function isOctilinearSegment(x1, y1, x2, y2, tolerance) {
+  const tol = tolerance === undefined ? 0.05 : tolerance;
+  const dx = Math.abs(x2 - x1);
+  const dy = Math.abs(y2 - y1);
+  if (dx <= tol || dy <= tol) return true;
+  return Math.abs(dx - dy) <= Math.max(tol, Math.max(dx, dy) * 0.002);
+}
+
+function polylineFromPoints(points) {
+  return (points || []).map((p) => ({ x: p.x, y: p.y }));
+}
+
+function cleanPolyline(points) {
+  const out = [];
+  for (const p of points || []) {
+    if (!p || num(p.x) === null || num(p.y) === null) continue;
+    const prev = out[out.length - 1];
+    if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) < 1e-6) continue;
+    out.push({ x: p.x, y: p.y });
+  }
+  // 去掉严格共线的中间点（保持端点原坐标）
+  if (out.length >= 3) {
+    const merged = [out[0]];
+    for (let i = 1; i < out.length - 1; i += 1) {
+      const a = merged[merged.length - 1];
+      const b = out[i];
+      const c = out[i + 1];
+      const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+      const dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y);
+      if (Math.abs(cross) < 1e-6 && dot > 0) continue;
+      merged.push(b);
+    }
+    merged.push(out[out.length - 1]);
+    return merged;
+  }
+  return out;
+}
+
+function polylineMetrics(points) {
+  const pts = points || [];
+  let length = 0;
+  let bends = 0;
+  let straight = 0;
+  let octilinear = true;
+  let microSegments = 0;
+  let previousDir = null;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) continue;
+    length += len;
+    if (len < 2) microSegments += 1;
+    if (!isOctilinearSegment(a.x, a.y, b.x, b.y)) octilinear = false;
+    const dir = { dx: dx / len, dy: dy / len };
+    if (previousDir) {
+      const dot = Math.max(-1, Math.min(1, previousDir.dx * dir.dx + previousDir.dy * dir.dy));
+      const angle = Math.acos(dot) * 180 / Math.PI;
+      if (angle <= 3) straight += 1;
+      else bends += 1;
+    }
+    previousDir = dir;
+  }
+  return { length, bends, straight, octilinear, microSegments, segmentCount: Math.max(0, pts.length - 1) };
+}
+
+// 生成 A→C 的 45°/90° 候选路径：直连、1 弯（45°+轴）、2 段 Z 形（轴+45°+轴）、
+// Manhattan L 型兜底（仅当 45° 路径均被障碍阻挡时才会以长度劣势落选）。
+function octilinearCandidates(a, c) {
+  const eps = 0.01;
+  const dx = c.x - a.x;
+  const dy = c.y - a.y;
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (adx < eps && ady < eps) return [];
+  const sx = dx >= 0 ? 1 : -1;
+  const sy = dy >= 0 ? 1 : -1;
+  const raw = [];
+  const add = (pts) => raw.push(cleanPolyline(pts));
+  if (adx < eps || ady < eps || Math.abs(adx - ady) < eps) {
+    add([a, c]);
+  }
+  if (adx >= eps && ady >= eps) {
+    if (adx > ady) {
+      const ex = adx - ady;
+      add([a, { x: a.x + sx * ady, y: c.y }, c]);
+      add([a, { x: c.x - sx * ady, y: a.y }, c]);
+      for (const t of [0.25, 0.5, 0.75]) {
+        const k1 = { x: a.x + sx * ex * t, y: a.y };
+        const k2 = { x: k1.x + sx * ady, y: c.y };
+        add([a, k1, k2, c]);
+      }
+    } else {
+      const ex = ady - adx;
+      add([a, { x: c.x, y: a.y + sy * adx }, c]);
+      add([a, { x: a.x, y: c.y - sy * adx }, c]);
+      for (const t of [0.25, 0.5, 0.75]) {
+        const k1 = { x: a.x, y: a.y + sy * ex * t };
+        const k2 = { x: c.x, y: k1.y + sy * adx };
+        add([a, k1, k2, c]);
+      }
+    }
+    // Manhattan 兜底（全直角）
+    add([a, { x: c.x, y: a.y }, c]);
+    add([a, { x: a.x, y: c.y }, c]);
+  }
+  if (adx < eps || ady < eps || Math.abs(adx - ady) < eps) {
+    // 上述情况已有直连，额外提供直角兜底（如直连被挡时绕行）
+    add([a, { x: c.x, y: a.y }, c]);
+    add([a, { x: a.x, y: c.y }, c]);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const pts of raw) {
+    if (!pts || pts.length < 2) continue;
+    const metrics = polylineMetrics(pts);
+    if (metrics.length < MIN_SEGMENT_MIL) continue;
+    if (!metrics.octilinear) continue;
+    const key = pts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ points: pts, metrics });
+  }
+  return out;
+}
+
+// 沿原走线“走廊”生成 45°/90° 候选：取原子链中长水平段 y 与长垂直段 x 作为通道，
+// 在通道上构造完整 45° 斜切梯形（A→45°→通道→45°→C）或 90° L 形。
+// 这类候选能消除 autoRouting 产生的微小 45° 倒角折点（每个 90° 拐角被切成 2 个 45° 小弯），
+// 在不离开原安全走廊的前提下缩短走线并减少弯折数。
+function corridorCandidates(sub) {
+  const pts = (sub && sub.points) || [];
+  if (pts.length < 3) return [];
+  const a = pts[0];
+  const c = pts[pts.length - 1];
+  const xs = new Set();
+  const ys = new Set();
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const p = pts[i];
+    const q = pts[i + 1];
+    const dx = Math.abs(q.x - p.x);
+    const dy = Math.abs(q.y - p.y);
+    if (dy < 0.05 && dx >= 6) ys.add(round(q.y, 3));
+    if (dx < 0.05 && dy >= 6) xs.add(round(q.x, 3));
+  }
+  const out = [];
+  const seen = new Set();
+  const add = (path) => {
+    const cleaned = cleanPolyline(path);
+    const metrics = polylineMetrics(cleaned);
+    if (metrics.length < MIN_SEGMENT_MIL || !metrics.octilinear) return;
+    const key = cleaned.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ points: cleaned, metrics });
+  };
+  const sx = c.x >= a.x ? 1 : -1;
+  const sy = c.y >= a.y ? 1 : -1;
+  for (const laneY of ys) {
+    const d1 = Math.abs(laneY - a.y);
+    const d2 = Math.abs(laneY - c.y);
+    if (d1 < 0.05 && d2 < 0.05) continue;
+    const x1 = a.x + sx * d1;
+    const x2 = c.x - sx * d2;
+    if (sx > 0 ? x1 <= x2 + 0.05 : x1 >= x2 - 0.05) {
+      add([a, { x: x1, y: laneY }, { x: x2, y: laneY }, c]);
+    }
+    add([a, { x: a.x, y: laneY }, { x: c.x, y: laneY }, c]);
+  }
+  for (const laneX of xs) {
+    const d1 = Math.abs(laneX - a.x);
+    const d2 = Math.abs(laneX - c.x);
+    if (d1 < 0.05 && d2 < 0.05) continue;
+    const y1 = a.y + sy * d1;
+    const y2 = c.y - sy * d2;
+    if (sy > 0 ? y1 <= y2 + 0.05 : y1 >= y2 - 0.05) {
+      add([a, { x: laneX, y: y1 }, { x: laneX, y: y2 }, c]);
+    }
+    add([a, { x: laneX, y: a.y }, { x: laneX, y: c.y }, c]);
+  }
+  return out;
+}
+
+function buildObstacles(pcb, layer, excludedLineIds, net) {
+  const excluded = excludedLineIds instanceof Set ? excludedLineIds : new Set();
+  const ownNet = text(net);
+  const pads = [];
+  for (const pad of (pcb && pcb.pads) || []) {
+    const padLayer = num(pad && pad.Layer);
+    if (padLayer !== null && padLayer !== 12 && padLayer !== layer) continue;
+    const padNet = text(pad && pad.Net);
+    // 同网焊盘/过孔允许接入或靠近（同网铜箔无安全间距要求），不视为障碍。
+    if (ownNet && padNet === ownNet) continue;
+    const obstacle = padObstacle(pad);
+    if (obstacle) pads.push(Object.assign({ net: padNet, id: text(pad && pad.PrimitiveId) }, obstacle));
+  }
+  const vias = [];
+  for (const via of (pcb && pcb.vias) || []) {
+    const viaNet = text(via && via.Net);
+    if (ownNet && viaNet === ownNet) continue;
+    const x = num(via && via.X);
+    const y = num(via && via.Y);
+    const d = num(via && via.Diameter);
+    if (x === null || y === null) continue;
+    const radius = (d === null ? 12 : Math.abs(d)) / 2;
+    vias.push({ box: pointBox(x, y, radius), net: viaNet, id: text(via && via.PrimitiveId), x, y, radius });
+  }
+  const lines = [];
+  for (const raw of (pcb && pcb.lines) || []) {
+    const line = normalizeLine(raw);
+    if (!line || line.layer !== layer || excluded.has(line.id)) continue;
+    lines.push(line);
+  }
+  return { pads, vias, lines };
+}
+
+function pointNearBox(x, y, box, tol) {
+  const t = tol === undefined ? 0.75 : tol;
+  return x >= box.minX - t && x <= box.maxX + t && y >= box.minY - t && y <= box.maxY + t;
+}
+
+function polylineCollisionFree(points, bounds, obstacles, options) {
+  const o = options || {};
+  const width = num(o.width) || 10;
+  const halfW = width / 2;
+  const clearance = o.clearanceMil === undefined ? DEFAULT_CLEARANCE_MIL : o.clearanceMil;
+  const edgeMargin = o.edgeMarginMil === undefined ? DEFAULT_EDGE_MARGIN_MIL : o.edgeMarginMil;
+  const net = text(o.net);
+  const segments = [];
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const a = points[i];
+    const b = points[i + 1];
+    if (Math.hypot(b.x - a.x, b.y - a.y) < MIN_SEGMENT_MIL) continue;
+    segments.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+  }
+  if (!segments.length) return { ok: false, reason: 'degenerate' };
+  if (bounds) {
+    const inner = {
+      minX: bounds.minX + halfW + edgeMargin,
+      minY: bounds.minY + halfW + edgeMargin,
+      maxX: bounds.maxX - halfW - edgeMargin,
+      maxY: bounds.maxY - halfW - edgeMargin
+    };
+    for (const seg of segments) {
+      if (!pointNearBox(seg.x1, seg.y1, inner, 0) || !pointNearBox(seg.x2, seg.y2, inner, 0)) {
+        return { ok: false, reason: 'board-edge', segment: seg };
+      }
+    }
+  }
+  for (const seg of segments) {
+    const segEndpoints = [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
+    for (const pad of obstacles.pads) {
+      // 同网焊盘/过孔已在 buildObstacles 中豁免；这里保留的均为异网障碍，
+      // 即使新线端点落在异网焊盘附近也绝不允许（否则会压通孔/焊盘触发 DRC）。
+      const gap = segPadDistance(seg, pad);
+      if (gap < halfW + clearance) {
+        return { ok: false, reason: 'pad-clearance', obstacleId: pad.id, obstacleNet: pad.net, gap: round(gap, 2), segment: seg };
+      }
+    }
+    for (const via of obstacles.vias) {
+      const gap = segBoxDistance(seg, via.box);
+      if (gap < halfW + clearance) {
+        return { ok: false, reason: 'via-clearance', obstacleId: via.id, obstacleNet: via.net, gap: round(gap, 2), segment: seg };
+      }
+    }
+    for (const line of obstacles.lines) {
+      const other = { x1: line.x1, y1: line.y1, x2: line.x2, y2: line.y2 };
+      const sharesEndpoint = segEndpoints.some((p) => (
+        Math.hypot(p.x - line.x1, p.y - line.y1) <= 0.75 || Math.hypot(p.x - line.x2, p.y - line.y2) <= 0.75
+      ));
+      if (sharesEndpoint && line.net === net) continue;
+      const gap = segSegDistance(seg, other);
+      if (gap < halfW + line.width / 2 + clearance) {
+        return { ok: false, reason: 'line-clearance', obstacleId: line.id, obstacleNet: line.net, gap: round(gap, 2), segment: seg };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+// 构建每个 net|layer 的走线图，并按“锚点（端点/分支/焊盘/过孔）之间的极大无分支子链”拆分。
+function buildRoutingGraph(pcb, options) {
+  const o = options || {};
+  const lines = [];
+  for (const raw of (pcb && pcb.lines) || []) {
+    const line = normalizeLine(raw);
+    if (!line) continue;
+    if (!COPPER_LAYERS.has(line.layer)) continue;
+    lines.push(line);
+  }
+  const groups = new Map();
+  for (const line of lines) {
+    const key = `${line.net}|${line.layer}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(line);
+  }
+  const result = [];
+  for (const [key, groupLines] of groups) {
+    const [net, layerText] = key.split('|');
+    const layer = Number(layerText);
+    const nodes = new Map();
+    const edges = new Map();
+    const ensureNode = (x, y) => {
+      const k = pointKey(x, y);
+      if (!nodes.has(k)) nodes.set(k, { key: k, x, y, degree: 0, lines: [] });
+      return nodes.get(k);
+    };
+    for (const line of groupLines) {
+      const a = ensureNode(line.x1, line.y1);
+      const b = ensureNode(line.x2, line.y2);
+      a.degree += 1;
+      b.degree += 1;
+      a.lines.push(line.id);
+      b.lines.push(line.id);
+      edges.set(line.id, { line, a: a.key, b: b.key });
+    }
+    const terminals = new Set();
+    const terminalTol = 1.0;
+    for (const pad of (pcb && pcb.pads) || []) {
+      if (text(pad && pad.Net) !== net) continue;
+      const padLayer = num(pad && pad.Layer);
+      if (padLayer !== null && padLayer !== 12 && padLayer !== layer) continue;
+      const px = num(pad && pad.X);
+      const py = num(pad && pad.Y);
+      if (px === null || py === null) continue;
+      for (const node of nodes.values()) {
+        if (Math.hypot(node.x - px, node.y - py) <= terminalTol) terminals.add(node.key);
+      }
+    }
+    for (const via of (pcb && pcb.vias) || []) {
+      if (text(via && via.Net) !== net) continue;
+      const vx = num(via && via.X);
+      const vy = num(via && via.Y);
+      if (vx === null || vy === null) continue;
+      for (const node of nodes.values()) {
+        if (Math.hypot(node.x - vx, node.y - vy) <= terminalTol) terminals.add(node.key);
+      }
+    }
+    for (const node of nodes.values()) {
+      node.isTerminal = terminals.has(node.key);
+      node.isAnchor = node.degree !== 2 || node.isTerminal;
+    }
+    const adjacency = new Map();
+    for (const node of nodes.values()) adjacency.set(node.key, []);
+    for (const edge of edges.values()) {
+      adjacency.get(edge.a).push({ edgeId: edge.line.id, to: edge.b });
+      adjacency.get(edge.b).push({ edgeId: edge.line.id, to: edge.a });
+    }
+    const visitedEdges = new Set();
+    const subchains = [];
+    const walkFrom = (startKey, firstEdgeId, firstToKey) => {
+      const nodeKeys = [startKey, firstToKey];
+      const lineIds = [firstEdgeId];
+      visitedEdges.add(firstEdgeId);
+      let current = firstToKey;
+      while (!nodes.get(current).isAnchor) {
+        const next = (adjacency.get(current) || []).find((item) => !visitedEdges.has(item.edgeId));
+        if (!next) break;
+        visitedEdges.add(next.edgeId);
+        lineIds.push(next.edgeId);
+        current = next.to;
+        nodeKeys.push(current);
+        if (lineIds.length > 200) break;
+      }
+      return { nodeKeys, lineIds };
+    };
+    for (const node of nodes.values()) {
+      if (!node.isAnchor) continue;
+      for (const adj of adjacency.get(node.key) || []) {
+        if (visitedEdges.has(adj.edgeId)) continue;
+        const walked = walkFrom(node.key, adj.edgeId, adj.to);
+        const lastKey = walked.nodeKeys[walked.nodeKeys.length - 1];
+        if (nodes.get(lastKey).isAnchor && walked.lineIds.length) {
+          subchains.push(walked);
+        }
+      }
+    }
+    // 纯环（无锚点）不处理；剩余未访问边（连接在环上的支路）跳过。
+    const subchainDetails = [];
+    for (const chain of subchains) {
+      const points = chain.nodeKeys.map((k) => {
+        const node = nodes.get(k);
+        return { x: node.x, y: node.y };
+      });
+      const metrics = polylineMetrics(points);
+      const chainLines = chain.lineIds.map((id) => edges.get(id).line);
+      const widths = chainLines.map((l) => l.width);
+      const uniformWidth = widths.every((w) => Math.abs(w - widths[0]) < 0.01);
+      subchainDetails.push({
+        net,
+        layer,
+        nodeKeys: chain.nodeKeys,
+        lineIds: chain.lineIds,
+        anchors: {
+          start: { x: points[0].x, y: points[0].y },
+          end: { x: points[points.length - 1].x, y: points[points.length - 1].y }
+        },
+        points,
+        metrics,
+        width: widths.length ? Math.max(...widths) : 10,
+        uniformWidth,
+        locked: chainLines.some((l) => l.locked),
+        terminalStart: nodes.get(chain.nodeKeys[0]).isTerminal,
+        terminalEnd: nodes.get(lastKeyOf(chain)).isTerminal
+      });
+    }
+    result.push({ key, net, layer, nodeCount: nodes.size, lineCount: groupLines.length, nodes: [...nodes.values()], subchains: subchainDetails });
+  }
+  return { lines, groups: result };
+}
+
+function lastKeyOf(chain) {
+  return chain.nodeKeys[chain.nodeKeys.length - 1];
+}
+
+function analyzeRouting(pcb, options) {
+  const o = options || {};
+  const graph = buildRoutingGraph(pcb, o);
+  const bounds = normalizeBox(pcb && pcb.boardBounds);
+  const bendCounts = { bends: 0, straight: 0, right: 0, diagonal45: 0, acute: 0, oblique: 0 };
+  const detourSamples = [];
+  const subchainRows = [];
+  let totalLength = 0;
+  let straightLowerBound = 0;
+  let octilinearLowerBound = 0;
+  let unnecessaryBendCount = 0;
+  let nonOctilinearSegmentCount = 0;
+  let microSegmentCount = 0;
+  let lockedLineCount = 0;
+  let oddAngleBendCount = 0;
+  for (const group of graph.groups) {
+    for (const sub of group.subchains) {
+      const metrics = sub.metrics;
+      totalLength += metrics.length;
+      microSegmentCount += metrics.microSegments;
+      if (sub.locked) lockedLineCount += sub.lineIds.length;
+      const a = sub.anchors.start;
+      const b = sub.anchors.end;
+      const dx = Math.abs(b.x - a.x);
+      const dy = Math.abs(b.y - a.y);
+      const straight = Math.hypot(b.x - a.x, b.y - a.y);
+      const octLower = Math.max(dx, dy) + (Math.SQRT2 - 1) * Math.min(dx, dy);
+      straightLowerBound += straight;
+      octilinearLowerBound += octLower;
+      // 拐角角度统计：按原始节点序列
+      for (let i = 1; i < sub.points.length - 1; i += 1) {
+        const p0 = sub.points[i - 1];
+        const p1 = sub.points[i];
+        const p2 = sub.points[i + 1];
+        const angle = common.bendAngleDegrees(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y);
+        if (angle === null) continue;
+        bendCounts.bends += 1;
+        if (Math.abs(angle - 180) <= 10) bendCounts.straight += 1;
+        else if (Math.abs(angle - 135) <= 12) bendCounts.diagonal45 += 1;
+        else if (Math.abs(angle - 90) <= 10) bendCounts.right += 1;
+        else if (angle < 75) bendCounts.acute += 1;
+        else bendCounts.oblique += 1;
+      }
+      const geometryBends = metrics.bends;
+      const minimalBends = (dx < 0.05 || dy < 0.05 || Math.abs(dx - dy) < 0.05)
+        ? 0
+        : (Math.min(dx, dy) < 0.05 ? 0 : 1);
+      if (geometryBends > minimalBends) {
+        unnecessaryBendCount += geometryBends - minimalBends;
+        oddAngleBendCount += Math.max(0, metrics.bends - minimalBends);
+      }
+      if (!metrics.octilinear) {
+        for (let i = 0; i < sub.points.length - 1; i += 1) {
+          if (!isOctilinearSegment(sub.points[i].x, sub.points[i].y, sub.points[i + 1].x, sub.points[i + 1].y)) {
+            nonOctilinearSegmentCount += 1;
+          }
+        }
+      }
+      const detourRatio = octLower > 0.01 ? metrics.length / octLower : 1;
+      const row = {
+        net: sub.net,
+        layer: sub.layer,
+        lineIds: sub.lineIds,
+        lineCount: sub.lineIds.length,
+        width: sub.width,
+        length: round(metrics.length, 2),
+        idealOctilinearLength: round(octLower, 2),
+        detourRatio: round(detourRatio, 3),
+        bends: geometryBends,
+        minimalBends,
+        unnecessaryBends: Math.max(0, geometryBends - minimalBends),
+        microSegments: metrics.microSegments,
+        octilinear: metrics.octilinear,
+        from: { x: round(a.x, 2), y: round(a.y, 2) },
+        to: { x: round(b.x, 2), y: round(b.y, 2) },
+        locked: sub.locked
+      };
+      subchainRows.push(row);
+      if (detourRatio > 1.12 || row.unnecessaryBends > 0 || !row.octilinear) {
+        if (detourSamples.length < 40) detourSamples.push(row);
+      }
+    }
+  }
+  // 走线与异网器件本体的干扰：线段穿过器件焊盘包围盒（同网焊盘除外）
+  const interference = analyzeTraceComponentInterference(pcb, graph);
+  const candidateEstimate = planRoutingBeautify(pcb, Object.assign({}, o, {
+    mode: 'advise',
+    maxRewrites: Number.isFinite(o.maxRewrites) ? o.maxRewrites : 40
+  }));
+  return {
+    schema: ROUTING_ANALYSIS_SCHEMA,
+    lineCount: graph.lines.length,
+    lockedLineCount,
+    totalLength: round(totalLength, 1),
+    lowerBound: {
+      straightLineSum: round(straightLowerBound, 1),
+      octilinearSum: round(octilinearLowerBound, 1),
+      octilinearDetourRatio: octilinearLowerBound > 0.01 ? round(totalLength / octilinearLowerBound, 3) : null
+    },
+    bendCounts,
+    unnecessaryBendCount,
+    nonOctilinearSegmentCount,
+    microSegmentCount,
+    subchainCount: subchainRows.length,
+    subchains: subchainRows.slice(0, 200),
+    detourSamples,
+    interference,
+    beautify: {
+      schema: ROUTING_BEAUTIFY_SCHEMA,
+      candidateCount: candidateEstimate.candidates.length,
+      totalGainMil: candidateEstimate.summary.totalGainMil,
+      totalOldLength: candidateEstimate.summary.totalOldLength,
+      totalNewLength: candidateEstimate.summary.totalNewLength,
+      totalOldBends: candidateEstimate.summary.totalOldBends,
+      totalNewBends: candidateEstimate.summary.totalNewBends,
+      candidates: candidateEstimate.candidates.slice(0, 40).map((item) => ({
+        net: item.net,
+        layer: item.layer,
+        from: item.from,
+        to: item.to,
+        oldLength: item.metrics.oldLength,
+        newLength: item.metrics.newLength,
+        oldBends: item.metrics.oldBends,
+        newBends: item.metrics.newBends,
+        gainMil: item.metrics.gainMil,
+        reasons: item.reasons
+      }))
+    },
+    bounds,
+    graph
+  };
+}
+
+function analyzeTraceComponentInterference(pcb, graph) {
+  const components = Array.isArray(pcb && pcb.components) ? pcb.components : [];
+  const bodyByComponent = new Map();
+  const componentById = new Map();
+  for (const component of components) {
+    const id = text(component && (component.PrimitiveId !== undefined ? component.PrimitiveId : component.primitiveId));
+    if (!id) continue;
+    componentById.set(id, component);
+    const pads = common.padsOfComponent(pcb, component);
+    const boxes = pads.map(padBox).filter(Boolean);
+    if (!boxes.length) {
+      const x = num(component.X);
+      const y = num(component.Y);
+      if (x !== null && y !== null) boxes.push(pointBox(x, y, 10));
+    }
+    if (!boxes.length) continue;
+    const box = {
+      minX: Math.min(...boxes.map((b) => b.minX)),
+      minY: Math.min(...boxes.map((b) => b.minY)),
+      maxX: Math.max(...boxes.map((b) => b.maxX)),
+      maxY: Math.max(...boxes.map((b) => b.maxY))
+    };
+    bodyByComponent.set(id, {
+      id,
+      designator: text(component.Designator),
+      box,
+      padNets: new Set(pads.map((p) => text(p && p.Net)).filter(Boolean))
+    });
+  }
+  const rows = [];
+  let crossingLineCount = 0;
+  let affectedComponentCount = 0;
+  for (const [id, info] of bodyByComponent) {
+    const crossings = [];
+    for (const raw of (pcb && pcb.lines) || []) {
+      const line = normalizeLine(raw);
+      if (!line || !COPPER_LAYERS.has(line.layer)) continue;
+      if (info.padNets.has(line.net)) continue;
+      const seg = { x1: line.x1, y1: line.y1, x2: line.x2, y2: line.y2 };
+      if (!segIntersectsBox(seg, info.box)) continue;
+      const attached = Math.hypot(line.x1 - info.box.minX, line.y1 - info.box.minY) < 0.01;
+      crossings.push({ lineId: line.id, net: line.net, layer: line.layer });
+    }
+    if (crossings.length) {
+      affectedComponentCount += 1;
+      crossingLineCount += crossings.length;
+      rows.push({
+        primitiveId: id,
+        designator: info.designator,
+        body: {
+          minX: round(info.box.minX, 2), minY: round(info.box.minY, 2),
+          maxX: round(info.box.maxX, 2), maxY: round(info.box.maxY, 2)
+        },
+        crossingLineCount: crossings.length,
+        crossingNets: [...new Set(crossings.map((c) => c.net))].slice(0, 12),
+        layers: [...new Set(crossings.map((c) => c.layer))],
+        samples: crossings.slice(0, 8)
+      });
+    }
+  }
+  rows.sort((a, b) => b.crossingLineCount - a.crossingLineCount);
+  return {
+    crossingLineCount,
+    affectedComponentCount,
+    componentTraceInterferenceCount: rows.length,
+    samples: rows.slice(0, 30)
+  };
+}
+
+// 子链精简：在锚点间尝试用更短、更少弯的 45°/90° 路径替换原有多段子链。
+// 只接受“长度不增加（容差 0.05mil）且弯折数减少，或长度严格减少且弯折不增”的候选；
+// 所有候选均做板框/焊盘/过孔/其他走线间距预检，最终由执行端官方 DRC=0 硬门禁裁决。
+function planRoutingBeautify(pcb, options) {
+  const o = options || {};
+  const mode = normalizeRoutingOptimizeMode(o.mode);
+  const graph = buildRoutingGraph(pcb, o);
+  const bounds = normalizeBox(pcb && pcb.boardBounds);
+  const clearanceMil = Number.isFinite(o.clearanceMil) ? o.clearanceMil : DEFAULT_CLEARANCE_MIL;
+  const edgeMarginMil = Number.isFinite(o.edgeMarginMil) ? o.edgeMarginMil : DEFAULT_EDGE_MARGIN_MIL;
+  const candidates = [];
+  const skippedReasons = {};
+  const noteSkip = (reason) => {
+    skippedReasons[reason] = (skippedReasons[reason] || 0) + 1;
+  };
+  const maxWindow = Number.isFinite(o.window) ? Math.max(2, Math.floor(o.window)) : 6;
+  for (const group of graph.groups) {
+    for (const sub of group.subchains) {
+      if (sub.locked) { noteSkip('locked'); continue; }
+      if (!sub.uniformWidth) { noteSkip('mixed-width'); continue; }
+      const pts = sub.points;
+      const segIds = sub.lineIds;
+      let i = 0;
+      while (i < segIds.length) {
+        let best = null;
+        const maxJ = Math.min(pts.length - 1, i + maxWindow);
+        for (let j = i + 1; j <= maxJ; j += 1) {
+          const slicePts = pts.slice(i, j + 1);
+          const oldMetrics = polylineMetrics(slicePts);
+          if (oldMetrics.bends === 0 && oldMetrics.octilinear && j === i + 1) continue;
+          const endPoints = { start: slicePts[0], end: slicePts[slicePts.length - 1] };
+          if (Math.hypot(endPoints.end.x - endPoints.start.x, endPoints.end.y - endPoints.start.y) < MIN_SEGMENT_MIL) continue;
+          const pseudoSub = { points: slicePts };
+          const rawCandidates = octilinearCandidates(endPoints.start, endPoints.end)
+            .concat(corridorCandidates(pseudoSub));
+          if (!rawCandidates.length) continue;
+          const oldScore = oldMetrics.length + BEND_PENALTY_MIL * oldMetrics.bends;
+          const sliceLineIds = segIds.slice(i, j);
+          // 障碍集合必须按当前切片排除其自身旧段；不同 j 的切片不同，不能跨窗口复用缓存。
+          const obstacles = buildObstacles(pcb, sub.layer, new Set(sliceLineIds), sub.net);
+          let sliceBest = null;
+          let sliceBestScore = Infinity;
+          for (const cand of rawCandidates) {
+            const m = cand.metrics;
+            const allowNormalize = !oldMetrics.octilinear && m.octilinear && m.length <= oldMetrics.length * 1.08 + 0.5;
+            const lengthOk = m.length <= oldMetrics.length + 0.05 || allowNormalize;
+            const bendsOk = m.bends <= oldMetrics.bends;
+            if (!lengthOk || !bendsOk) continue;
+            const score = m.length + BEND_PENALTY_MIL * m.bends;
+            const improvement = (m.length <= oldMetrics.length - 0.5)
+              || (m.bends < oldMetrics.bends && m.length <= oldMetrics.length + 0.05)
+              || allowNormalize;
+            const scoreOk = score <= oldScore - 0.05 || allowNormalize;
+            if (!improvement || !scoreOk) continue;
+            const collision = polylineCollisionFree(cand.points, bounds, obstacles, {
+              width: sub.width,
+              clearanceMil,
+              edgeMarginMil,
+              net: sub.net
+            });
+            if (!collision.ok) continue;
+            if (!sliceBest || score < sliceBestScore
+              || (Math.abs(score - sliceBestScore) < 1e-6 && m.length < sliceBest.metrics.length)) {
+              sliceBest = cand;
+              sliceBestScore = score;
+            }
+          }
+          if (!sliceBest) continue;
+          const sliceGain = oldScore - sliceBestScore;
+          const better = !best
+            || sliceGain > best.sliceGain + 1e-6
+            || (Math.abs(sliceGain - best.sliceGain) <= 1e-6 && (j - i) > (best.j - best.i));
+          if (better) {
+            best = { i, j, cand: sliceBest, score: sliceBestScore, oldScore, sliceGain, oldMetrics };
+          }
+        }
+        if (!best) {
+          // 若前向窗口全部无安全改进，检查是否整段已最优；记录一次跳过并前进一个顶点
+          noteSkip('no-safe-improvement');
+          i += 1;
+          continue;
+        }
+        const m = best.cand.metrics;
+        const oldM = best.oldMetrics;
+        const slicePts = pts.slice(i, best.j + 1);
+        const reasons = [];
+        if (m.length < oldM.length - 0.5) reasons.push('shorter');
+        if (m.bends < oldM.bends) reasons.push('fewer-bends');
+        if (!oldM.octilinear && m.octilinear) reasons.push('normalized-45');
+        if (oldM.microSegments > m.microSegments) reasons.push('removed-micro-segment');
+        if ((best.j - i) > m.segmentCount) reasons.push('merged-segments');
+        if (!reasons.length) reasons.push('neaten');
+        candidates.push({
+          schema: ROUTING_BEAUTIFY_SCHEMA,
+          key: `${sub.net}|${sub.layer}|${segIds[i]}|${i}`,
+          net: sub.net,
+          layer: sub.layer,
+          lineWidth: sub.width,
+          removeLineIds: segIds.slice(i, best.j),
+          createLines: best.cand.points.slice(0, -1).map((p, k) => {
+            const q = best.cand.points[k + 1];
+            return {
+              startX: p.x,
+              startY: p.y,
+              endX: q.x,
+              endY: q.y
+            };
+          }),
+          anchors: {
+            start: { x: slicePts[0].x, y: slicePts[0].y },
+            end: { x: slicePts[slicePts.length - 1].x, y: slicePts[slicePts.length - 1].y }
+          },
+          from: { x: round(slicePts[0].x, 2), y: round(slicePts[0].y, 2) },
+          to: { x: round(slicePts[slicePts.length - 1].x, 2), y: round(slicePts[slicePts.length - 1].y, 2) },
+          fromPolyline: slicePts.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })),
+          toPolyline: best.cand.points.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })),
+          metrics: {
+            oldLength: round(oldM.length, 2),
+            newLength: round(m.length, 2),
+            oldBends: oldM.bends,
+            newBends: m.bends,
+            oldSegments: best.j - i,
+            newSegments: m.segmentCount,
+            gainMil: round(oldM.length - m.length, 2),
+            bendGain: oldM.bends - m.bends,
+            scoreGain: round(best.oldScore - best.score, 2)
+          },
+          reasons
+        });
+        i = best.j;
+      }
+    }
+  }
+  candidates.sort((a, b) => (
+    b.metrics.gainMil - a.metrics.gainMil
+    || b.metrics.bendGain - a.metrics.bendGain
+    || b.metrics.scoreGain - a.metrics.scoreGain
+    || a.key.localeCompare(b.key)
+  ));
+  const maxRewrites = Number.isFinite(o.maxRewrites)
+    ? Math.max(0, Math.floor(o.maxRewrites))
+    : 12;
+  const planned = mode === 'off' ? [] : (mode === 'advise' ? [] : candidates.slice(0, maxRewrites));
+  const totalOldLength = candidates.reduce((sum, c) => sum + c.metrics.oldLength, 0);
+  const totalNewLength = candidates.reduce((sum, c) => sum + c.metrics.newLength, 0);
+  const totalOldBends = candidates.reduce((sum, c) => sum + c.metrics.oldBends, 0);
+  const totalNewBends = candidates.reduce((sum, c) => sum + c.metrics.newBends, 0);
+  return {
+    schema: ROUTING_BEAUTIFY_SCHEMA,
+    mode,
+    clearanceMil,
+    edgeMarginMil,
+    candidates,
+    planned,
+    deferred: candidates.slice(planned.length),
+    skippedReasons,
+    summary: {
+      candidateCount: candidates.length,
+      plannedCount: planned.length,
+      deferredCount: Math.max(0, candidates.length - planned.length),
+      totalGainMil: round(totalOldLength - totalNewLength, 1),
+      totalOldLength: round(totalOldLength, 1),
+      totalNewLength: round(totalNewLength, 1),
+      totalOldBends,
+      totalNewBends,
+      bendGain: totalOldBends - totalNewBends
+    }
+  };
+}
+
+function normalizeRoutingOptimizeMode(value) {
+  const v = text(value).toLowerCase();
+  if (['off', 'false', '0', 'no'].includes(v)) return 'off';
+  if (['advise', 'advice', 'dry-run'].includes(v)) return 'advise';
+  return 'auto';
+}
+
+function normalizeLayoutOptimizeMode(value) {
+  const v = text(value).toLowerCase();
+  if (['off', 'false', '0', 'no'].includes(v)) return 'off';
+  if (['advise', 'advice', 'dry-run'].includes(v)) return 'advise';
+  if (['on', 'apply', 'true', '1', 'yes'].includes(v)) return 'on';
+  return 'auto'; // 默认 auto：自动应用“消除异网走线穿越器件本体”的安全平移建议
+}
+
+// 路由感知的器件布局建议：以“总半周长 HPWL 变化 + 异网走线穿越本体干扰 + 位移惩罚”评分，
+// 只产生非固定（非连接器/开关/锁定/贴边）器件的平移候选，10mil 网格吸附，保持器件间距。
+function optimizeLayout(pcb, options) {
+  const o = options || {};
+  const maxDisplacement = Number.isFinite(o.maxDisplacementMil)
+    ? Math.max(10, o.maxDisplacementMil)
+    : DEFAULT_MAX_DISPLACEMENT_MIL;
+  const grid = Number.isFinite(o.gridMil) && o.gridMil > 0 ? o.gridMil : DEFAULT_GRID_MIL;
+  const minGap = Number.isFinite(o.minComponentGapMil) ? o.minComponentGapMil : 12;
+  const bounds = normalizeBox(pcb && pcb.boardBounds);
+  const components = Array.isArray(pcb && pcb.components) ? pcb.components : [];
+  const padsById = new Map();
+  for (const pad of (pcb && pcb.pads) || []) {
+    padsById.set(text(pad && pad.PrimitiveId), pad);
+  }
+  const entries = [];
+  for (const component of components) {
+    const id = text(component && (component.PrimitiveId !== undefined ? component.PrimitiveId : component.primitiveId));
+    if (!id) continue;
+    const designator = text(component.Designator);
+    const x = num(component.X);
+    const y = num(component.Y);
+    if (x === null || y === null) continue;
+    const pads = common.padsOfComponent(pcb, component);
+    const boxes = pads.map(padBox).filter(Boolean);
+    const body = boxes.length ? {
+      minX: Math.min(...boxes.map((b) => b.minX)),
+      minY: Math.min(...boxes.map((b) => b.minY)),
+      maxX: Math.max(...boxes.map((b) => b.maxX)),
+      maxY: Math.max(...boxes.map((b) => b.maxY))
+    } : pointBox(x, y, 20);
+    const footprintName = text(component.Footprint && (component.Footprint.Name || component.Footprint.name || component.Footprint));
+    const isConnector = /^(J|CN|P|USB)\d+/i.test(designator)
+      || /TYPE-C|USB|CONNECTOR|TERMINAL|HEADER/i.test(footprintName);
+    const isSwitch = /^SW\d+/i.test(designator);
+    const nearEdge = Boolean(bounds) && !boxInside(expandBox(body, 20), bounds);
+    const fixed = component.PrimitiveLock === true || isConnector || isSwitch || nearEdge;
+    entries.push({
+      id,
+      designator,
+      x, y,
+      rotation: num(component.Rotation),
+      layer: num(component.Layer),
+      footprint: footprintName,
+      pads,
+      padPoints: pads.map((p) => ({ x: num(p.X), y: num(p.Y), net: text(p.Net) })).filter((p) => p.x !== null && p.y !== null),
+      body,
+      fixed,
+      fixedReason: fixed ? (component.PrimitiveLock === true ? 'locked' : isConnector ? 'connector' : isSwitch ? 'switch' : 'near-edge') : null
+    });
+  }
+  const entryById = new Map(entries.map((e) => [e.id, e]));
+  // 网络端子点集合（焊盘/过孔/导线端点与电气端点）用于估算 HPWL
+  const netPoints = new Map();
+  const addNetPoint = (net, x, y) => {
+    const key = text(net);
+    if (!key || num(x) === null || num(y) === null) return;
+    if (!netPoints.has(key)) netPoints.set(key, []);
+    netPoints.get(key).push({ x: Number(x), y: Number(y) });
+  };
+  for (const pad of (pcb && pcb.pads) || []) addNetPoint(pad && pad.Net, pad && pad.X, pad && pad.Y);
+  for (const via of (pcb && pcb.vias) || []) addNetPoint(via && via.Net, via && via.X, via && via.Y);
+  const netHpwl = (net) => {
+    const pts = netPoints.get(net) || [];
+    if (pts.length < 2) return 0;
+    let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return (maxX - minX) + (maxY - minY);
+  };
+  const netSet = new Set(netPoints.keys());
+  const baselineHpwl = {};
+  let totalHpwl = 0;
+  for (const net of netSet) {
+    const h = netHpwl(net);
+    baselineHpwl[net] = h;
+    totalHpwl += h;
+  }
+  const interference = analyzeTraceComponentInterference(pcb, null);
+  const interferenceByComponent = new Map((interference.samples || []).map((row) => [row.primitiveId, row]));
+  // 每个器件移动只影响其连接网络；对每个候选目标点重算相关网络 HPWL
+  const componentNetEffects = new Map();
+  for (const entry of entries) {
+    const compNets = [...new Set(entry.padPoints.map((p) => p.net).filter(Boolean))];
+    componentNetEffects.set(entry.id, compNets);
+  }
+  const computeHpwlAfter = (entry, dx, dy) => {
+    let delta = 0;
+    for (const net of componentNetEffects.get(entry.id) || []) {
+      const pts = netPoints.get(net) || [];
+      if (pts.length < 2) continue;
+      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+      for (const p of pts) {
+        let moved = false;
+        for (const cp of entry.padPoints) {
+          if (cp.net === net && Math.abs(cp.x - p.x) < 0.01 && Math.abs(cp.y - p.y) < 0.01) { moved = true; break; }
+        }
+        const px = p.x + (moved ? dx : 0);
+        const py = p.y + (moved ? dy : 0);
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      delta += (maxX - minX + maxY - minY) - baselineHpwl[net];
+    }
+    return totalHpwl + delta;
+  };
+  const movable = entries.filter((e) => !e.fixed && e.padPoints.length > 0);
+  const fixedEntries = entries.filter((e) => e.fixed);
+  const suggestions = [];
+  const steps = [];
+  for (let s = grid; s <= maxDisplacement; s += grid) steps.push(s);
+  for (const entry of movable) {
+    const currentInterference = interferenceByComponent.has(entry.id)
+      ? interferenceByComponent.get(entry.id).crossingLineCount
+      : 0;
+    let best = null;
+    const candidatesOffsets = [];
+    for (const s of steps) {
+      candidatesOffsets.push([s, 0], [-s, 0], [0, s], [0, -s], [s, s], [s, -s], [-s, s], [-s, -s]);
+    }
+    // 额外把坐标对齐到 grid 的候选（便于列对齐）
+    const baseX = Math.round(entry.x / grid) * grid;
+    const baseY = Math.round(entry.y / grid) * grid;
+    const alignedSet = new Set();
+    for (const dxg of [-grid * 4, -grid * 2, -grid, 0, grid, grid * 2, grid * 4]) {
+      alignedSet.add(`${Math.round((baseX + dxg - entry.x) * 1000) / 1000},${Math.round((baseY - entry.y) * 1000) / 1000}`);
+    }
+    for (const key of alignedSet) {
+      const parts = key.split(',');
+      const dx = Number(parts[0]);
+      const dy = Number(parts[1]);
+      if (Math.hypot(dx, dy) <= maxDisplacement && (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01)) {
+        candidatesOffsets.push([dx, dy]);
+      }
+    }
+    for (const [dx, dy] of candidatesOffsets) {
+      const movedMil = Math.hypot(dx, dy);
+      if (movedMil < 1 || movedMil > maxDisplacement + 1e-6) continue;
+      const target = translateBox(entry.body, dx, dy);
+      if (bounds && !boxInside(expandBox(target, 6), bounds)) continue;
+      let blocked = false;
+      for (const other of entries) {
+        if (other.id === entry.id) continue;
+        if (boxesOverlap(target, other.body, minGap)) { blocked = true; break; }
+      }
+      if (blocked) continue;
+      const hpwlAfter = computeHpwlAfter(entry, dx, dy);
+      const hpwlDelta = hpwlAfter - totalHpwl; // 负值=连线变短
+      // 干扰收益：假设重布线后本体不再被异网走线穿越（保守按当前穿越数计为潜在收益）
+      const interferenceGain = currentInterference > 0 ? Math.min(60, currentInterference * 12) : 0;
+      const movePenalty = movedMil * 0.08;
+      const scoreDelta = hpwlDelta - interferenceGain + movePenalty;
+      if (!best || scoreDelta < best.scoreDelta) {
+        best = {
+          dx, dy, movedMil, hpwlDelta, interferenceGain, movePenalty, scoreDelta,
+          targetX: round(entry.x + dx, 3), targetY: round(entry.y + dy, 3)
+        };
+      }
+    }
+    if (!best) continue;
+    const hpwlImprovement = -best.hpwlDelta;
+    const meaningful = hpwlImprovement >= Math.max(4, baselineHpwl ? 0 : 0)
+      && best.scoreDelta < -1
+      && (hpwlImprovement >= 4 || (currentInterference > 0 && BestinterferenceOk(best)));
+    if (!meaningful) continue;
+    suggestions.push({
+      designator: entry.designator,
+      primitiveId: entry.id,
+      footprint: entry.footprint,
+      from: { x: round(entry.x, 3), y: round(entry.y, 3) },
+      to: { x: best.targetX, y: best.targetY },
+      rotation: entry.rotation,
+      dx: round(best.dx, 3),
+      dy: round(best.dy, 3),
+      movedMil: round(best.movedMil, 2),
+      hpwlBeforeMil: round(totalHpwl, 1),
+      hpwlAfterMil: round(totalHpwl + best.hpwlDelta, 1),
+      hpwlImprovementMil: round(hpwlImprovement, 1),
+      interferenceBefore: currentInterference,
+      reason: currentInterference > 0
+        ? `异网走线穿越器件本体 ${currentInterference} 段；平移后预估缩短连线 ${round(hpwlImprovement, 1)} mil`
+        : `平移后预估缩短相关网络连线 ${round(hpwlImprovement, 1)} mil`,
+      confidence: hpwlImprovement >= 15 ? 'medium' : 'low'
+    });
+  }
+  // 选择一个不冲突的建议子集：多个器件可能都想去同一位置，逐个筛选并更新占用盒
+  suggestions.sort((a, b) => (b.interferenceBefore - a.interferenceBefore) || (b.hpwlImprovementMil - a.hpwlImprovementMil) || (a.movedMil - b.movedMil));
+  const accepted = [];
+  const occupied = entries.map((e) => ({ id: e.id, box: e.body }));
+  for (const suggestion of suggestions) {
+    const entry = entryById.get(suggestion.primitiveId);
+    if (!entry) continue;
+    const target = translateBox(entry.body, suggestion.dx, suggestion.dy);
+    const conflict = occupied.some((other) => other.id !== entry.id && boxesOverlap(target, other.box, minGap));
+    if (conflict) continue;
+    accepted.push(suggestion);
+    const slot = occupied.find((item) => item.id === entry.id);
+    if (slot) slot.box = target;
+    if (accepted.length >= (Number.isFinite(o.maxSuggestions) ? o.maxSuggestions : 12)) break;
+  }
+  return {
+    schema: LAYOUT_ADVICE_SCHEMA,
+    generatedAt: new Date().toISOString(),
+    coordinateUnits: 'mil',
+    gridMil: grid,
+    maxDisplacementMil: maxDisplacement,
+    componentCount: entries.length,
+    movableCount: movable.length,
+    fixedDesignators: fixedEntries.map((e) => e.designator).filter(Boolean),
+    fixedReasons: fixedEntries.map((e) => ({ designator: e.designator, reason: e.fixedReason })).slice(0, 60),
+    totalHpwlMil: round(totalHpwl, 1),
+    traceComponentInterference: {
+      crossingLineCount: interference.crossingLineCount,
+      affectedComponentCount: interference.affectedComponentCount,
+      samples: interference.samples.slice(0, 20)
+    },
+    suggestionCount: accepted.length,
+    suggestions: accepted,
+    enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-layout-optimize auto'
+  };
+}
+
+function BestinterferenceOk(best) {
+  return best && best.interferenceGain > 0;
+}
+
+// 将建议转换为可回灌的 pcb-layout-plan/v1 结构（不含固定器件）。
+function layoutSuggestionToPlan(advice) {
+  const suggestions = advice && Array.isArray(advice.suggestions) ? advice.suggestions : [];
+  return {
+    schema: 'jlc-eda-live/pcb-layout-plan/v1',
+    fixedDesignators: advice && Array.isArray(advice.fixedDesignators) ? advice.fixedDesignators.slice() : [],
+    placements: suggestions.map((item) => {
+      const move = { designator: item.designator, primitiveId: item.primitiveId, x: item.to.x, y: item.to.y };
+      if (item.rotation !== null && item.rotation !== undefined) move.rotation = item.rotation;
+      return move;
+    })
+  };
+}
+
+module.exports = {
+  ROUTING_ANALYSIS_SCHEMA,
+  ROUTING_BEAUTIFY_SCHEMA,
+  LAYOUT_ADVICE_SCHEMA,
+  DEFAULT_CLEARANCE_MIL,
+  DEFAULT_EDGE_MARGIN_MIL,
+  DEFAULT_MAX_DISPLACEMENT_MIL,
+  normalizeRoutingOptimizeMode,
+  normalizeLayoutOptimizeMode,
+  analyzeRouting,
+  planRoutingBeautify,
+  optimizeLayout,
+  layoutSuggestionToPlan,
+  octilinearCandidates,
+  corridorCandidates,
+  polylineMetrics,
+  isOctilinearSegment,
+  buildRoutingGraph,
+  analyzeTraceComponentInterference,
+  padBox,
+  normalizeLine,
+  buildObstacles,
+  polylineCollisionFree,
+  segSegDistance,
+  segBoxDistance,
+  segIntersectsBox,
+  pointSegDistance
+};

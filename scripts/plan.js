@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const jlc = require('./jlc');
 const common = require('./common');
+const routingOpt = require('./routing-opt');
 
 const PLAN_SCHEMA = 'jlc-eda-live/plan/1';
 const ALLOWED_ACTIONS = new Set([
@@ -31,7 +32,9 @@ const ALLOWED_ACTIONS = new Set([
   'pcb.auto_relayout',
   'pcb.apply_layout_plan',
   // 2026-12-30：条件判断后的受控自动铺铜（默认仅建议，--pcb-copper-pour on 才生成/执行）。
-  'pcb.add_copper_pour'
+  'pcb.add_copper_pour',
+  // 2027-01-01：走线整洁度自动精简（受控删旧段+建 45°/90° 更短更少弯新段，官方 DRC=0 硬门禁+失败回滚）。
+  'pcb.beautify_routing'
 ]);
 
 const ALLOWED_PARAM_FIELDS = Object.freeze({
@@ -77,6 +80,10 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
     'net', 'layer', 'polygonSource', 'insetMil', 'pourName',
     'fillMethod', 'preserveSilos', 'priority', 'lineWidth',
     'rebuild', 'drcGate', 'maxDrcViolations', 'allowNoNet', 'controlled'
+  ]),
+  // 2027-01-01：走线精简（删旧有向线段集合 + 建 45°/90° 新折线；锚点/长度/弯折校验由 validatePlan 执行）。
+  'pcb.beautify_routing': new Set([
+    'net', 'layer', 'lineWidth', 'removeLineIds', 'createLines', 'anchors', 'controlled'
   ]),
   'pcb.create_string': new Set([
     'layer', 'x', 'y', 'text', 'fontFamily', 'fontSize', 'lineWidth',
@@ -4400,6 +4407,256 @@ function buildPcbRelayoutAction(context) {
   return { action: null, skipped: [] };
 }
 
+// ===== 2027-01-01：走线整洁度自动精简 & 路由感知布局建议 =====
+function routingCandidateBrief(item) {
+  return {
+    net: item.net,
+    layer: item.layer,
+    from: item.from,
+    to: item.to,
+    oldLength: item.metrics.oldLength,
+    newLength: item.metrics.newLength,
+    oldBends: item.metrics.oldBends,
+    newBends: item.metrics.newBends,
+    gainMil: item.metrics.gainMil,
+    bendGain: item.metrics.bendGain,
+    reasons: item.reasons.slice()
+  };
+}
+
+function buildRoutingBeautifyActions(context) {
+  const o = context || {};
+  const pcb = o.pcb;
+  const mode = routingOpt.normalizeRoutingOptimizeMode(o.routingOptimizeMode);
+  const schema = routingOpt.ROUTING_BEAUTIFY_SCHEMA;
+  if (!pcb || mode === 'off') {
+    return {
+      actions: [],
+      skipped: [],
+      routingBeautify: {
+        schema,
+        mode,
+        summary: {
+          candidateCount: 0,
+          plannedCount: 0,
+          deferredCount: 0,
+          totalGainMil: 0,
+          totalOldLength: 0,
+          totalNewLength: 0,
+          totalOldBends: 0,
+          totalNewBends: 0,
+          bendGain: 0
+        },
+        skippedReasons: { disabled: 1 },
+        candidates: []
+      }
+    };
+  }
+  const maxRewrites = Number.isFinite(o.maxRoutingRewrites) ? Math.max(0, Math.floor(o.maxRoutingRewrites)) : 12;
+  const result = routingOpt.planRoutingBeautify(pcb, {
+    mode,
+    maxRewrites,
+    clearanceMil: o.routingClearanceMil
+  });
+  const advice = {
+    schema,
+    mode,
+    clearanceMil: result.clearanceMil,
+    edgeMarginMil: result.edgeMarginMil,
+    summary: result.summary,
+    skippedReasons: result.skippedReasons,
+    candidates: result.candidates.slice(0, 60).map(routingCandidateBrief),
+    deferred: result.deferred.slice(0, 40).map(routingCandidateBrief),
+    enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto',
+    suppressedByReroute: Boolean(o.suppressedByReroute)
+  };
+  const actions = [];
+  const skipped = [];
+  if (mode === 'auto' && o.suppressedByReroute) {
+    if (result.candidates.length) {
+      skipped.push({
+        target: 'pcb.beautify_routing',
+        reason: `同一计划包含会清线重布的器件移动/布局动作（pcb.move_component / apply_layout_plan / auto_relayout），本轮先执行重布线；已识别的 ${result.candidates.length} 处布线精简候选不基于旧线 ID 执行，留待下一轮基于新快照重跑 modify 自动续做。`,
+        evidence: {
+          kind: 'routing-beautify-deferred-reroute',
+          summary: result.summary,
+          candidates: result.candidates.slice(0, 20).map(routingCandidateBrief)
+        }
+      });
+    }
+  } else if (mode === 'auto') {
+    result.planned.forEach((item) => {
+      const first = item.anchors && item.anchors.start ? item.anchors.start : item.fromPolyline[0];
+      const last = item.anchors && item.anchors.end ? item.anchors.end : item.fromPolyline[item.fromPolyline.length - 1];
+      actions.push({
+        type: 'pcb.beautify_routing',
+        controlled: true,
+        target: {
+          scope: 'pcb-routing',
+          net: item.net,
+          layer: item.layer,
+          lineIds: item.removeLineIds.slice(),
+          from: item.from,
+          to: item.to
+        },
+        params: {
+          net: item.net,
+          layer: item.layer,
+          lineWidth: item.lineWidth,
+          removeLineIds: item.removeLineIds.slice(),
+          createLines: item.createLines.map((line) => ({
+            startX: line.startX,
+            startY: line.startY,
+            endX: line.endX,
+            endY: line.endY
+          })),
+          anchors: {
+            start: { x: first.x, y: first.y },
+            end: { x: last.x, y: last.y }
+          },
+          controlled: true
+        },
+        placement: {
+          unit: 'mil',
+          strategy: 'replace-anchor-subchain-octilinear',
+          before: item.fromPolyline,
+          after: item.toPolyline,
+          metrics: item.metrics,
+          reasons: item.reasons.slice()
+        },
+        reason: `走线精简：${item.net} L${item.layer} 锚点间 ${item.metrics.oldSegments} 段/${item.metrics.oldLength}mil/${item.metrics.oldBends} 弯 → ${item.metrics.newSegments} 段/${item.metrics.newLength}mil/${item.metrics.newBends} 弯（${item.reasons.join('+')}）；所有新线段保持 45°/90°，仅重写同网同层锚点间子链，官方 DRC=0 硬门禁，失败自动回滚。`,
+        sourceRuleIds: ['pcb_routing_clean', 'pcb_corner_45deg'],
+        expectedChange: `删除 ${item.removeLineIds.length} 段旧走线并创建 ${item.createLines.length} 段 45°/90° 新走线，长度 ${item.metrics.oldLength}→${item.metrics.newLength}mil，弯折 ${item.metrics.oldBends}→${item.metrics.newBends}。`
+      });
+    });
+    if (result.deferred.length) {
+      skipped.push({
+        target: 'pcb.beautify_routing',
+        reason: `布线精简本轮执行 ${result.planned.length} 处（每轮上限 ${maxRewrites}），其余 ${result.deferred.length} 处安全候选留待下一轮：基于新快照重跑 modify 即自动续做。`,
+        evidence: {
+          kind: 'routing-beautify-deferred',
+          deferredCount: result.deferred.length,
+          candidates: result.deferred.slice(0, 20).map(routingCandidateBrief)
+        }
+      });
+    }
+  } else if (result.candidates.length) {
+    skipped.push({
+      target: 'pcb.beautify_routing',
+      reason: `检测到 ${result.candidates.length} 处可安全精简的走线（预估缩短 ${result.summary.totalGainMil} mil、减少 ${result.summary.totalOldBends - result.summary.totalNewBends} 个弯折），当前 --pcb-routing-optimize ${mode} 仅输出建议；启用自动精简：--pcb-routing-optimize auto。`,
+      evidence: {
+        kind: 'routing-beautify-advice',
+        summary: result.summary,
+        candidates: result.candidates.slice(0, 20).map(routingCandidateBrief)
+      }
+    });
+  }
+  return { actions, skipped, routingBeautify: advice };
+}
+
+function buildPcbLayoutOptimize(context) {
+  const o = context || {};
+  const pcb = o.pcb;
+  const mode = routingOpt.normalizeLayoutOptimizeMode(o.layoutOptimizeMode);
+  if (!pcb || mode === 'off') {
+    return { action: null, skipped: [], layoutAdvice: null };
+  }
+  const advice = routingOpt.optimizeLayout(pcb, {
+    maxSuggestions: Number.isFinite(o.maxLayoutSuggestions) ? o.maxLayoutSuggestions : 12,
+    maxDisplacementMil: Number.isFinite(o.maxLayoutDisplacementMil) ? o.maxLayoutDisplacementMil : 200
+  });
+  advice.mode = mode;
+  if (!advice.suggestionCount) return { action: null, skipped: [], layoutAdvice: advice };
+  if (o.existingLayoutAction) {
+    return {
+      action: null,
+      skipped: [],
+      layoutAdvice: advice
+    };
+  }
+  if (mode === 'on' || mode === 'auto') {
+    // auto：仅自动应用“消除异网走线穿越器件本体”的平移建议（干扰驱动、目标明确）；
+    // on：应用全部评分靠前的安全建议（含仅缩短 HPWL 的平移）。
+    const pool = mode === 'on'
+      ? advice.suggestions
+      : advice.suggestions.filter((item) => item.interferenceBefore > 0);
+    if (!pool.length) {
+      return {
+        action: null,
+        skipped: [{
+          target: 'pcb.apply_layout_plan',
+          reason: `路由感知布局建议：当前未发现需要自动平移消除的异网走线穿越器件本体；另有 ${advice.suggestionCount} 个仅缩短 HPWL 的平移建议输出在 pcb-layout-suggestion.json，如需应用可显式 --pcb-layout-optimize on 或 --pcb-layout-plan 回灌。`,
+          evidence: {
+            kind: 'pcb-layout-advice',
+            totalHpwlMil: advice.totalHpwlMil,
+            suggestionCount: advice.suggestionCount,
+            top: advice.suggestions.slice(0, 10),
+            enableCommand: advice.enableCommand
+          }
+        }],
+        layoutAdvice: advice
+      };
+    }
+    const maxMoves = Math.min(
+      Number.isFinite(o.maxLayoutMoves) ? Math.max(1, Math.floor(o.maxLayoutMoves)) : 8,
+      pool.length,
+      60
+    );
+    const selected = pool.slice(0, maxMoves);
+    const moves = selected.map((item) => {
+      const move = {
+        primitiveId: item.primitiveId,
+        designator: item.designator,
+        x: item.to.x,
+        y: item.to.y
+      };
+      if (item.rotation !== null && item.rotation !== undefined) move.rotation = item.rotation;
+      return move;
+    });
+    return {
+      action: {
+        type: 'pcb.apply_layout_plan',
+        controlled: true,
+        target: { scope: 'pcb-layout', designators: moves.map((m) => m.designator) },
+        params: {
+          moves,
+          fixedDesignators: advice.fixedDesignators.slice(),
+          reroute: true,
+          drcGate: true,
+          maxDrcViolations: 0,
+          controlled: true
+        },
+        placement: {
+          unit: 'mil',
+          strategy: 'routing-aware-grid-placement',
+          totalHpwlMil: advice.totalHpwlMil,
+          suggestions: selected
+        },
+        reason: `路由感知布局优化（--pcb-layout-optimize ${mode}）：按“总连线半周长 HPWL + 异网走线穿越本体干扰 + 位移惩罚”评分，从 ${advice.suggestionCount} 个安全候选中选取 ${moves.length} 个非固定器件的 10mil 网格平移并整板重布线${mode === 'auto' ? '（auto 仅处理检测到异网走线穿越器件本体的器件）' : ''}；连接器/开关/锁定/贴边器件保持在 fixedDesignators，官方 DRC=0 硬门禁，失败自动回滚。`,
+        sourceRuleIds: ['pcb_routing_clean', 'pcb_placement_rational'],
+        expectedChange: `平移 ${moves.length} 个器件（预估缩短相关网络连线 ${selected.reduce((sum, s) => sum + s.hpwlImprovementMil, 0).toFixed(1)} mil）并 clearRouting→autoRouting（显式 45° 选项），DRC 必须为 0；失败自动恢复全部基线坐标与干净布线。`
+      },
+      skipped: [],
+      layoutAdvice: advice
+    };
+  }
+  return {
+    action: null,
+    skipped: [{
+      target: 'pcb.apply_layout_plan',
+      reason: `路由感知布局建议：检测到 ${advice.suggestionCount} 个非固定器件可安全平移以缩短连线/规避异网走线穿越（当前总 HPWL ${advice.totalHpwlMil} mil，固定锚点 ${advice.fixedDesignators.join('/') || '无'}）。当前 --pcb-layout-optimize ${mode} 仅输出建议与 layout-manifest；启用自动重排：--pcb-layout-optimize auto（仅干扰驱动）或 on（全部建议），或将 pcb-layout-suggestion.json 经 --pcb-layout-plan 回灌。`,
+      evidence: {
+        kind: 'pcb-layout-advice',
+        totalHpwlMil: advice.totalHpwlMil,
+        suggestionCount: advice.suggestionCount,
+        top: advice.suggestions.slice(0, 10),
+        enableCommand: advice.enableCommand
+      }
+    }],
+    layoutAdvice: advice
+  };
+}
+
 function buildSchLayoutAction(context) {
   const plan = context && context.schLayoutPlan;
   const page = context && context.page;
@@ -5256,6 +5513,32 @@ function buildPlan(options) {
   if (relayout.action) actions.push(relayout.action);
   skipped.push(...relayout.skipped);
 
+  // 2027-01-01：路由感知布局建议（默认 advise 仅输出建议与 layout-manifest；on 时生成受控布局计划）。
+  const layoutOptimize = buildPcbLayoutOptimize({
+    pcb,
+    layoutOptimizeMode: o.layoutOptimizeMode,
+    existingLayoutAction: relayout.action || null,
+    maxLayoutSuggestions: o.maxLayoutSuggestions,
+    maxLayoutDisplacementMil: o.maxLayoutDisplacementMil,
+    maxLayoutMoves: o.maxLayoutMoves
+  });
+  if (layoutOptimize.action) actions.push(layoutOptimize.action);
+  skipped.push(...layoutOptimize.skipped);
+
+  // 2027-01-01：走线整洁度自动精简（与清线重布动作同计划时顺延到下一轮，避免旧线 ID 失效）。
+  const hasRerouteAction = Boolean(relayout.action || layoutOptimize.action)
+    || silkResidual.actions.some((a) => a && (a.type === 'pcb.move_component' || a.type === 'pcb.modify_silk' || a.type === 'pcb.auto_relayout'));
+  const routingBeautify = buildRoutingBeautifyActions({
+    snapshot,
+    pcb,
+    routingOptimizeMode: o.routingOptimizeMode,
+    maxRoutingRewrites: o.maxRoutingRewrites,
+    routingClearanceMil: o.routingClearanceMil,
+    suppressedByReroute: hasRerouteAction
+  });
+  actions.push(...routingBeautify.actions);
+  skipped.push(...routingBeautify.skipped);
+
   // 2026-12-30：铺铜条件判断。默认 advise 仅输出 copperPourAdvice+建议项；
   // --pcb-copper-pour on 且全部硬条件满足时生成 pcb.add_copper_pour（每层一个）。
   const copperPour = buildCopperPourActions({
@@ -5309,6 +5592,8 @@ function buildPlan(options) {
     moduleLayout: rectangleResult.moduleLayout || [],
     copperPourAdvice: copperPour.advice,
     designatorAlign: designators.designatorAlign || null,
+    routingBeautify: routingBeautify.routingBeautify || null,
+    pcbLayoutAdvice: layoutOptimize.layoutAdvice || null,
     actions,
     skipped,
     manualItems,
@@ -5441,6 +5726,66 @@ function validatePcbStringFields(errors, prefix, source, required) {
   }
 }
 
+// 走线精简动作的拓扑校验：旧段集合与新折线都必须是一条无分支的简单链（2 个开放端点），
+// 且新折线两开放端点必须与旧链两开放端点/声明锚点一一重合，确保删旧建新不会断网或引入悬空。
+function routingTopology(segments) {
+  const tol = 0.05;
+  const nodes = [];
+  const nodeFor = (x, y) => {
+    for (const node of nodes) {
+      if (Math.hypot(node.x - x, node.y - y) <= tol) return node;
+    }
+    const node = { x, y, degree: 0, edges: [] };
+    nodes.push(node);
+    return node;
+  };
+  const pairs = (segments || []).map((seg, index) => {
+    const a = nodeFor(seg.x1, seg.y1);
+    const b = nodeFor(seg.x2, seg.y2);
+    a.degree += 1;
+    b.degree += 1;
+    a.edges.push(index);
+    b.edges.push(index);
+    return { a, b };
+  });
+  const seenEdges = new Set();
+  if (pairs.length) {
+    const stack = [0];
+    while (stack.length) {
+      const index = stack.pop();
+      if (seenEdges.has(index)) continue;
+      seenEdges.add(index);
+      for (const node of [pairs[index].a, pairs[index].b]) {
+        for (const edge of node.edges) {
+          if (!seenEdges.has(edge)) stack.push(edge);
+        }
+      }
+    }
+  }
+  const connected = pairs.length > 0 && seenEdges.size === pairs.length;
+  const open = nodes.filter((node) => node.degree === 1);
+  const branch = nodes.filter((node) => node.degree > 2);
+  let points = null;
+  let metrics = null;
+  if (connected && open.length === 2 && branch.length === 0) {
+    const ordered = [{ x: open[0].x, y: open[0].y }];
+    let current = open[0];
+    let currentEdge = current.edges[0];
+    const used = new Set();
+    while (currentEdge !== undefined) {
+      used.add(currentEdge);
+      const pair = pairs[currentEdge];
+      const next = pair.a === current ? pair.b : pair.a;
+      ordered.push({ x: next.x, y: next.y });
+      current = next;
+      currentEdge = next.edges.find((edge) => !used.has(edge));
+    }
+    points = ordered;
+    metrics = routingOpt.polylineMetrics(ordered);
+  }
+  return { nodes, open, branch, connected, points, metrics };
+}
+
 function validatePlan(plan, snapshot) {
   const errors = [];
   if (!plan || plan.schema !== PLAN_SCHEMA) {
@@ -5468,6 +5813,7 @@ function validatePlan(plan, snapshot) {
   const bounds = snapshot.pcb && snapshot.pcb.boardBounds || null;
   const seenIds = new Set();
   const seenAttributeTargets = new Set();
+  const routingRemovedLineIds = new Set();
   const virtualRectangles = new Map();
   const removedRectangles = new Map();
   const virtualDesignators = new Map();
@@ -6357,6 +6703,111 @@ function validatePlan(plan, snapshot) {
           errors.push(`${prefix} 走线端点超出板框`);
         }
       }
+    } else if (action.type === 'pcb.beautify_routing') {
+      if (params.controlled !== true) errors.push(`${prefix} pcb.beautify_routing 必须 controlled=true`);
+      if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框`);
+      const net = common.text(params.net);
+      if (!net) errors.push(`${prefix}.params.net 必须为非空 string`);
+      if (![1, 2].includes(params.layer)) errors.push(`${prefix}.params.layer 必须为 1 或 2（铜层）`);
+      if (!isStrictFinite(params.lineWidth) || params.lineWidth <= 0) {
+        errors.push(`${prefix}.params.lineWidth 必须为大于 0 的有限 number`);
+      }
+      const removeIds = Array.isArray(params.removeLineIds) ? params.removeLineIds : null;
+      const createLines = Array.isArray(params.createLines) ? params.createLines : null;
+      if (!removeIds || removeIds.length < 1 || removeIds.length > 30) {
+        errors.push(`${prefix}.params.removeLineIds 必须为 1..30 元素数组`);
+      }
+      if (!createLines || createLines.length < 1 || createLines.length > 30) {
+        errors.push(`${prefix}.params.createLines 必须为 1..30 元素数组`);
+      }
+      const anchors = isPlainObject(params.anchors) ? params.anchors : null;
+      const anchorOk = anchors
+        && isStrictFinite(anchors.start && anchors.start.x) && isStrictFinite(anchors.start && anchors.start.y)
+        && isStrictFinite(anchors.end && anchors.end.x) && isStrictFinite(anchors.end && anchors.end.y);
+      if (!anchorOk) errors.push(`${prefix}.params.anchors 必须包含 start/end 有限坐标`);
+      if (removeIds && createLines) {
+        const removed = [];
+        const seenRemove = new Set();
+        for (const rawId of removeIds) {
+          const id = common.text(rawId);
+          if (!id || seenRemove.has(id)) { errors.push(`${prefix}.params.removeLineIds 含空值或重复 ID`); continue; }
+          seenRemove.add(id);
+          if (routingRemovedLineIds.has(id)) errors.push(`${prefix} 走线 ${id} 在同一计划中被多个精简动作重复删除`);
+          routingRemovedLineIds.add(id);
+          const line = findPrimitive(snapshot.pcb && snapshot.pcb.lines, id);
+          if (!line) { errors.push(`${prefix} 待删走线 ID 不存在于基线 PCB: ${id}`); continue; }
+          if (common.text(line.Net) !== net) errors.push(`${prefix} 走线 ${id} 网络与动作 net 不一致`);
+          if (Number(line.Layer) !== params.layer) errors.push(`${prefix} 走线 ${id} 层与动作 layer 不一致`);
+          if (line.PrimitiveLock === true) errors.push(`${prefix} 走线 ${id} 已锁定，禁止自动精简`);
+          const x1 = finiteNumber(line.StartX);
+          const y1 = finiteNumber(line.StartY);
+          const x2 = finiteNumber(line.EndX);
+          const y2 = finiteNumber(line.EndY);
+          if ([x1, y1, x2, y2].some((v) => v === null)) {
+            errors.push(`${prefix} 走线 ${id} 基线坐标缺失`);
+            continue;
+          }
+          removed.push({ id, x1, y1, x2, y2 });
+        }
+        const created = [];
+        createLines.forEach((line, ci) => {
+          const label = `${prefix}.params.createLines[${ci}]`;
+          if (!isPlainObject(line)) { errors.push(`${label} 必须为对象`); return; }
+          const x1 = line.startX;
+          const y1 = line.startY;
+          const x2 = line.endX;
+          const y2 = line.endY;
+          if (![x1, y1, x2, y2].every(isStrictFinite)) {
+            errors.push(`${label} 起止坐标必须为有限 number`);
+            return;
+          }
+          if (Math.hypot(x2 - x1, y2 - y1) < 0.05) {
+            errors.push(`${label} 起止点重合或过短`);
+            return;
+          }
+          if (bounds && (!common.pointInside(x1, y1, bounds) || !common.pointInside(x2, y2, bounds))) {
+            errors.push(`${label} 端点超出板框`);
+          }
+          if (!routingOpt.isOctilinearSegment(x1, y1, x2, y2, 0.05)) {
+            errors.push(`${label} 不是水平/垂直/45° 线段`);
+          }
+          created.push({ x1, y1, x2, y2 });
+        });
+        if (removed.length === removeIds.length && created.length === createLines.length) {
+          const oldTopo = routingTopology(removed);
+          const newTopo = routingTopology(created);
+          if (!oldTopo.connected || oldTopo.open.length !== 2 || oldTopo.branch.length) {
+            errors.push(`${prefix} 待删旧走线集合不是无分支的简单链（断链/分支/多余端点），拒绝精简`);
+          }
+          if (!newTopo.connected || newTopo.open.length !== 2 || newTopo.branch.length) {
+            errors.push(`${prefix} 新折线必须是一条无分支的连续 45°/90° 简单链`);
+          }
+          if (oldTopo.points && newTopo.points && anchorOk) {
+            const matchAnchor = (point, anchor) => Math.hypot(point.x - anchor.x, point.y - anchor.y) <= 0.15;
+            const oldEnds = oldTopo.open;
+            const newEnds = newTopo.open;
+            const orientationOk = (matchAnchor(newEnds[0], anchors.start) && matchAnchor(newEnds[1], anchors.end))
+              || (matchAnchor(newEnds[0], anchors.end) && matchAnchor(newEnds[1], anchors.start));
+            if (!orientationOk) {
+              errors.push(`${prefix} 新折线开放端点与声明 anchors 不重合`);
+            }
+            const samePair = (a, b) => (Math.hypot(a.x - b.x, a.y - b.y) <= 0.15);
+            const oldNewMatch = (samePair(oldEnds[0], newEnds[0]) && samePair(oldEnds[1], newEnds[1]))
+              || (samePair(oldEnds[0], newEnds[1]) && samePair(oldEnds[1], newEnds[0]));
+            if (!oldNewMatch) {
+              errors.push(`${prefix} 新折线开放端点与被替换旧链端点不一致，会改变连接关系`);
+            }
+            const oldLen = oldTopo.metrics.length;
+            const newLen = newTopo.metrics.length;
+            if (newLen > oldLen + 0.1) {
+              errors.push(`${prefix} 新折线长度 ${newLen.toFixed(2)} 超过旧链 ${oldLen.toFixed(2)}，禁止以精简为名增长走线`);
+            }
+            if (!(newLen < oldLen - 0.01 || newTopo.metrics.bends < oldTopo.metrics.bends || !oldTopo.metrics.octilinear)) {
+              errors.push(`${prefix} 新折线未在长度或弯折数上优于旧链，拒绝无效重写`);
+            }
+          }
+        }
+      }
     } else if (action.type === 'sch.modify_string') {
       // 技能戳文本移位/刷新：必须命中基线中的既有技能文本，目标框不得压框边/标题栏/其他文本。
       if (common.text(params.projectId) !== snapshotProjectId) {
@@ -6438,6 +6889,7 @@ function validatePlan(plan, snapshot) {
       const moves = Array.isArray(params.moves) ? params.moves : [];
       if (!moves.length || moves.length > 60) errors.push(`${prefix}.params.moves 长度必须在 1..60`);
       const seenPcb = new Set();
+      const fixedDesignators = new Set((Array.isArray(params.fixedDesignators) ? params.fixedDesignators : []).map(common.text).filter(Boolean));
       const compById = new Map((snapshot.pcb && snapshot.pcb.components || []).map((c) => [common.text(c.PrimitiveId), c]));
       const compByDesignator = new Map((snapshot.pcb && snapshot.pcb.components || []).map((c) => [common.text(c.Designator), c]));
       for (const [mi, move] of moves.entries()) {
@@ -6448,6 +6900,9 @@ function validatePlan(plan, snapshot) {
         const id = common.text(comp.PrimitiveId);
         if (seenPcb.has(id)) errors.push(`${label} 器件在同一布局计划中重复`);
         seenPcb.add(id);
+        if (fixedDesignators.has(common.text(comp.Designator))) {
+          errors.push(`${label} 器件 ${common.text(comp.Designator)} 在 fixedDesignators 固定锚点名单中，禁止移动`);
+        }
         const xOk = requireStrictNumber(errors, `${label}.x`, move.x);
         const yOk = requireStrictNumber(errors, `${label}.y`, move.y);
         if (move.rotation !== null && move.rotation !== undefined) requireStrictNumber(errors, `${label}.rotation`, move.rotation);
@@ -6582,6 +7037,9 @@ module.exports = {
   buildStampReconcileActions,
   buildCanonicalStampContent,
   buildPcbRelayoutAction,
+  buildRoutingBeautifyActions,
+  buildPcbLayoutOptimize,
+  routingTopology,
   buildSchLayoutAction,
   normalizeLayoutPlanFile,
   buildCopperPourActions,

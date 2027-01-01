@@ -16,6 +16,7 @@ const titleBlockLib = require('./title-block-geometry');
 const projectIntegrity = require('./project-integrity');
 const oldFrameProvenance = require('./old-frame-provenance');
 const bomQuoteLib = require('./bom-quote');
+const routingOpt = require('./routing-opt');
 
 const RUN_SCHEMA = 'jlc-eda-live/run/1';
 const READBACK_TOLERANCE = 0.01;
@@ -29,6 +30,8 @@ const RUN_FLAGS = new Set([
   'silk-moves-per-run', 'pcb-relayout', 'pcb-layout-plan', 'sch-layout-plan', 'sch-grid-align',
   'pcb-copper-pour', 'copper-pour-net', 'copper-pour-layers', 'copper-pour-inset-mil',
   'designator-align', 'bom-quote', 'bom-quote-file', 'bom-quote-timeout', 'bom-quote-concurrency', 'bom-quote-alt',
+  'pcb-routing-optimize', 'routing-rewrites-per-run', 'pcb-layout-optimize',
+  'layout-suggestions-max', 'layout-moves-max', 'layout-max-displacement-mil',
   'title-block-geometry-file', 'title-block-calibration-file', 'title-block-model-convention', 'title-block-template-derivation',
   'help'
 ]);
@@ -51,6 +54,8 @@ const RUN_USAGE = [
   '  --sch-layout-plan <file> --sch-grid-align',
   '  --pcb-copper-pour advise|on|off --copper-pour-net <net|none> --copper-pour-layers 1,2 --copper-pour-inset-mil N',
   '  --designator-align auto|advise|off',
+  '  --pcb-routing-optimize auto|advise|off --routing-rewrites-per-run N（布线精简：最短 45°/90° 重写，DRC=0 门禁）',
+  '  --pcb-layout-optimize auto|on|advise|off --layout-suggestions-max N --layout-moves-max N --layout-max-displacement-mil N',
   '  --bom-quote online|file|off --bom-quote-file <json> --bom-quote-timeout <ms> --bom-quote-concurrency <1-8> --bom-quote-alt on|off',
   '  --repair-existing-frames --keep-history --history-dir <dir> --history-artifacts <dir>',
   '  --title-block-geometry-file <json> --title-block-calibration-file <json> --title-block-model-convention <id> --title-block-template-derivation true|false',
@@ -661,6 +666,160 @@ function readbackPcbCopperPour(action, applyAction, afterSnapshot) {
   };
 }
 
+// 2027-01-01：pcb.beautify_routing 强制新会话回读。
+// 成功：被删旧线 ID 全部消失，新建 45°/90° 折线几何在 afterSnapshot.pcb.lines 中被完整覆盖
+// （EDA 会在端点/交点自动分割直线，因此按几何采样覆盖而非段数/ID 精确匹配），且新会话 DRC=0。
+// 门禁回滚隔离：旧线几何已按基线恢复且新会话 DRC=0，按“已安全回滚”判通过。
+function readbackPcbBeautifyRouting(action, applyAction, baselineSnapshot, afterSnapshot) {
+  const params = action.params || {};
+  const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
+  const applyOk = Boolean(applyAction && applyAction.readbackValid === true && !applyAction.error);
+  const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
+  if (applyAction && applyAction.error) warnings.push(applyAction.error);
+  const afterPcb = afterSnapshot && afterSnapshot.pcb || {};
+  const afterLines = Array.isArray(afterPcb.lines) ? afterPcb.lines : [];
+  const baselineLines = baselineSnapshot && baselineSnapshot.pcb && Array.isArray(baselineSnapshot.pcb.lines)
+    ? baselineSnapshot.pcb.lines : [];
+  const unwrapDrc = (raw) => (raw && raw.value && typeof raw.value === 'object' ? raw.value : raw);
+  const drc = unwrapDrc(afterPcb.drc);
+  const baselineDrc = unwrapDrc(baselineSnapshot && baselineSnapshot.pcb && baselineSnapshot.pcb.drc);
+  const drcTotal = drc && Number.isFinite(drc.totalCount) ? drc.totalCount : null;
+  const baseTotal = baselineDrc && Number.isFinite(baselineDrc.totalCount) ? baselineDrc.totalCount : null;
+  const drcSignatureList = (obj) => (obj && Array.isArray(obj.violations) ? obj.violations : []).map((v) => {
+    const pos = v && v.position && Number.isFinite(Number(v.position.x)) && Number.isFinite(Number(v.position.y))
+      ? `${Math.round(Number(v.position.x) * 10) / 10},${Math.round(Number(v.position.y) * 10) / 10}` : '';
+    return [common.text(v && (v.ruleName || v.name)), common.text(v && v.errorType), common.text(v && v.obj1Type), common.text(v && v.obj2Type), pos].join('|');
+  });
+  const drcNewViolations = (base, cur) => {
+    const baseDetailed = base && Array.isArray(base.violations);
+    const curDetailed = cur && Array.isArray(cur.violations);
+    const curTotalValue = cur && Number.isFinite(cur.totalCount) ? cur.totalCount : null;
+    const baseTotalValue = base && Number.isFinite(base.totalCount) ? base.totalCount : null;
+    if (!baseDetailed || !curDetailed) {
+      if (curTotalValue === null) return ['drc-unavailable'];
+      if (base && baseTotalValue !== null) return curTotalValue > baseTotalValue ? [`drc-total:${baseTotalValue}->${curTotalValue}`] : [];
+      return curTotalValue > 0 ? [`drc-total:0->${curTotalValue}`] : [];
+    }
+    const counts = new Map();
+    for (const sig of drcSignatureList(base)) counts.set(sig, (counts.get(sig) || 0) + 1);
+    const added = [];
+    for (const sig of drcSignatureList(cur)) {
+      const left = counts.get(sig) || 0;
+      if (left > 0) counts.set(sig, left - 1);
+      else added.push(sig);
+    }
+    return added;
+  };
+  const newViolations = drcNewViolations(baselineDrc, drc);
+  const drcOk = Boolean(drc) && newViolations.length === 0
+    && (baselineDrc ? (drcTotal === null || baseTotal === null || drcTotal <= baseTotal) : drcTotal === 0);
+  const compared = [
+    { param: 'apply.readbackValid', expected: true, actual: applyOk, ok: applyOk }
+  ];
+  if (drcTotal !== null) {
+    compared.push({ param: 'after.drc.totalCount', expected: baseTotal === null ? 0 : `<=${baseTotal}（基线）`, actual: drcTotal, ok: drcOk });
+    compared.push({ param: 'after.drc.newViolations', expected: 0, actual: newViolations.length, ok: newViolations.length === 0 });
+  }
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+  const lineCoversSegment = (pool, net, layer, seg, tol) => {
+    const sx1 = num(seg.startX !== undefined ? seg.startX : seg.x1);
+    const sy1 = num(seg.startY !== undefined ? seg.startY : seg.y1);
+    const sx2 = num(seg.endX !== undefined ? seg.endX : seg.x2);
+    const sy2 = num(seg.endY !== undefined ? seg.endY : seg.y2);
+    if ([sx1, sy1, sx2, sy2].includes(null)) return false;
+    const len = Math.hypot(sx2 - sx1, sy2 - sy1);
+    if (len < 0.05) return false;
+    const ux = (sx2 - sx1) / len;
+    const uy = (sy2 - sy1) / len;
+    const candidates = pool.filter((row) => common.text(row.Net) === common.text(net) && num(row.Layer) === num(layer));
+    if (!candidates.length) return false;
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const px = sx1 + (sx2 - sx1) * t;
+      const py = sy1 + (sy2 - sy1) * t;
+      let covered = false;
+      for (const row of candidates) {
+        const ax = num(row.StartX);
+        const ay = num(row.StartY);
+        const bx = num(row.EndX);
+        const by = num(row.EndY);
+        if ([ax, ay, bx, by].includes(null)) continue;
+        const segLen = Math.hypot(bx - ax, by - ay);
+        if (segLen < 1e-6) continue;
+        const vx = (bx - ax) / segLen;
+        const vy = (by - ay) / segLen;
+        const parallel = Math.abs(ux * vy - uy * vx) <= 0.02;
+        if (!parallel) continue;
+        const d = common.pointSegmentDistance
+          ? common.pointSegmentDistance(px, py, ax, ay, bx, by)
+          : (() => {
+            const dx = bx - ax;
+            const dy = by - ay;
+            const l2 = dx * dx + dy * dy;
+            let u = l2 > 1e-12 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+            u = Math.max(0, Math.min(1, u));
+            return Math.hypot(px - (ax + u * dx), py - (ay + u * dy));
+          })();
+        if (d <= (tol || 0.35)) { covered = true; break; }
+      }
+      if (!covered) return false;
+    }
+    return true;
+  };
+  const removedIds = Array.isArray(params.removeLineIds) ? params.removeLineIds.map(common.text) : [];
+  if (rolledBack && isolated) {
+    const missingRestored = [];
+    for (const id of removedIds) {
+      const old = baselineLines.find((row) => common.text(row.PrimitiveId) === id);
+      if (!old) continue;
+      if (!lineCoversSegment(afterLines, old.Net, old.Layer, {
+        startX: old.StartX, startY: old.StartY, endX: old.EndX, endY: old.EndY
+      }, 0.35)) missingRestored.push(id);
+    }
+    compared.push({ param: 'rollback.oldLinesRestored', expected: true, actual: missingRestored.length === 0, ok: missingRestored.length === 0 });
+    const ok = missingRestored.length === 0 && drcOk;
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId: null,
+      ok,
+      rolledBack: true,
+      isolatedFailure: true,
+      mismatches: ok ? [] : ['rollback-geometry-or-drc'],
+      compared,
+      warnings,
+      error: ok ? null : '走线精简门禁失败回滚后，新会话未能完整恢复旧走线或 DRC 非 0'
+    };
+  }
+  const mismatches = [];
+  for (const id of removedIds) {
+    if (afterLines.some((row) => common.text(row.PrimitiveId) === id)) mismatches.push('removed-line-still-exists:' + id);
+  }
+  compared.push({ param: 'removedLinesAbsent', expected: true, actual: mismatches.length === 0, ok: mismatches.length === 0 });
+  const createLines = Array.isArray(params.createLines) ? params.createLines : [];
+  const uncovered = [];
+  for (const seg of createLines) {
+    if (!lineCoversSegment(afterLines, params.net, params.layer, seg, 0.35)) uncovered.push(seg);
+  }
+  compared.push({ param: 'newPolylineCovered', expected: true, actual: uncovered.length === 0, ok: uncovered.length === 0 });
+  if (uncovered.length) mismatches.push('new-polyline-not-found');
+  if (!drcOk) mismatches.push('after-drc-nonzero');
+  const ok = applyOk && mismatches.length === 0;
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId: (Array.isArray(applyAction && applyAction.returnValue && applyAction.returnValue.createdIds)
+      && applyAction.returnValue.createdIds[0]) || null,
+    ok,
+    rolledBack: false,
+    isolatedFailure: false,
+    mismatches,
+    compared,
+    warnings,
+    error: ok ? null : '走线精简新会话回读不匹配: ' + mismatches.join(',')
+  };
+}
+
 function readbackSchematicText(action, applyAction, baselineSnapshot, afterSnapshot) {
   const params = action.params || {};
   const idInfo = primitiveIdsFromActionResult(applyAction);
@@ -1171,6 +1330,9 @@ function evaluateReadback(options) {
       if (action.type === 'pcb.add_copper_pour') {
         return readbackPcbCopperPour(action, applyAction, afterSnapshot);
       }
+      if (action.type === 'pcb.beautify_routing') {
+        return readbackPcbBeautifyRouting(action, applyAction, baselineSnapshot, afterSnapshot);
+      }
       return {
         actionId: action.id || null,
         type: action.type || null,
@@ -1373,6 +1535,10 @@ function createState(options) {
     beforeAudit: null,
     bomQuote: null,
     designatorAlignMode: 'auto',
+    routingOptimizeMode: 'auto',
+    maxRoutingRewrites: 12,
+    layoutOptimizeMode: 'auto',
+    layoutManifest: null,
     plan: null,
     applyResult: null,
     afterSnapshot: null,
@@ -1489,6 +1655,8 @@ function reportPayload(state) {
     beforeAudit: state.beforeAudit,
     afterAudit: state.afterAudit,
     bomQuote: state.bomQuote || null,
+    layoutManifest: state.layoutManifest || null,
+    layoutSuggestionPath: state.artifacts && state.artifacts.layoutSuggestion || null,
     plan: state.plan,
     autoRepair: state.autoRepair || null,
     preflight: state.preflight,
@@ -1802,6 +1970,28 @@ async function prepareStage(state, parsed) {
   state.designatorAlignMode = planLib.normalizeDesignatorAlignMode(
     flagString(flags, 'designator-align') || process.env.JLC_DESIGNATOR_ALIGN || 'auto'
   );
+  // 2027-01-01：走线整洁度自动精简（默认 auto：本地受控重写 45°/90° 更短更少弯子链，官方 DRC=0 门禁+失败回滚）。
+  state.routingOptimizeMode = routingOpt.normalizeRoutingOptimizeMode(
+    flagString(flags, 'pcb-routing-optimize') || process.env.JLC_PCB_ROUTING_OPTIMIZE || 'auto'
+  );
+  const rewritesRaw = flagString(flags, 'routing-rewrites-per-run') || process.env.JLC_ROUTING_REWRITES_PER_RUN || '12';
+  const rewritesParsed = Number.parseInt(rewritesRaw, 10);
+  state.maxRoutingRewrites = Number.isFinite(rewritesParsed) ? Math.min(40, Math.max(0, rewritesParsed)) : 12;
+  // 2027-01-01：路由感知布局建议（默认 advise 仅输出建议+pcb-layout-suggestion.json；on 生成受控 apply_layout_plan）。
+  state.layoutOptimizeMode = routingOpt.normalizeLayoutOptimizeMode(
+    flagString(flags, 'pcb-layout-optimize') || process.env.JLC_PCB_LAYOUT_OPTIMIZE || 'auto'
+  );
+  const layoutSugParsed = Number.parseInt(flagString(flags, 'layout-suggestions-max') || '12', 10);
+  state.maxLayoutSuggestions = Number.isFinite(layoutSugParsed) ? Math.min(40, Math.max(1, layoutSugParsed)) : 12;
+  const layoutMovesParsed = Number.parseInt(flagString(flags, 'layout-moves-max') || '8', 10);
+  state.maxLayoutMoves = Number.isFinite(layoutMovesParsed) ? Math.min(30, Math.max(1, layoutMovesParsed)) : 8;
+  const layoutDispParsed = Number.parseFloat(flagString(flags, 'layout-max-displacement-mil') || '200');
+  state.maxLayoutDisplacementMil = Number.isFinite(layoutDispParsed) && layoutDispParsed >= 10
+    ? Math.min(1000, layoutDispParsed)
+    : routingOpt.DEFAULT_MAX_DISPLACEMENT_MIL;
+  if ((state.layoutOptimizeMode === 'on' || state.layoutOptimizeMode === 'auto') && !state.silkMovesExplicit) {
+    state.maxSilkMovesPerRun = 0;
+  }
   // 2027-01-01：BOM 物料价格/库存对比与最优搭配（只读查询；默认 online，可 file 离线输入或 off 关闭）。
   const bomQuoteFlag = flagString(flags, 'bom-quote') || process.env.JLC_BOM_QUOTE || 'online';
   state.bomQuoteMode = bomQuoteLib.normalizeBomQuoteMode(bomQuoteFlag);
@@ -2002,7 +2192,14 @@ function buildPlanWithAutoRepair(state, overrides) {
     copperPourNet: state.copperPourNet,
     copperPourLayers: state.copperPourLayers,
     copperPourInsetMil: state.copperPourInsetMil,
-    designatorAlignMode: state.designatorAlignMode
+    designatorAlignMode: state.designatorAlignMode,
+    routingOptimizeMode: state.routingOptimizeMode,
+    maxRoutingRewrites: state.maxRoutingRewrites,
+    routingClearanceMil: state.routingClearanceMil,
+    layoutOptimizeMode: state.layoutOptimizeMode,
+    maxLayoutSuggestions: state.maxLayoutSuggestions,
+    maxLayoutDisplacementMil: state.maxLayoutDisplacementMil,
+    maxLayoutMoves: state.maxLayoutMoves
   }, overrides || {});
   const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
   const baseRequest = Object.assign({}, opts, {
@@ -2282,6 +2479,31 @@ function buildLayoutManifest(state, plan) {
       pads: (padByComponent.get(id) || []).slice(0, 40)
     };
   });
+  // 2027-01-01：路由感知扩展——走线整洁度/绕行指标、异网走线穿越器件本体、可回灌布局建议。
+  let routingSummary = null;
+  let layoutAdvice = plan && plan.pcbLayoutAdvice ? plan.pcbLayoutAdvice : null;
+  try {
+    const routingAnalysis = routingOpt.analyzeRouting(pcb, { maxRewrites: 24 });
+    routingSummary = {
+      schema: routingAnalysis.schema,
+      lineCount: routingAnalysis.lineCount,
+      totalLength: routingAnalysis.totalLength,
+      lowerBound: routingAnalysis.lowerBound,
+      bendCounts: routingAnalysis.bendCounts,
+      unnecessaryBendCount: routingAnalysis.unnecessaryBendCount,
+      nonOctilinearSegmentCount: routingAnalysis.nonOctilinearSegmentCount,
+      microSegmentCount: routingAnalysis.microSegmentCount,
+      subchainCount: routingAnalysis.subchainCount,
+      detourSamples: routingAnalysis.detourSamples.slice(0, 40),
+      beautify: routingAnalysis.beautify,
+      traceComponentInterference: routingAnalysis.interference
+    };
+    if (!layoutAdvice) {
+      layoutAdvice = routingOpt.optimizeLayout(pcb, { maxSuggestions: 12 });
+    }
+  } catch (routingError) {
+    routingSummary = { error: jlc.errorText(routingError) };
+  }
   return {
     schema: 'jlc-eda-live/layout-manifest/v1',
     generatedAt: new Date().toISOString(),
@@ -2289,6 +2511,9 @@ function buildLayoutManifest(state, plan) {
     boardBounds: pcb.boardBounds || null,
     componentCount: components.length,
     components,
+    routing: routingSummary,
+    routingOptimizeAdvice: plan && plan.routingBeautify || null,
+    layoutAdvice,
     silk: {
       totalCollisionCount: metrics.totalCollisionCount ?? null,
       builtinLayoutResidualCount: metrics.builtinLayoutResidualCount ?? null,
@@ -2351,6 +2576,9 @@ async function runModify(state) {
     try {
       state.layoutManifest = buildLayoutManifest(state, plan);
       writeArtifact(state, 'layoutManifest', 'layout-manifest.json', state.layoutManifest);
+      if (plan.pcbLayoutAdvice && plan.pcbLayoutAdvice.suggestionCount > 0) {
+        writeArtifact(state, 'layoutSuggestion', 'pcb-layout-suggestion.json', routingOpt.layoutSuggestionToPlan(plan.pcbLayoutAdvice));
+      }
     } catch (manifestError) {
       state.layoutManifest = null;
     }

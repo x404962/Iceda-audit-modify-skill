@@ -802,6 +802,85 @@ function renderDesignatorAlignSection(d, push) {
   push('');
 }
 
+function renderRoutingOptimizeSection(d, push) {
+  const beforeRule = ruleById(d.beforeAudit, 'pcb_routing_clean');
+  const afterRule = ruleById(d.afterAudit, 'pcb_routing_clean');
+  const rule = afterRule || beforeRule;
+  const rb = (d.plan && d.plan.routingBeautify) || null;
+  const layout = (d.plan && d.plan.pcbLayoutAdvice) || (d.layoutManifest && d.layoutManifest.layoutAdvice) || null;
+  if (!rule && !rb && !layout) return;
+  const show = (value) => (value === undefined || value === null ? '未取得' : value);
+  const metricsOf = (ruleObj) => {
+    const m = ruleObj && ruleObj.metrics || {};
+    return m;
+  };
+  const bm = metricsOf(beforeRule);
+  const am = metricsOf(afterRule);
+  const routingActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+    .filter((action) => action && action.type === 'pcb.beautify_routing');
+  const layoutActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
+    .filter((action) => action && action.type === 'pcb.apply_layout_plan');
+  push('## 布线整洁度、45° 精简与路由感知布局', '');
+  push(`- 规则 \`pcb_routing_clean\` 状态：修改前 ${code(beforeRule ? beforeRule.status : '未取得')} → 修改后 ${code(afterRule ? afterRule.status : '未取得')}（无修改轮次时以巡检/基线状态为准：${code(rule ? rule.status : '未取得')}）。`);
+  const fmtT = (m) => `走线 ${show(m.copperLineCount !== undefined ? m.copperLineCount : m.lineCount)} 段/总长 ${show(m.totalLength)}mil/几何弯折 ${show(m.bendCounts && m.bendCounts.bends)} 个（45° ${show(m.bendCounts && m.bendCounts.diagonal45)}、直角 ${show(m.bendCounts && m.bendCounts.right)}、锐角 ${show(m.bendCounts && m.bendCounts.acute)}、斜角 ${show(m.bendCounts && m.bendCounts.oblique)}）/不必要弯折 ${show(m.unnecessaryBendCount)}/非45°线段 ${show(m.nonOctilinearSegmentCount)}/微短段 ${show(m.microSegmentCount)}/八方向绕行比 ${show(m.octilinearDetourRatio)}/异网走线穿越器件本体 ${show(m.traceComponentInterferenceCount)} 段（${show(m.traceComponentInterferenceComponentCount)} 个器件）`;
+  if (beforeRule) push(`- 修改前基线：${fmtT(bm)}。`);
+  if (afterRule && afterRule !== beforeRule) push(`- 修改后复检：${fmtT(am)}。`);
+  if (rb) {
+    const s = rb.summary || {};
+    push(`- 本次计划（\`--pcb-routing-optimize ${show(rb.mode)}\`）：检测到 ${show(s.candidateCount)} 处可安全精简候选，本轮计划动作 ${show(s.plannedCount)} 个（每轮上限），顺延 ${show(s.deferredCount)} 个；全量候选预估缩短 ${show(s.totalGainMil)} mil（${show(s.totalOldLength)}→${show(s.totalNewLength)} mil）、减少 ${show((s.totalOldBends || 0) - (s.totalNewBends || 0))} 个弯折（${show(s.totalOldBends)}→${show(s.totalNewBends)}）。`);
+    push(`- 安全口径：仅重写同网同层、两端锚点（焊盘/过孔/分支/端点）之间的无分支子链；候选用最短八方向（45°/90°）路径，且长度不增加、弯折不增加、与原走廊/障碍保持间距；执行端按“删旧段→建新段→官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）→失败恢复旧段并复检”事务处理，回读按新会话几何覆盖与相对基线无新增违规校验。启用命令：${code(rb.enableCommand || 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto')}。`);
+    if (rb.suppressedByReroute) {
+      push('- 同一计划包含会清线重布的器件移动/布局动作：本轮先执行重布，布线精简候选顺延到下一轮基于新快照继续。');
+    }
+    if (rb.skippedReasons && Object.keys(rb.skippedReasons).length) {
+      push(`- 未改写/跳过统计：${code(JSON.stringify(rb.skippedReasons))}（如 locked=锁定线、mixed-width=线宽不一、no-safe-improvement=无更短/更少弯且不碰障碍的 45°/90° 候选）。`);
+    }
+    const cands = Array.isArray(rb.candidates) ? rb.candidates : [];
+    if (cands.length) {
+      push('', '| 网络 | 层 | 锚点起止(mil) | 旧长→新长(mil) | 旧弯→新弯 | 缩短(mil) | 改写原因 |');
+      push('| --- | ---: | --- | --- | --- | ---: | --- |');
+      for (const item of cands.slice(0, 80)) {
+        push(`| ${inline(item.net)} | ${item.layer} | (${item.from && item.from.x},${item.from && item.from.y})→(${item.to && item.to.x},${item.to && item.to.y}) | ${item.oldLength}→${item.newLength} | ${item.oldBends}→${item.newBends} | ${item.gainMil} | ${inline((item.reasons || []).join('+'))} |`);
+      }
+      push('');
+    }
+  }
+  if (routingActions.length) {
+    const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
+    push(`- 本次走线精简动作（${routingActions.length} 个，均为 \`pcb.beautify_routing\` 删旧建新事务）：`);
+    for (const action of routingActions.slice(0, 60)) {
+      const pl = action.placement || {};
+      const m = pl.metrics || {};
+      const applied = appliedById.get(action.id) || {};
+      push(`  - ${code(action.id || '动作')}：${inline(action.target && action.target.net || '')} L${show(action.target && action.target.layer)}，${show(m.oldSegments)} 段/${show(m.oldLength)}mil/${show(m.oldBends)} 弯 → ${show(m.newSegments)} 段/${show(m.newLength)}mil/${show(m.newBends)} 弯；执行状态=${code(applied.ok === true ? '成功' : applied.rolledBack === true ? '门禁失败已回滚' : applied.error ? '失败' : '未取得')}，回读=${code(applied.readbackValid === true ? '通过' : applied.readbackValid === false ? '未通过' : '未取得')}${applied.rolledBack === true ? '（已恢复旧走线并复检无新增 DRC 违规）' : ''}。`);
+    }
+  } else if (rb && rb.mode === 'advise') {
+    push('- 当前为 `--pcb-routing-optimize advise` 仅建议模式：未生成走线精简动作；启用自动精简：`--pcb-routing-optimize auto`。');
+  } else if (rb && rb.mode === 'off') {
+    push('- 当前 `--pcb-routing-optimize off`：已禁用走线自动精简，仅保留审计证据。');
+  }
+  if (layout) {
+    const mode = layout.mode || (d.plan && d.plan.routingBeautify && d.plan.routingBeautify.mode) || 'advise';
+    push('', `### 路由感知器件布局建议（pcb-layout-advice/v1）`, '');
+    push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
+    push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
+    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端 clearRouting→批量移动→autoRouting(显式 45°)→DRC=0 硬门禁，失败自动回滚）。`);
+    if (layoutActions.length) {
+      push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);
+    }
+    const suggestions = Array.isArray(layout.suggestions) ? layout.suggestions : [];
+    if (suggestions.length) {
+      push('', '| 位号 | 封装 | 当前位置(mil) | 建议位置(mil) | 位移(mil) | 预估缩短连线(mil) | 干扰段数 | 置信度 | 说明 |');
+      push('| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |');
+      for (const item of suggestions.slice(0, 40)) {
+        push(`| ${inline(item.designator || item.primitiveId)} | ${inline(item.footprint || '-')} | (${item.from && item.from.x},${item.from && item.from.y}) | (${item.to && item.to.x},${item.to && item.to.y}) | ${show(item.movedMil)} | ${show(item.hpwlImprovementMil)} | ${show(item.interferenceBefore)} | ${inline(item.confidence || '-')} | ${inline(item.reason || '-')} |`);
+      }
+      push('');
+    }
+  }
+  push('- 说明：本能力覆盖“可几何证明更短/更少弯且通过官方 DRC=0 的同网子链重写”和“小范围网格平移的布局建议/受控重排”；不保证自动消除全部主观美化需求，密集板上的整板 45° 美化、电源平面/地分割/高速拓扑仍保留工程判断。', '');
+}
+
 function renderBomCostStockSection(d, push) {
   const quote = d.bomQuote || null;
   const rule = ruleById(d.afterAudit, 'sch_bom_cost_stock') || ruleById(d.beforeAudit, 'sch_bom_cost_stock');
@@ -1076,6 +1155,7 @@ function renderReport(data) {
   renderModuleLayoutSection(d, push);
   renderKnownResidualRiskSection(d, push);
   renderDesignatorAlignSection(d, push);
+  renderRoutingOptimizeSection(d, push);
   renderBomCostStockSection(d, push);
 
   push('## 未完成、跳过与需工程判断项', '');

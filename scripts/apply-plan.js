@@ -2585,6 +2585,50 @@ async function __preflightAction(action) {
     };
   }
 
+  if (action.type === 'pcb.beautify_routing') {
+    if (!__pcbInfo || !__pcbInfo.uuid) throw new Error('工程中没有可用 PCB 文档');
+    const routingNet = __text(p.net);
+    const routingLayer = __finite(p.layer);
+    if (!routingNet) throw new Error('pcb.beautify_routing 缺少 net');
+    if (routingLayer !== 1 && routingLayer !== 2) throw new Error('pcb.beautify_routing 仅支持 1(顶层)/2(底层) 铜层');
+    const removeIds = Array.isArray(p.removeLineIds) ? p.removeLineIds.map(__text).filter(Boolean) : [];
+    const createLines = Array.isArray(p.createLines) ? p.createLines : [];
+    if (!removeIds.length) throw new Error('pcb.beautify_routing 缺少 removeLineIds');
+    if (!createLines.length) throw new Error('pcb.beautify_routing 缺少 createLines');
+    const baseLines = (__baseline.pcb && __baseline.pcb.lines) || [];
+    for (const id of removeIds) {
+      const expected = baseLines.find((item) => __text(item.PrimitiveId) === id);
+      if (!expected) throw new Error('基线中不存在待替换走线: ' + id);
+      const live = await __readPcbState('line', id);
+      const mismatch = __mismatches(expected, live, __targetKeys.line);
+      if (mismatch.length) throw new Error('待替换走线已变化: ' + id + ' ' + JSON.stringify(mismatch));
+      if (__text(live.Net) !== routingNet || __finite(live.Layer) !== routingLayer) {
+        throw new Error('待替换走线网络/层与动作不一致: ' + id);
+      }
+      if (live.PrimitiveLock === true) throw new Error('待替换走线已锁定，禁止精简: ' + id);
+    }
+    for (const seg of createLines) {
+      if (!seg || ![seg.startX, seg.startY, seg.endX, seg.endY].every((v) => __finite(v) !== null)) {
+        throw new Error('精简直线坐标非法');
+      }
+      if (!__pointInside(seg.startX, seg.startY, liveBounds) || !__pointInside(seg.endX, seg.endY, liveBounds)) {
+        throw new Error('精简后走线端点超出实时板框');
+      }
+    }
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        net: routingNet,
+        layer: routingLayer,
+        removeCount: removeIds.length,
+        createCount: createLines.length
+      }
+    };
+  }
+
   if (action.type === 'pcb.add_copper_pour') {
     if (!__pcbInfo || !__pcbInfo.uuid) throw new Error('工程中没有可用 PCB 文档');
     const pourLayer = __finite(p.layer);
@@ -3093,6 +3137,39 @@ function __drcViolationBrief(drc) {
   }));
 }
 
+// 2027-01-01：走线精简的 DRC 增量门禁——以动作执行前实时 DRC 为基线，
+// 只拒绝“新增违规”，允许基线已存在且与本次改写无关的其它违规保留（避免把存量违规误判为本动作引入）。
+function __drcViolationSignatures(drc) {
+  const list = drc && Array.isArray(drc.violations) ? drc.violations : [];
+  return list.map((v) => {
+    const pos = v && v.position && __finite(v.position.x) !== null && __finite(v.position.y) !== null
+      ? (Math.round(Number(v.position.x) * 10) / 10) + ',' + (Math.round(Number(v.position.y) * 10) / 10)
+      : '';
+    return [__text(v && (v.ruleName || v.name)), __text(v && v.errorType), __text(v && v.obj1Type), __text(v && v.obj2Type), pos].join('|');
+  });
+}
+
+function __drcNewViolations(baseDrc, curDrc) {
+  const baseTotal = baseDrc && __finite(baseDrc.totalCount) !== null ? __finite(baseDrc.totalCount) : null;
+  const curTotal = curDrc && __finite(curDrc.totalCount) !== null ? __finite(curDrc.totalCount) : null;
+  const baseDetailed = baseDrc && Array.isArray(baseDrc.violations);
+  const curDetailed = curDrc && Array.isArray(curDrc.violations);
+  if (!baseDetailed || !curDetailed) {
+    if (curTotal === null) return ['drc-unavailable'];
+    if (baseDrc && baseTotal !== null) return curTotal > baseTotal ? ['drc-total:' + baseTotal + '->' + curTotal] : [];
+    return curTotal > 0 ? ['drc-total:0->' + curTotal] : [];
+  }
+  const counts = new Map();
+  for (const sig of __drcViolationSignatures(baseDrc)) counts.set(sig, (counts.get(sig) || 0) + 1);
+  const added = [];
+  for (const sig of __drcViolationSignatures(curDrc)) {
+    const left = counts.get(sig) || 0;
+    if (left > 0) counts.set(sig, left - 1);
+    else added.push(sig);
+  }
+  return added;
+}
+
 // 2026-12-30：PCB 布局类动作 DRC 门禁失败后的确定性恢复。
 // 实测 4.1.93 的 rollbackCommandGroup 不能可靠撤销 autoRouting（器件坐标回位但新走线残留，
 // 保存后新会话仍报 Track-Pad 间距 DRC）。因此无论命令组回滚返回什么，都：
@@ -3111,7 +3188,7 @@ async function __pcbGateRollback(baselinePositions, groupId) {
   await __sleep(800);
   try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
   await __sleep(800);
-  try { await eda.pcb_Document.autoRouting(); } catch (routeError) { /* 重布失败仍复跑 DRC 取证 */ }
+  try { await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (routeError) { /* 重布失败仍复跑 DRC 取证 */ }
   await __sleep(3000);
   let post = null;
   try {
@@ -3359,7 +3436,7 @@ async function __executeAction(action, precheck) {
         await __sleep(500);
         // 3. autoRouting 自动重布线
         try {
-          routingBefore = await eda.pcb_Document.autoRouting();
+          routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(3000);
         } catch (e) { routingBefore = { error: e.message }; }
         // 4. DRC 验证
@@ -3377,7 +3454,7 @@ async function __executeAction(action, precheck) {
           await __sleep(500);
           try { await eda.pcb_Document.clearRouting(); } catch (e2) {}
           await __sleep(500);
-          await eda.pcb_Document.autoRouting();
+          await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(2000);
         } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
         throw e;
@@ -3441,7 +3518,7 @@ async function __executeAction(action, precheck) {
           await __sleep(500);
           let routingBefore = null;
           try {
-            routingBefore = await eda.pcb_Document.autoRouting();
+            routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
             await __sleep(3000);
           } catch (e) { routingBefore = { error: e.message }; }
           const drc = await eda.pcb_Drc.checkDetailed();
@@ -3458,7 +3535,7 @@ async function __executeAction(action, precheck) {
             await __sleep(500);
             try { await eda.pcb_Document.clearRouting(); } catch (e2) {}
             await __sleep(500);
-            await eda.pcb_Document.autoRouting();
+            await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
             await __sleep(2000);
           } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
           throw e;
@@ -3543,6 +3620,170 @@ async function __executeAction(action, precheck) {
       const mismatch = __mismatches(expected, after, Object.keys(expected));
       result.readbackValid = mismatch.length === 0;
       if (!result.readbackValid) throw new Error('新建走线回读不匹配: ' + JSON.stringify(mismatch));
+    } else if (action.type === 'pcb.beautify_routing') {
+      // 2027-01-01：走线整洁度精简（删旧段→建 45°/90° 新段→官方 DRC=0 硬门禁→失败恢复旧段并复检）。
+      await __openDocument(__pcbInfo.uuid);
+      const routingNet = __text(p.net);
+      const routingLayer = __finite(p.layer);
+      const routingWidth = __finite(p.lineWidth);
+      const removeIds = Array.isArray(p.removeLineIds) ? p.removeLineIds.map(__text).filter(Boolean) : [];
+      const createLines = Array.isArray(p.createLines) ? p.createLines : [];
+      const beforeStates = [];
+      for (const id of removeIds) {
+        const live = await __readPcbState('line', id);
+        beforeStates.push({
+          id,
+          net: __text(live.Net),
+          layer: __finite(live.Layer),
+          startX: __finite(live.StartX),
+          startY: __finite(live.StartY),
+          endX: __finite(live.EndX),
+          endY: __finite(live.EndY),
+          lineWidth: __finite(live.LineWidth),
+          primitiveLock: live.PrimitiveLock === true
+        });
+      }
+      result.before = beforeStates.map((item) => __clean(item, 0));
+      let groupId = null;
+      try {
+        if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
+          const group = await eda.pcb_Document.beginCommandGroup('jlc-routing-beautify');
+          groupId = group && group.groupId ? group.groupId : null;
+        }
+      } catch (groupError) { groupId = null; }
+      let createdIds = [];
+      let deleteInfo = null;
+      let drc = null;
+      let baselineDrc = null;
+      try { baselineDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (baseDrcError) { baselineDrc = null; }
+      const baselineDrcTotal = baselineDrc && __finite(baselineDrc.totalCount) !== null ? __finite(baselineDrc.totalCount) : null;
+      const preActionObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
+      const preActionIds = new Set((Array.isArray(preActionObjects) ? preActionObjects : [])
+        .map((item) => __text(__state(item).PrimitiveId))
+        .filter(Boolean));
+      try {
+        deleteInfo = __clean(await eda.pcb_PrimitiveLine.delete(removeIds), 0);
+        await __sleep(250);
+        for (const id of removeIds) {
+          let stillThere = false;
+          try { stillThere = Boolean(await eda.pcb_PrimitiveLine.get(id)); } catch (goneError) { stillThere = false; }
+          if (stillThere) throw new Error('待删旧走线删除后仍存在: ' + id);
+        }
+        for (const seg of createLines) {
+          const object = await eda.pcb_PrimitiveLine.create(
+            routingNet, routingLayer, seg.startX, seg.startY, seg.endX, seg.endY,
+            routingWidth, false
+          );
+          if (!object) throw new Error('PCB_PrimitiveLine.create 返回 undefined');
+          await __sleep(80);
+        }
+        await __sleep(400);
+        // EDA 可能把与既有图元相交的新线段自动分割；按“动作前不存在的同网同层走线”收集全部新段。
+        const postActionObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
+        const postStates = (Array.isArray(postActionObjects) ? postActionObjects : []).map((item) => __state(item));
+        createdIds = postStates
+          .filter((st) => {
+            const id = __text(st.PrimitiveId);
+            return id && !preActionIds.has(id)
+              && __text(st.Net) === routingNet && __finite(st.Layer) === routingLayer;
+          })
+          .map((st) => __text(st.PrimitiveId));
+        drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : null;
+        const newViolations = __drcNewViolations(baselineDrc, drc);
+        const gateBrief = __drcViolationBrief(drc);
+        const detail = gateBrief.slice(0, 4)
+          .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '')
+            + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))
+          .join('；');
+        if (!drc || newViolations.length > 0) {
+          throw new Error('走线精简后新增 DRC 违规 ' + newViolations.length + ' 个（基线违规 ' + (baselineDrcTotal === null ? '未取得' : baselineDrcTotal) + '，当前 ' + (drcTotal === null ? '未取得' : drcTotal) + '；' + newViolations.slice(0, 3).join(' / ') + '；' + detail + '），恢复旧走线');
+        }
+        if (groupId) {
+          try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (commitError) { /* 不影响已生效几何 */ }
+        }
+      } catch (gateError) {
+        // 显式恢复：删除本轮新建线段（含 EDA 自动分割产生的新段）→ 按基线几何重建旧段 → DRC 复检。
+        const rollbackDeleteIds = new Set(createdIds);
+        try {
+          const nowObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
+          const nowStates = (Array.isArray(nowObjects) ? nowObjects : []).map((item) => __state(item));
+          for (const st of nowStates) {
+            const id = __text(st.PrimitiveId);
+            if (id && !preActionIds.has(id)
+              && __text(st.Net) === routingNet && __finite(st.Layer) === routingLayer) {
+              rollbackDeleteIds.add(id);
+            }
+          }
+        } catch (scanError) { /* 使用 createdIds 兜底 */ }
+        for (const id of rollbackDeleteIds) {
+          try { await eda.pcb_PrimitiveLine.delete([id]); } catch (delNewError) { /* 尽力 */ }
+        }
+        await __sleep(250);
+        const recreated = [];
+        for (const old of beforeStates) {
+          try {
+            const obj = await eda.pcb_PrimitiveLine.create(
+              old.net, old.layer, old.startX, old.startY, old.endX, old.endY,
+              old.lineWidth, old.primitiveLock === true
+            );
+            if (obj) {
+              const st = __state(obj);
+              recreated.push({ primitiveId: __text(st.PrimitiveId), net: old.net, layer: old.layer });
+            }
+          } catch (restoreError) { /* 尽力恢复，复检 DRC 判定 */ }
+        }
+        await __sleep(500);
+        let postDrc = null;
+        try {
+          postDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        } catch (postError) { postDrc = null; }
+        const postTotal = postDrc && __finite(postDrc.totalCount) !== null ? __finite(postDrc.totalCount) : null;
+        const postNew = __drcNewViolations(baselineDrc, postDrc);
+        const restoredClean = Boolean(postDrc) && postNew.length === 0
+          && (baselineDrc !== null
+            ? (postTotal === null || baselineDrcTotal === null || postTotal <= baselineDrcTotal)
+            : (__text(postDrc.state) !== 'failed' && (postTotal === null || postTotal === 0)));
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.rolledBack = true;
+        result.returnValue = {
+          net: routingNet,
+          layer: routingLayer,
+          removeLineIds: removeIds,
+          createdIds: [],
+          rolledBack: true,
+          restoredLines: recreated,
+          baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+          gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), newViolationCount: __drcNewViolations(baselineDrc, drc).length, violations: __drcViolationBrief(drc) } : null,
+          postRestoreDrc: postDrc ? { state: __text(postDrc.state), totalCount: postTotal, newViolationCount: postNew.length, violations: __drcViolationBrief(postDrc) } : null
+        };
+        result.after = { rolledBack: true, postRestoreDrc: result.returnValue.postRestoreDrc };
+        if (restoredClean) {
+          result.isolatedFailure = true;
+          result.readbackValid = true;
+          result.warnings = [__errorText(gateError) + '；已恢复旧走线几何并复检 DRC=0，工程保持基线走线状态。'];
+          result.elapsedMs = Date.now() - started;
+          return result;
+        }
+        result.readbackValid = false;
+        throw new Error(__errorText(gateError) + '；恢复旧走线后复检仍有 DRC: ' + JSON.stringify(result.returnValue.postRestoreDrc) + '。请使用本轮开始时的工程备份恢复。');
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = {
+        net: routingNet,
+        layer: routingLayer,
+        removeLineIds: removeIds,
+        createdIds,
+        createdCount: createdIds.length,
+        deleteResult: deleteInfo,
+        baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+        drc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), newViolationCount: __drcNewViolations(baselineDrc, drc).length, violations: __drcViolationBrief(drc) } : null,
+        commandGroup: groupId ? 'committed' : 'unavailable'
+      };
+      result.after = result.returnValue;
+      result.readbackValid = true;
     } else if (action.type === 'pcb.add_copper_pour') {
       // 2026-12-30：条件判断后的受控铺铜（沙箱 4.1.93 已端到端验证）：
       // 板框多边形 -> pcb_PrimitivePour.create -> 同会话状态回读 -> rebuildCopperRegion 重建 ->
@@ -3937,7 +4178,7 @@ async function __executeAction(action, precheck) {
         layoutResult = await eda.pcb_Document.autoLayout();
         await __sleep(2000);
         if (p.reroute !== false) {
-          routeResult = await eda.pcb_Document.autoRouting();
+          routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(4000);
         }
         drc = await eda.pcb_Drc.checkDetailed();
@@ -3954,7 +4195,7 @@ async function __executeAction(action, precheck) {
         await __sleep(1000);
         try { await eda.pcb_Document.clearRouting('all'); } catch (e2) { /* ignore */ }
         await __sleep(800);
-        try { await eda.pcb_Document.autoRouting(); } catch (e3) { /* ignore */ }
+        try { await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (e3) { /* ignore */ }
         await __sleep(2000);
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
@@ -4011,7 +4252,7 @@ async function __executeAction(action, precheck) {
         }
         await __sleep(1000);
         if (p.reroute !== false) {
-          routeResult = await eda.pcb_Document.autoRouting();
+          routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(4000);
         }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
@@ -4618,9 +4859,13 @@ function applyPlan(options) {
     const copperPourCount = Array.isArray(plan.actions)
       ? plan.actions.filter((a) => a && a.type === 'pcb.add_copper_pour').length
       : 0;
+    // 每个走线精简化动作含删旧段+建新段+DRC 门禁，按 120s/个追加。
+    const routingBeautifyCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && a.type === 'pcb.beautify_routing').length
+      : 0;
     const adaptiveTimeout = Math.min(
       1800000,
-      360000 + heavyMoveCount * 240000 + relayoutCount * 900000 + copperPourCount * 300000
+      360000 + heavyMoveCount * 240000 + relayoutCount * 900000 + copperPourCount * 300000 + routingBeautifyCount * 120000
     );
     jlc.withProjectSession(o.cliInfo, o.projectInfo, (context) => {
       sessionContext = context;

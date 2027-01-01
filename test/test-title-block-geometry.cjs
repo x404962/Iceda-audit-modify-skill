@@ -1074,7 +1074,8 @@ test('PCB 布局门禁回滚：apply-plan 含确定性恢复助手且失败后�
   assert.ok(/rollbackCommandGroup/.test(helper), '先尝试命令组回滚');
   assert.ok(/pcb_PrimitiveComponent\.modify\(pos\.id/.test(helper), '必须显式恢复每个基线器件坐标');
   assert.ok(/clearRouting\('all'\)/.test(helper), '必须清线');
-  assert.ok(/autoRouting\(\)/.test(helper), '必须为基线布局重新布线');
+  assert.ok(/autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)/.test(helper), '必须为基线布局按显式 45° 选项重新布线');
+  assert.ok(/cornerStyle:\s*0/.test(src), '所有 autoRouting 调用必须显式指定 45° 拐角');
   assert.ok(/checkDetailed\(\{ includeGroups: true \}\)/.test(helper), '回滚后必须复跑 DRC');
   // 布局计划执行分支（else if 形式，区别于 preflight 的 if）catch 必须调用该助手，
   // 且干净恢复时走隔离 return，而不是落入成功路径。
@@ -1834,6 +1835,219 @@ test('安全：sch 目录为 junction/符号链接指向工程外时按越界拒
   fs.rmSync(base, { recursive: true, force: true });
   assert.ok((result.failureReasons || []).includes('page-source-outside-project'), '必须按越界拒绝: ' + JSON.stringify(result.failureReasons));
   assert.notStrictEqual(result.status, 'ready');
+});
+
+test('布线整洁度：微倒角绕行链被识别并可重写为更短、更少弯的 45°/90° 梯形路径', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const pcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [],
+    vias: [],
+    pads: [
+      { PrimitiveId: 'pad-a', Net: 'GND', Layer: 1, X: 0, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-b', Net: 'GND', Layer: 1, X: 303.5, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-foreign', Net: 'VCC', Layer: 1, X: 151.75, Y: 100, Pad: ['RECT', 30, 30], Rotation: 0 }
+    ],
+    lines: [
+      { PrimitiveId: 'l1', Net: 'GND', Layer: 1, StartX: 0, StartY: 100, EndX: 0, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l2', Net: 'GND', Layer: 1, StartX: 0, StartY: 150, EndX: 3.5, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l3', Net: 'GND', Layer: 1, StartX: 3.5, StartY: 153.5, EndX: 300, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l4', Net: 'GND', Layer: 1, StartX: 300, StartY: 153.5, EndX: 303.5, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l5', Net: 'GND', Layer: 1, StartX: 303.5, StartY: 150, EndX: 303.5, EndY: 100, LineWidth: 10 }
+    ]
+  };
+  const analysis = routingOpt.analyzeRouting(pcb, { maxRewrites: 12 });
+  assert.strictEqual(analysis.lineCount, 5);
+  assert.ok(analysis.bendCounts.bends >= 4, '识别微倒角带来的几何弯折: ' + JSON.stringify(analysis.bendCounts));
+  assert.ok(analysis.unnecessaryBendCount >= 4, '微倒角直角绕行应计为不必要弯折');
+  const plan = routingOpt.planRoutingBeautify(pcb, { mode: 'auto', maxRewrites: 12 });
+  assert.ok(plan.candidates.length >= 1, '应找到安全精简候选: ' + JSON.stringify(plan.skippedReasons));
+  const cand = plan.candidates[0];
+  assert.ok(cand.metrics.newLength < cand.metrics.oldLength, '新路径应更短');
+  assert.strictEqual(cand.metrics.newBends, 2, '梯形 45° 路径应只有 2 个弯');
+  assert.ok(cand.metrics.oldBends > cand.metrics.newBends, '弯折应减少');
+  assert.ok(cand.createLines.every((seg) => routingOpt.isOctilinearSegment(seg.startX, seg.startY, seg.endX, seg.endY, 0.05)), '新线段必须全部 45°/90°');
+  assert.ok(Math.abs(cand.createLines[0].startX - 0) < 1e-6 && Math.abs(cand.createLines[cand.createLines.length - 1].endX - 303.5) < 1e-6, '保留两端锚点坐标');
+  const corridor = cand.createLines.some((seg) => Math.abs(seg.startY - 153.5) < 0.01 && Math.abs(seg.endY - 153.5) < 0.01);
+  assert.ok(corridor, '应沿原走廊 y=153.5 做 45° 梯形斜切而不是穿过异网焊盘');
+});
+
+test('布线精简：pcb.beautify_routing 合法动作通过 validatePlan，非法 45°/变长/改锚点/锁定线被拒绝', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const planLib = require('../scripts/plan.js');
+  const pcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [], vias: [],
+    pads: [
+      { PrimitiveId: 'pad-a', Net: 'GND', Layer: 1, X: 0, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-b', Net: 'GND', Layer: 1, X: 303.5, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-foreign', Net: 'VCC', Layer: 1, X: 151.75, Y: 100, Pad: ['RECT', 30, 30], Rotation: 0 }
+    ],
+    lines: [
+      { PrimitiveId: 'l1', Net: 'GND', Layer: 1, StartX: 0, StartY: 100, EndX: 0, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l2', Net: 'GND', Layer: 1, StartX: 0, StartY: 150, EndX: 3.5, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l3', Net: 'GND', Layer: 1, StartX: 3.5, StartY: 153.5, EndX: 300, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l4', Net: 'GND', Layer: 1, StartX: 300, StartY: 153.5, EndX: 303.5, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l5', Net: 'GND', Layer: 1, StartX: 303.5, StartY: 150, EndX: 303.5, EndY: 100, LineWidth: 10 }
+    ]
+  };
+  const snapshot = { schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-routing-test' } }, schematic: {}, pcb };
+  const built = planLib.buildRoutingBeautifyActions({ snapshot, pcb, routingOptimizeMode: 'auto', maxRoutingRewrites: 6 });
+  assert.ok(built.actions.length >= 1, 'builder 应生成精简动作');
+  built.actions.forEach((action, index) => { action.id = `ACT-${String(index + 1).padStart(3, '0')}`; });
+  const basePlan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-routing-test' }, actions: built.actions };
+  assert.deepStrictEqual(planLib.validatePlan(basePlan, snapshot), [], '合法精简动作应通过校验');
+  assert.ok(built.routingBeautify && built.routingBeautify.summary.candidateCount >= 1);
+  const clonePlan = (mutate) => {
+    const clone = JSON.parse(JSON.stringify(basePlan));
+    mutate(clone.actions[0]);
+    return planLib.validatePlan(clone, snapshot);
+  };
+  assert.ok(clonePlan((a) => { a.params.createLines[0] = { startX: 0, startY: 100, endX: 100, endY: 60 }; }).some((e) => /不是水平\/垂直\/45°/.test(e)), '非 45° 线段必须拒绝');
+  assert.ok(clonePlan((a) => {
+    a.params.createLines = [
+      { startX: 0, startY: 100, endX: 0, endY: 300 },
+      { startX: 0, startY: 300, endX: 303.5, endY: 300 },
+      { startX: 303.5, startY: 300, endX: 303.5, endY: 100 }
+    ];
+    a.params.anchors = { start: { x: 0, y: 300 }, end: { x: 303.5, y: 300 } };
+  }).length > 0, '变长或改锚点的折线必须拒绝');
+  assert.ok(clonePlan((a) => { a.params.anchors = { start: { x: 0, y: 100 }, end: { x: 500, y: 100 } }; }).some((e) => /anchors|端点/.test(e)), '声明锚点与折线端点不一致必须拒绝');
+  const lockedSnap = JSON.parse(JSON.stringify(snapshot));
+  lockedSnap.pcb.lines[0].PrimitiveLock = true;
+  if (built.actions[0].params.removeLineIds.includes('l1')) {
+    assert.ok(planLib.validatePlan(basePlan, lockedSnap).some((e) => /已锁定/.test(e)), '锁定走线禁止精简');
+  }
+  const advise = planLib.buildRoutingBeautifyActions({ snapshot, pcb, routingOptimizeMode: 'advise' });
+  assert.strictEqual(advise.actions.length, 0, 'advise 模式不生成动作');
+  assert.ok(advise.skipped.some((s) => s.evidence && s.evidence.kind === 'routing-beautify-advice'), 'advise 模式输出建议项');
+  const off = planLib.buildRoutingBeautifyActions({ snapshot, pcb, routingOptimizeMode: 'off' });
+  assert.strictEqual(off.actions.length, 0);
+  assert.strictEqual(off.routingBeautify.mode, 'off');
+});
+
+test('布线精简：审计规则 pcb_routing_clean 自动给出几何指标/候选/穿越干扰，源码守卫执行与回读', () => {
+  const auditLib = require('../scripts/audit.js');
+  const routingOpt = require('../scripts/routing-opt.js');
+  const pcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [{ PrimitiveId: 'C1', Designator: 'U1', X: 151.75, Y: 100, PrimitiveLock: false, Pads: [] }],
+    componentPins: { C1: [{ ParentComponentPrimitiveId: 'C1', PrimitiveId: 'pad-foreign' }] },
+    vias: [],
+    pads: [
+      { PrimitiveId: 'pad-a', Net: 'GND', Layer: 1, X: 0, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-b', Net: 'GND', Layer: 1, X: 303.5, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-foreign', Net: 'VCC', Layer: 1, X: 151.75, Y: 100, Pad: ['RECT', 30, 30], Rotation: 0 }
+    ],
+    lines: [
+      { PrimitiveId: 'l1', Net: 'GND', Layer: 1, StartX: 0, StartY: 100, EndX: 0, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l2', Net: 'GND', Layer: 1, StartX: 0, StartY: 150, EndX: 3.5, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l3', Net: 'GND', Layer: 1, StartX: 3.5, StartY: 153.5, EndX: 300, EndY: 153.5, LineWidth: 10 },
+      { PrimitiveId: 'l4', Net: 'GND', Layer: 1, StartX: 300, StartY: 153.5, EndX: 303.5, EndY: 150, LineWidth: 10 },
+      { PrimitiveId: 'l5', Net: 'GND', Layer: 1, StartX: 303.5, StartY: 150, EndX: 303.5, EndY: 100, LineWidth: 10 }
+    ]
+  };
+  const existing = pcb.lines.length;
+  // 异网 VCC 走线穿过 U1 焊盘/本体盒，用于验证走线-器件干扰统计
+  pcb.lines.push({ PrimitiveId: 'lx', Net: 'BAT', Layer: 1, StartX: 140, StartY: 90, EndX: 165, EndY: 110, LineWidth: 10 });
+  const audit = auditLib.auditSnapshot({ schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-routing-audit' } }, schematic: {}, pcb });
+  const rule = audit.rules.find((r) => r.id === 'pcb_routing_clean');
+  assert.ok(rule, '必须存在 pcb_routing_clean 规则');
+  assert.strictEqual(rule.actionType, '自动检测');
+  assert.strictEqual(rule.status, 'warning');
+  assert.ok(rule.metrics.unnecessaryBendCount >= 4, '应统计不必要弯折');
+  assert.ok(rule.metrics.beautifyCandidateCount >= 1, '应统计可安全精简候选');
+  assert.ok(rule.metrics.traceComponentInterferenceCount >= 1, '应统计异网走线穿越器件本体');
+  assert.strictEqual(audit.rules.length, 40, '规则总数保持 40 条');
+  const straightPcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [], vias: [],
+    pads: [
+      { PrimitiveId: 'pa', Net: 'N', Layer: 1, X: 10, Y: 10, Pad: ['RECT', 10, 10], Rotation: 0 },
+      { PrimitiveId: 'pb', Net: 'N', Layer: 1, X: 200, Y: 10, Pad: ['RECT', 10, 10], Rotation: 0 }
+    ],
+    lines: [{ PrimitiveId: 'll', Net: 'N', Layer: 1, StartX: 10, StartY: 10, EndX: 200, EndY: 10, LineWidth: 10 }]
+  };
+  const cleanAudit = auditLib.auditSnapshot({ schema: 'jlc-eda-live/snapshot/1', schematic: {}, pcb: straightPcb });
+  const cleanRule = cleanAudit.rules.find((r) => r.id === 'pcb_routing_clean');
+  assert.strictEqual(cleanRule.status, 'pass', '直线无碰撞无干扰应判 pass: ' + JSON.stringify(cleanRule.metrics));
+  // 源码守卫：执行端事务/门禁回滚、回读按几何覆盖、报告章节、autoRouting 45° 选项
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(applySrc.includes("action.type === 'pcb.beautify_routing'"), '执行端必须包含 pcb.beautify_routing 分支');
+  assert.ok(/__pcbGateRollback|恢复旧走线|rollbackDeleteIds/.test(applySrc), '必须存在显式恢复旧走线逻辑');
+  assert.ok(applySrc.includes("eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 })"), 'autoRouting 必须显式 45° 选项');
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(applySrc.includes('__drcNewViolations') && applySrc.includes('__drcViolationSignatures'), '走线精简必须使用基线 DRC 增量门禁而非假设基线为 0');
+  assert.ok(runSrc.includes('drcNewViolations') && runSrc.includes('after.drc.newViolations'), '回读必须按相对基线新增违规校验');
+  assert.ok(runSrc.includes('function readbackPcbBeautifyRouting'), 'run.js 必须有走线精简回读器');
+  assert.ok(runSrc.includes("action.type === 'pcb.beautify_routing'"), 'readback 必须分派走线精简');
+  assert.ok(runSrc.includes('pcb-layout-suggestion.json'), '必须落盘可回灌布局建议文件');
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(reportSrc.includes('renderRoutingOptimizeSection') && reportSrc.includes('布线整洁度、45° 精简与路由感知布局'), '报告必须输出走线精简与布局建议章节');
+  assert.ok(routingOpt.normalizeRoutingOptimizeMode('advise') === 'advise' && routingOpt.normalizeLayoutOptimizeMode('on') === 'on' && routingOpt.normalizeLayoutOptimizeMode('auto') === 'auto');
+  assert.strictEqual(existing, 5);
+});
+
+test('路由感知布局：非固定器件网格平移缩短 HPWL，固定连接器不移动且固定名单受 validatePlan 保护', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const planLib = require('../scripts/plan.js');
+  const pcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [
+      { PrimitiveId: 'C_J1', Designator: 'J1', X: 400, Y: 100, Footprint: { Name: 'HEADER' }, Pads: [] },
+      { PrimitiveId: 'C_U1', Designator: 'U1', X: 100, Y: 100, Footprint: { Name: 'SOIC-4' }, Pads: [] }
+    ],
+    componentPins: {
+      C_J1: [
+        { ParentComponentPrimitiveId: 'C_J1', PrimitiveId: 'pad-j1-1' },
+        { ParentComponentPrimitiveId: 'C_J1', PrimitiveId: 'pad-j1-2' }
+      ],
+      C_U1: [
+        { ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'pad-u1-1' },
+        { ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'pad-u1-2' }
+      ]
+    },
+    pads: [
+      { PrimitiveId: 'pad-j1-1', Net: 'SIG', Layer: 1, X: 400, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-j1-2', Net: 'GND', Layer: 1, X: 400, Y: 80, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-u1-1', Net: 'SIG', Layer: 1, X: 100, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-u1-2', Net: 'GND', Layer: 1, X: 100, Y: 80, Pad: ['RECT', 20, 20], Rotation: 0 }
+    ],
+    vias: [],
+    lines: [{ PrimitiveId: 'l-vcc', Net: 'VCC', Layer: 1, StartX: 90, StartY: 88, EndX: 112, EndY: 112, LineWidth: 10 }]
+  };
+  const advice = routingOpt.optimizeLayout(pcb, { maxSuggestions: 8, maxDisplacementMil: 200 });
+  assert.ok(advice.fixedDesignators.includes('J1'), '连接器 J1 必须列为固定锚点');
+  assert.ok(!advice.suggestions.some((s) => s.designator === 'J1'), '固定连接器不得进入移动建议');
+  const u1 = advice.suggestions.find((s) => s.designator === 'U1');
+  assert.ok(u1, 'U1 应产生平移建议: ' + JSON.stringify(advice.suggestions));
+  assert.ok(u1.to.x > u1.from.x, 'U1 应向 J1 方向平移以缩短 SIG/GND 连线');
+  assert.ok(Math.abs(u1.to.x % 10) < 1e-6 || Math.abs((u1.to.x % 10) - 10) < 1e-6, '建议坐标应吸附 10mil 网格');
+  assert.ok(u1.hpwlImprovementMil > 0 && u1.interferenceBefore >= 1, '应减少 HPWL 且识别异网穿越干扰');
+  const snapshot = { schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-layout-test' } }, schematic: {}, pcb };
+  const built = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'on', maxLayoutMoves: 1 });
+  assert.ok(built.action && built.action.type === 'pcb.apply_layout_plan', 'on 模式应生成受控布局计划');
+  assert.ok(built.action.params.fixedDesignators.includes('J1'), '布局动作必须携带固定锚点名单');
+  built.action.id = 'ACT-001';
+  const plan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-layout-test' }, actions: [built.action] };
+  assert.deepStrictEqual(planLib.validatePlan(plan, snapshot), [], '合法布局动作应通过校验');
+  const badPlan = JSON.parse(JSON.stringify(plan));
+  badPlan.actions[0].params.moves.push({ primitiveId: 'C_J1', designator: 'J1', x: 380, y: 100 });
+  assert.ok(planLib.validatePlan(badPlan, snapshot).some((e) => /fixedDesignators/.test(e)), '移动固定锚点必须被 validatePlan 拒绝');
+  const suggestionPlan = routingOpt.layoutSuggestionToPlan(advice);
+  assert.strictEqual(suggestionPlan.schema, 'jlc-eda-live/pcb-layout-plan/v1');
+  assert.ok(suggestionPlan.placements.some((p) => p.designator === 'U1'), '建议可回灌为 pcb-layout-plan/v1');
+  const adviseBuilt = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'advise' });
+  assert.strictEqual(adviseBuilt.action, null, 'advise 模式不生成布局动作');
+  assert.ok(adviseBuilt.skipped.some((s) => s.evidence && s.evidence.kind === 'pcb-layout-advice'), 'advise 模式输出布局建议项');
+  assert.ok(adviseBuilt.layoutAdvice.mode === 'advise');
+  const autoBuilt = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'auto', maxLayoutMoves: 4 });
+  assert.ok(autoBuilt.action && autoBuilt.action.type === 'pcb.apply_layout_plan', 'auto 默认模式应自动对异网走线穿越器件本体的器件生成安全布局动作');
+  assert.ok(autoBuilt.action.params.moves.every((m) => m.designator !== 'J1'), 'auto 动作不得移动固定连接器');
+  // 同计划存在清线重布动作时，走线精简应顺延而非基于旧线 ID 执行
+  const routed = planLib.buildRoutingBeautifyActions({ snapshot, pcb, routingOptimizeMode: 'auto', suppressedByReroute: true });
+  assert.strictEqual(routed.actions.length, 0, '清线重布同计划时不得生成走线精简动作');
+  assert.ok(routed.skipped.some((s) => s.evidence && s.evidence.kind === 'routing-beautify-deferred-reroute') || routed.routingBeautify.suppressedByReroute === true);
 });
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);

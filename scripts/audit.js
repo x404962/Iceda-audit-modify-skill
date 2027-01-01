@@ -5,6 +5,7 @@ const path = require('path');
 const jlc = require('./jlc');
 const common = require('./common');
 const planLib = require('./plan');
+const routingOpt = require('./routing-opt');
 
 const AUDIT_SCHEMA = 'jlc-eda-live/audit/1';
 const VALID_STATUSES = new Set([
@@ -2616,23 +2617,67 @@ function auditSnapshot(snapshot, options) {
     const width = common.finite(line.LineWidth);
     if (width !== null) widths.push(width);
   }
+  const routingAnalysis = routingOpt.analyzeRouting(pcb, { maxRewrites: 24 });
+  const routingBeautify = routingAnalysis.beautify;
+  const routingInterference = routingAnalysis.interference;
+  const routingIssueCount = routingBeautify.candidateCount;
+  const routingStatus = routingAnalysis.lineCount === 0
+    ? 'not_applicable'
+    : (routingIssueCount > 0 || routingAnalysis.unnecessaryBendCount > 0 || routingInterference.crossingLineCount > 0)
+      ? 'warning'
+      : 'pass';
   rules.push(makeRule({
     id: 'pcb_routing_clean',
     category: 'PCB 布线与信号完整性',
     group: '11类基础规范',
     name: '走线简洁与路径合理性',
-    actionType: '需工程判断',
+    actionType: '自动检测',
     severity: 'info',
-    status: 'manual',
+    status: routingStatus,
     evidence: [
-      evidence('pcb.lines', `共 ${pcb.lines.length} 条走线，总长度 ${common.round(totalTraceLength, 1)}；各层长度 ${JSON.stringify(Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)])))}。`, {
+      evidence('pcb.lines', `共 ${routingAnalysis.lineCount} 条铜层走线，总长度 ${common.round(totalTraceLength, 1)} mil；各层长度 ${JSON.stringify(Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)])))}。`, {
         lineCount: pcb.lines.length,
+        copperLineCount: routingAnalysis.lineCount,
         totalLength: common.round(totalTraceLength, 1),
         layerLengths: Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)]))
+      }),
+      evidence('pcb.lines.geometry', `按锚点（焊盘/过孔/分支/端点）拆分 ${routingAnalysis.subchainCount} 条子链：几何弯折 ${routingAnalysis.bendCounts.bends} 个（45°折角 ${routingAnalysis.bendCounts.diagonal45}/直角 ${routingAnalysis.bendCounts.right}/锐角 ${routingAnalysis.bendCounts.acute}/非典型斜角 ${routingAnalysis.bendCounts.oblique}）；相对锚点最短 45°/90° 路径多出的不必要弯折 ${routingAnalysis.unnecessaryBendCount} 个、非 45°/90° 线段 ${routingAnalysis.nonOctilinearSegmentCount} 段、微短段(<2mil) ${routingAnalysis.microSegmentCount} 段；走线总长相对“同端点八方向下界之和”的绕行比 ${routingAnalysis.lowerBound.octilinearDetourRatio}。`, {
+        subchainCount: routingAnalysis.subchainCount,
+        bendCounts: routingAnalysis.bendCounts,
+        unnecessaryBendCount: routingAnalysis.unnecessaryBendCount,
+        nonOctilinearSegmentCount: routingAnalysis.nonOctilinearSegmentCount,
+        microSegmentCount: routingAnalysis.microSegmentCount,
+        lowerBound: routingAnalysis.lowerBound,
+        detourSamples: routingAnalysis.detourSamples
+      }),
+      evidence('pcb.lines+components.pads', `安全可精简候选 ${routingBeautify.candidateCount} 处：预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折（旧总长 ${routingBeautify.totalOldLength}→新 ${routingBeautify.totalNewLength} mil）；异网走线穿越器件焊盘包围盒 ${routingInterference.crossingLineCount} 段、涉及 ${routingInterference.affectedComponentCount} 个器件。`, {
+        beautify: routingBeautify,
+        traceComponentInterference: routingInterference,
+        policy: '45-degree-shortest-safe-redraw-with-drc-gate',
+        enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto'
       })
     ],
-    suggestion: '结合功能模块、参考平面和电流回路人工检查绕线、换层与并联路径；自动脚本不直接重布线已通过 DRC 的工程。',
-    metrics: { lineCount: pcb.lines.length, totalLength: common.round(totalTraceLength, 1) }
+    suggestion: routingStatus === 'not_applicable'
+      ? '当前 PCB 无铜层走线，本项不适用。'
+      : routingStatus === 'pass'
+        ? '未发现可安全精简的多余弯折/绕行，也未发现异网走线穿越器件本体；走线保持 45°/90° 与较短路径。'
+        : `发现 ${routingAnalysis.unnecessaryBendCount} 个不必要弯折、${routingAnalysis.microSegmentCount} 个微短段，其中 ${routingIssueCount} 处可在官方 DRC=0 门禁下安全精简（预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折）；另有 ${routingInterference.affectedComponentCount} 个器件本体被异网走线穿越（${routingInterference.crossingLineCount} 段），可通过 --pcb-layout-optimize on 的路由感知布局建议调整器件位置后整板重布。默认 modify 自动生成 pcb.beautify_routing 精简动作（删旧段+建 45°/90° 新段、DRC=0 硬门禁、失败回滚）；只建议不改动用 --pcb-routing-optimize advise，禁用用 off。`,
+    metrics: {
+      lineCount: routingAnalysis.lineCount,
+      copperLineCount: routingAnalysis.lineCount,
+      totalLength: common.round(totalTraceLength, 1),
+      subchainCount: routingAnalysis.subchainCount,
+      bendCounts: routingAnalysis.bendCounts,
+      unnecessaryBendCount: routingAnalysis.unnecessaryBendCount,
+      nonOctilinearSegmentCount: routingAnalysis.nonOctilinearSegmentCount,
+      microSegmentCount: routingAnalysis.microSegmentCount,
+      octilinearDetourRatio: routingAnalysis.lowerBound.octilinearDetourRatio,
+      beautifyCandidateCount: routingBeautify.candidateCount,
+      beautifyGainMil: routingBeautify.totalGainMil,
+      beautifyBendGain: Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends),
+      traceComponentInterferenceCount: routingInterference.crossingLineCount,
+      traceComponentInterferenceComponentCount: routingInterference.affectedComponentCount
+    }
   }));
 
   const bendAnalysis = analyzeBends(pcb.lines || []);
