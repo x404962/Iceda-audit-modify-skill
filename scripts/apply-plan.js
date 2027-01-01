@@ -4281,6 +4281,7 @@ async function __executeAction(action, precheck) {
           moveCount: resolved.length,
           rolledBack: true,
           groupRolledBack: rb.groupRolledBack,
+          route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
           gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) } : null,
           postRestoreDrc: post
         };
