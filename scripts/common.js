@@ -572,9 +572,73 @@ function pointFromValue(value) {
   return x === null || y === null ? null : [x, y];
 }
 
+// 2027-01-01：支持嘉立创 EDA 圆角矩形源语法 ['R', leftX, topY, width, height, rotation, radius]
+// （实测坐标语义：x=左边界、y=上边界 maxY、height 向下；圆角半径 radius）。
+// rotation（source[5]）语义未经 EDA 探针单独验证：skill 自身恒写 0，得到精确轴对齐结果；
+// 若外部写入非 0 旋转 R 源，这里按“矩形中心旋转”生成近似顶点（仅用于包围盒/内容分析，可能不是 EDA 精确轮廓）。
+function roundedRectPathPoints(source) {
+  if (!Array.isArray(source) || source.length < 7) return null;
+  if (!/^R$/i.test(text(source[0]))) return null;
+  const left = finite(source[1]);
+  const top = finite(source[2]);
+  const width = finite(source[3]);
+  const height = finite(source[4]);
+  const radiusRaw = finite(source[6]);
+  const rotationRaw = finite(source[5]);
+  if ([left, top, width, height].some((v) => v === null) || !(width > 0) || !(height > 0)) return null;
+  const minX = left;
+  const maxX = left + width;
+  const minY = top - height;
+  const maxY = top;
+  const radius = Math.max(0, Math.min(radiusRaw === null ? 0 : radiusRaw, width / 2, height / 2));
+  const snap = (value) => (Math.abs(value) < 1e-9 ? 0 : value);
+  let points = [];
+  if (radius <= 0) {
+    points = [[minX, minY], [maxX, minY], [maxX, maxY], [minX, maxY], [minX, minY]];
+  } else {
+    const corners = [
+      { cx: maxX - radius, cy: minY + radius, start: -90, end: 0 },
+      { cx: maxX - radius, cy: maxY - radius, start: 0, end: 90 },
+      { cx: minX + radius, cy: maxY - radius, start: 90, end: 180 },
+      { cx: minX + radius, cy: minY + radius, start: 180, end: 270 }
+    ];
+    const steps = 8;
+    for (const corner of corners) {
+      for (let i = 0; i <= steps; i += 1) {
+        const angle = (corner.start + (corner.end - corner.start) * (i / steps)) * Math.PI / 180;
+        points.push([
+          snap(corner.cx + Math.cos(angle) * radius),
+          snap(corner.cy + Math.sin(angle) * radius)
+        ]);
+      }
+    }
+    points.push(points[0].slice());
+  }
+  const rotation = rotationRaw === null ? 0 : rotationRaw;
+  if (Math.abs(rotation) > 1e-9) {
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const radians = rotation * Math.PI / 180;
+    const cos = Math.cos(radians);
+    const sin = Math.sin(radians);
+    points = points.map(([px, py]) => {
+      const dx = px - centerX;
+      const dy = py - centerY;
+      return [
+        snap(centerX + dx * cos - dy * sin),
+        snap(centerY + dx * sin + dy * cos)
+      ];
+    });
+  }
+  return points;
+}
+
 function polygonPoints(polygon) {
   const source = polygonSource(polygon);
   if (!Array.isArray(source) || source.length < 2) return [];
+
+  const rounded = roundedRectPathPoints(source);
+  if (rounded) return rounded;
 
   if (source.some((item) => typeof item === 'string')) {
     return parsePolyPath(source).points;
@@ -895,6 +959,33 @@ function parsePolyPath(path, options) {
   const tokenized = typeof raw === 'string'
     ? tokenizePolyPath(raw)
     : { source: Array.isArray(raw) ? raw.slice() : [], errors: [] };
+  const roundedSourcePoints = roundedRectPathPoints(raw);
+  if (roundedSourcePoints && roundedSourcePoints.length >= 4) {
+    const roundedStroke = finite(options && options.strokeWidth);
+    const roundedWidth = roundedStroke === null || roundedStroke === undefined ? 0 : Math.max(0, roundedStroke);
+    const roundedCenterline = boundsOfPoints(roundedSourcePoints);
+    const roundedBBox = expandBounds(roundedCenterline, roundedWidth / 2);
+    const roundedSegments = segmentsFromPoints(roundedSourcePoints, true);
+    return {
+      path: Array.isArray(raw) ? raw.slice() : raw,
+      points: roundedSourcePoints,
+      segments: roundedSegments,
+      BBox: roundedBBox,
+      centerlineBBox: roundedCenterline,
+      strokeWidth: roundedWidth,
+      closed: true,
+      complete: roundedBBox !== null,
+      operations: [{ operation: 'R', index: 0, segmentCount: roundedSegments.length }],
+      unresolvedOperations: [],
+      parseStatus: {
+        complete: roundedBBox !== null,
+        operationCount: 1,
+        segmentCount: roundedSegments.length,
+        unresolvedOperations: [],
+        errors: roundedBBox !== null ? [] : ['R 圆角矩形源几何无效']
+      }
+    };
+  }
   if (typeof raw !== 'string' && !Array.isArray(raw)) {
     tokenized.errors.push('路径必须是字符串或数组');
   }
@@ -1565,6 +1656,73 @@ function padsOfComponent(pcb, component) {
   });
 }
 
+// 2027-01-01：散热焊盘候选统一口径（audit.js 规则 pcb_heat_via 与 plan.js buildThermalViaActions 共用，
+// 避免两处各自维护阈值/筛选逻辑产生漂移）。返回项含内部 pad 引用，写证据前由调用方投影掉 pad。
+function collectHeatViaCandidates(pcb) {
+  const source = pcb || {};
+  const components = Array.isArray(source.components) ? source.components : [];
+  const vias = Array.isArray(source.vias) ? source.vias : [];
+  const gndVias = vias.filter((via) => /^GND$/i.test(text(via && via.Net)));
+  const candidates = [];
+  for (const component of components) {
+    const designator = text(component && component.Designator);
+    if (!/^(U|Q|IC)\d+/i.test(designator)) continue;
+    const footprintText = [
+      component.Footprint && component.Footprint.name,
+      component.Name,
+      text(component.OtherProperty && component.OtherProperty.Footprint),
+      text(component.OtherProperty && component.OtherProperty['LCSC Part Name'])
+    ].map(text).join(' ');
+    const hasThermalHint = /(?:QFN|DFN|SON|ESOP|HTSSOP|THERMAL|EXPOSED|POWERPAD|散热焊盘)/i.test(footprintText);
+    const componentPads = padsOfComponent(source, component);
+    const gndPads = componentPads.filter((pad) => /^GND$/i.test(text(pad && pad.Net)));
+    if (!gndPads.length) continue;
+    const sorted = gndPads
+      .map((pad) => {
+        const shape = Array.isArray(pad && pad.Pad) ? pad.Pad : [];
+        const width = finite(shape[1]);
+        const height = finite(shape[2]);
+        return {
+          pad,
+          size: {
+            width: width === null ? null : Math.abs(width),
+            height: height === null ? null : Math.abs(height)
+          },
+          shapeType: text(shape[0]).toUpperCase()
+        };
+      })
+      .sort((a, b) => (b.size.width || 0) * (b.size.height || 0) - (a.size.width || 0) * (a.size.height || 0));
+    const largest = sorted[0];
+    const padArea = largest ? (largest.size.width || 0) * (largest.size.height || 0) : 0;
+    if (
+      !largest
+      || (largest.size.width || 0) < 50
+      || (largest.size.height || 0) < 50
+      || !['RECT', 'RECTANGLE'].includes(largest.shapeType)
+      || (!hasThermalHint && padArea < 6000)
+    ) continue;
+    const centerX = finite(largest.pad && largest.pad.X);
+    const centerY = finite(largest.pad && largest.pad.Y);
+    if (centerX === null || centerY === null) continue;
+    const nearbyGndVias = gndVias.filter((via) => {
+      const x = finite(via.X);
+      const y = finite(via.Y);
+      return x !== null && y !== null && Math.hypot(x - centerX, y - centerY) <= 180;
+    }).length;
+    candidates.push({
+      designator,
+      padNumber: text(largest.pad.PadNumber),
+      padPrimitiveId: text(largest.pad.PrimitiveId),
+      padCenter: { x: centerX, y: centerY },
+      shapeType: largest.shapeType,
+      padSize: largest.size,
+      nearbyGndVias,
+      pad: largest.pad
+    });
+  }
+  return candidates;
+}
+
 function statusCounts(rules) {
   const out = {};
   for (const rule of rules || []) {
@@ -1646,6 +1804,7 @@ module.exports = {
   normalizeDfm,
   normalizeRatlines,
   clonePlainValue,
+  roundedRectPathPoints,
   polygonPoints,
   polygonDetails,
   isPolygonClosed,
@@ -1654,6 +1813,7 @@ module.exports = {
   validClosedPolygon,
   componentPadIds,
   padsOfComponent,
+  collectHeatViaCandidates,
   parsePolyPath,
   transformPolyPath,
   boundsOfPoints,

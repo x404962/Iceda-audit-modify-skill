@@ -317,6 +317,20 @@ function __polylineFallbackBox(row) {
   const source = polygon && Array.isArray(polygon.polygon)
     ? polygon.polygon
     : Array.isArray(polygon) ? polygon : [];
+  // 2027-01-01：API 缺 BBox 时的兜底：识别圆角矩形源 ['R', leftX, topY, width, height, rotation, radius]，
+  // 避免把 width/height/radius 当坐标点导致板框 BBox 失真。
+  const roundedPoints = common.roundedRectPathPoints(source);
+  if (roundedPoints && roundedPoints.length) {
+    const roundedBox = __bboxOfPoints(roundedPoints, 0);
+    if (roundedBox) {
+      return {
+        minX: roundedBox.minX,
+        minY: roundedBox.minY,
+        maxX: roundedBox.maxX,
+        maxY: roundedBox.maxY
+      };
+    }
+  }
   const numbers = source.filter((value) => typeof value === 'number' && Number.isFinite(value));
   if (numbers.length < 4) return null;
   let minX = Infinity;
@@ -380,6 +394,39 @@ function __isPolygonClosed(points) {
 function __parsePolyPath(path, strokeWidth) {
   const source = Array.isArray(path) ? path.slice() : [];
   const width = Math.max(0, __number(strokeWidth) || 0);
+  // 2027-01-01：圆角矩形源 ['R', leftX, topY, width, height, rotation, radius] 直接离散为闭合路径。
+  const roundedPoints = common.roundedRectPathPoints(source);
+  if (roundedPoints && roundedPoints.length >= 4) {
+    const roundedBBox = __bboxOfPoints(roundedPoints, width);
+    const roundedCenterline = __bboxOfPoints(roundedPoints, 0);
+    const roundedSegments = [];
+    for (let i = 0; i + 1 < roundedPoints.length; i += 1) {
+      roundedSegments.push({
+        operation: 'R',
+        start: roundedPoints[i].slice(),
+        end: roundedPoints[i + 1].slice()
+      });
+    }
+    return {
+      path: source.slice(),
+      points: roundedPoints,
+      segments: roundedSegments,
+      BBox: roundedBBox,
+      centerlineBBox: roundedCenterline,
+      strokeWidth: width,
+      closed: __isPolygonClosed(roundedPoints),
+      complete: Boolean(roundedBBox),
+      operations: [{ operation: 'R', index: 0, segmentCount: roundedSegments.length }],
+      unresolvedOperations: [],
+      parseStatus: {
+        complete: Boolean(roundedBBox),
+        operationCount: 1,
+        segmentCount: roundedSegments.length,
+        unresolvedOperations: [],
+        errors: roundedBBox ? [] : ['圆角矩形源几何无效']
+      }
+    };
+  }
   const points = [];
   const segments = [];
   const unresolvedOperations = [];

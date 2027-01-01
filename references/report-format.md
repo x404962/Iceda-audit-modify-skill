@@ -32,6 +32,8 @@
 
 ## 强制新会话回读
 
+`readback.json` 的 `checks` 是**对象**（会话/项目一致性摘要，如 `afterSnapshotSessionId`、`distinctFromApply`、`afterProjectId`、`planActionCount`、`applyActionCount` 等），不是数组，也不是按动作 ID 索引；逐动作回读结果在顶层 `items` **数组**（每项含 `actionId`、`type`、`primitiveId`、`ok`、`mismatches`、`compared`、`error`）。顶层摘要字段（`ok`、`softFailedCount`、`warnings` 等）以实际结构为准。脚本化消费请读 `readback.items` 并按 `actionId` 匹配；遍历 `readback.checks` 时用 `Object.entries`/`Object.values`，不要对 `checks` 用 `.length`/`.filter`/`for...of` 当数组处理。
+
 报告必须逐项展示动作 ID、动作类型、结论、图元 ID、不匹配项和错误说明，并汇总：
 
 - 修改后快照是否来自强制新会话；
@@ -95,6 +97,8 @@ DFM 必须原样保留并展示：
 - 报告注明标题策略为 `preserve-original`，不强制统一角落/统一 inset；并展示标题角落/内边距是否一致；若业务显式要求统一而未满足则不得判合理，提示人工处理。
 
 `## 未完成、跳过与需工程判断项` 的“需工程判断事项”表后增加 `#### 丝印遗留项与人工确认分类（pcb_silk_no_overlap）`：展示真实碰撞总数=自动可修复项+封装内建布局遗留项的等式、内建越界单列计数、连接器悬出、焊盘-焊盘诊断对数、`silkCoverage.complete`/范围/忽略计数、按类别聚合表（分类、类别、数量、严重度、可处理方式、涉及器件/封装、典型样本含坐标）、高发器件 offenders、去重忽略样本样例及焊盘-焊盘重叠样本；封装内建遗留项不得建议通过移动位号规避。
+
+报告在 `## 布线整洁度、45° 精简与路由感知布局` 之后增加 `## 板框空间利用、圆角轮廓与散热过孔`（数据取自 `plan.boardFitAdvice` / `plan.thermalViaAdvice`、`pcb_heat_via` 规则与执行结果）：①板框适配行须展示模式/是否达标、原板框尺寸、内容包围盒（焊盘/过孔/走线/丝印/位号/字符，忽略完全在板外的连接器悬出部分）、分侧留白、内容包围盒面积占比、铜箔/丝印安全边距、可收缩量（分侧/合计/宽高/面积减少比例）、目标圆角（请求值与受净距约束收敛后的 `maxSafeCornerRadius`）、R 圆角多边形源、当前板框形态与待重建铺铜清单；`advise` 模式输出启用命令；`pcb.modify_board_outline` 动作输出状态/回读/回滚（已恢复基线板框与旧铺铜并复检 DRC=0）/告警。②散热过孔行须展示模式、默认孔径/外径与单焊盘上限、边距/间隙口径、`pcb_heat_via` 规则状态、阻碍项、候选焊盘表（位号/焊盘/网络/焊盘尺寸/180mil 内 GND 过孔数/计划过孔行列与坐标/状态/说明）、`advise` 启用命令、`pcb.add_thermal_vias` 动作状态/回读/告警；并注明“散热过孔只解决大 GND 散热焊盘缺少就近接地过孔，具体孔径数量/塞孔或开窗工艺/热设计仍保留工程判断”。
 
 ## 40 条规则证据
 

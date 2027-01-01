@@ -34,7 +34,11 @@ const ALLOWED_ACTIONS = new Set([
   // 2026-12-30：条件判断后的受控自动铺铜（默认仅建议，--pcb-copper-pour on 才生成/执行）。
   'pcb.add_copper_pour',
   // 2027-01-01：走线整洁度自动精简（受控删旧段+建 45°/90° 更短更少弯新段，官方 DRC=0 硬门禁+失败回滚）。
-  'pcb.beautify_routing'
+  'pcb.beautify_routing',
+  // 2027-01-01：保留布局的板框适配（外缘留白收缩+圆角，按新轮廓重建既有铺铜，DRC=0 硬门禁+失败恢复）。
+  'pcb.modify_board_outline',
+  // 2027-01-01：散热焊盘 GND 过孔阵列（按 pcb_heat_via 候选生成，DRC 增量门禁+失败回滚）。
+  'pcb.add_thermal_vias'
 ]);
 
 const ALLOWED_PARAM_FIELDS = Object.freeze({
@@ -84,6 +88,18 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   // 2027-01-01：走线精简（删旧有向线段集合 + 建 45°/90° 新折线；锚点/长度/弯折校验由 validatePlan 执行）。
   'pcb.beautify_routing': new Set([
     'net', 'layer', 'lineWidth', 'removeLineIds', 'createLines', 'anchors', 'controlled'
+  ]),
+  // 2027-01-01：板框适配（收缩+圆角+既有铺铜按新轮廓重建；事务内 DRC=0 硬门禁+失败恢复）。
+  'pcb.modify_board_outline': new Set([
+    'controlled', 'outlinePrimitiveId', 'baselinePolygonSource', 'baselineBounds',
+    'newPolygonSource', 'newBounds', 'lineWidth', 'requestedCornerRadius',
+    'cornerRadius', 'shape', 'shrink', 'pours', 'rebuildPours', 'drcGate',
+    'maxDrcViolations'
+  ]),
+  // 2027-01-01：散热焊盘过孔阵列（单焊盘内 GND 过孔组；事务内 DRC 增量门禁+失败回滚）。
+  'pcb.add_thermal_vias': new Set([
+    'controlled', 'net', 'padPrimitiveId', 'designator', 'padNumber',
+    'vias', 'viaType', 'drcGate', 'maxDrcViolations'
   ]),
   'pcb.create_string': new Set([
     'layer', 'x', 'y', 'text', 'fontFamily', 'fontSize', 'lineWidth',
@@ -368,8 +384,8 @@ function buildCopperPourActions(context) {
     params: {
       net,
       layer,
-      // 优先复用基线实时板框多边形源（与探针验证路径一致）；无有效源时置 null，由执行端实时取板框/内缩矩形。
-      polygonSource: outlineSource || null,
+      // 优先复用基线实时板框多边形源（与探针验证路径一致）；无有效源或同计划改板框时置 null，由执行端实时取板框/内缩矩形。
+      polygonSource: outlineSource && o.forceLiveOutline !== true ? outlineSource : null,
       insetMil,
       pourName: `JLC-LIVE-${net || 'NC'}-L${layer}`,
       fillMethod: 'solid',
@@ -384,6 +400,910 @@ function buildCopperPourActions(context) {
     },
     reason: `显式 --pcb-copper-pour on 授权且条件判断全部通过：四通道确认无铺铜（absent/high）、板框有效（${bounds.width}×${bounds.height}mil，轮廓源${outlineSource ? '已随计划携带' : '执行端实时获取'}）、目标网络 ${net || '(无)'} 存在、基线官方 DRC=0。在 ${layer === 1 ? '顶' : '底'}铜层沿板框创建实心铺铜，随后重建铜皮并复跑官方 DRC；DRC 非 0 自动删除该铺铜并复检回滚。`,
     expectedChange: `新增 1 个 L${layer} ${net || '无网络'} 铺铜定义及其重建成品（pours/poured 各 +1），铺铜后官方 DRC 保持 0；若门禁失败则删除新建铺铜，工程恢复无该铺铜基线并保留门禁证据。`
+  }));
+  return { actions, skipped: [], advice };
+}
+
+// ===== 2027-01-01：板框适配（空间分析 / 缩小 / 圆角）与散热过孔 =====
+const BOARD_FIT_ADVICE_SCHEMA = 'jlc-eda-live/board-fit-advice/v1';
+const THERMAL_VIA_ADVICE_SCHEMA = 'jlc-eda-live/thermal-via-advice/v1';
+const DEFAULT_BOARD_FIT_MARGIN_MIL = 50;
+const DEFAULT_SILK_FIT_MARGIN_MIL = 5;
+const DEFAULT_BOARD_CORNER_RADIUS_MIL = 100;
+const DEFAULT_THERMAL_VIAS_PER_PAD = 4;
+
+function normalizeBoardFitMode(value) {
+  const raw = common.text(value).toLowerCase();
+  if (raw === 'off' || raw === 'false' || raw === '0' || raw === 'no' || raw === 'disable') return 'off';
+  if (raw === 'auto' || raw === 'on' || raw === 'apply' || raw === 'true' || raw === '1' || raw === 'yes') return 'auto';
+  return 'advise';
+}
+
+function normalizeThermalViaMode(value) {
+  const raw = common.text(value).toLowerCase();
+  if (raw === 'off' || raw === 'false' || raw === '0' || raw === 'no' || raw === 'disable') return 'off';
+  if (raw === 'auto' || raw === 'on' || raw === 'apply' || raw === 'true' || raw === '1' || raw === 'yes') return 'auto';
+  return 'advise';
+}
+
+function boxClipTo(box, outer) {
+  if (!box || !outer) return null;
+  const minX = Math.max(box.minX, outer.minX);
+  const minY = Math.max(box.minY, outer.minY);
+  const maxX = Math.min(box.maxX, outer.maxX);
+  const maxY = Math.min(box.maxY, outer.maxY);
+  if (!(maxX > minX) || !(maxY > minY)) return null;
+  return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+}
+
+function boxInsideBox(inner, outer, tolerance) {
+  if (!inner || !outer) return false;
+  const tol = Number.isFinite(tolerance) ? tolerance : 0.01;
+  return inner.minX >= outer.minX - tol
+    && inner.minY >= outer.minY - tol
+    && inner.maxX <= outer.maxX + tol
+    && inner.maxY <= outer.maxY + tol;
+}
+
+// 按指令 token 解析旧式轮廓源（支持 L 直线、ARC 圆弧、Z 闭合；未知指令/非法参数返回 null，
+// 不再用“过滤所有数字当顶点”的方式把 ARC 扫掠角/终点数字误当坐标）。
+function parseOutlinePolylinePoints(source) {
+  if (!Array.isArray(source) || source.length < 2) return null;
+  if (source.every((value) => typeof value === 'number' && Number.isFinite(value))) {
+    if (source.length % 2 !== 0) return null;
+    const rawPoints = [];
+    for (let i = 0; i + 1 < source.length; i += 2) rawPoints.push([source[i], source[i + 1]]);
+    return rawPoints.length >= 3 ? rawPoints : null;
+  }
+  if (typeof source[0] !== 'number' || typeof source[1] !== 'number'
+    || !Number.isFinite(source[0]) || !Number.isFinite(source[1])) return null;
+  let current = [source[0], source[1]];
+  const points = [current.slice()];
+  let index = 2;
+  while (index < source.length) {
+    if (typeof source[index] !== 'string') return null;
+    const operation = common.text(source[index]).toUpperCase();
+    index += 1;
+    const values = [];
+    while (index < source.length && typeof source[index] !== 'string') {
+      if (typeof source[index] !== 'number' || !Number.isFinite(source[index])) return null;
+      values.push(source[index]);
+      index += 1;
+    }
+    if (operation === 'L') {
+      if (values.length < 2 || values.length % 2 !== 0) return null;
+      for (let i = 0; i + 1 < values.length; i += 2) {
+        const next = [values[i], values[i + 1]];
+        points.push(next);
+        current = next;
+      }
+    } else if (operation === 'ARC') {
+      // 与 snapshot.__parsePolyPath 同口径：[扫掠角, 终点X, 终点Y]，按 ≤6° 离散采样。
+      if (values.length < 3) return null;
+      const sweep = values[0];
+      const end = [values[values.length - 2], values[values.length - 1]];
+      const dx = end[0] - current[0];
+      const dy = end[1] - current[1];
+      const chord = Math.hypot(dx, dy);
+      const half = sweep * Math.PI / 360;
+      if (!Number.isFinite(sweep) || Math.abs(sweep) < 0.01 || chord < 1e-9
+        || Math.abs(Math.sin(half)) < 1e-9 || Math.abs(Math.tan(half)) < 1e-9) return null;
+      const radius = chord / (2 * Math.abs(Math.sin(half)));
+      const offset = chord / (2 * Math.tan(half));
+      const centerX = (current[0] + end[0]) / 2 + offset * (-dy / chord);
+      const centerY = (current[1] + end[1]) / 2 + offset * (dx / chord);
+      const startAngle = Math.atan2(current[1] - centerY, current[0] - centerX);
+      const sweepRad = sweep * Math.PI / 180;
+      const steps = Math.max(3, Math.ceil(Math.abs(sweep) / 6));
+      for (let step = 1; step <= steps; step += 1) {
+        const angle = startAngle + sweepRad * (step / steps);
+        const next = step === steps
+          ? end
+          : [centerX + radius * Math.cos(angle), centerY + radius * Math.sin(angle)];
+        points.push(next);
+      }
+      current = end;
+    } else if (operation === 'Z') {
+      if (values.length) return null;
+    } else {
+      return null;
+    }
+  }
+  return points.length >= 3 ? points : null;
+}
+
+function parseOutlineSource(source, fallbackBounds) {
+  if (!Array.isArray(source) || source.length < 3) return null;
+  const first = common.text(source[0]).toUpperCase();
+  if (first === 'R' && source.length >= 7) {
+    const left = Number(source[1]);
+    const top = Number(source[2]);
+    const width = Number(source[3]);
+    const height = Number(source[4]);
+    const rotation = Number(source[5]);
+    const radius = Number(source[6]);
+    if ([left, top, width, height, radius].every((v) => Number.isFinite(v)) && width > 0 && height > 0) {
+      const normalizedRotation = Number.isFinite(rotation) ? ((rotation % 360) + 360) % 360 : 0;
+      if (normalizedRotation > 1e-9 && Math.abs(normalizedRotation - 360) > 1e-9) {
+        // 2027-01-01：非 0 旋转 R 源与 common.roundedRectPathPoints 同口径（中心旋转近似，仅用于板框分析）；
+        // rotation 语义未经 EDA 探针验证，不返回 rounded-rect 以免被误判为已轴对齐达标。
+        const rotatedPoints = common.roundedRectPathPoints(source);
+        const rotatedBounds = rotatedPoints ? common.boundsOfPoints(rotatedPoints) : null;
+        if (!rotatedBounds) return null;
+        return { kind: 'polygon', bounds: rotatedBounds, cornerRadius: 0, uniform: false, rotation: normalizedRotation };
+      }
+      return {
+        kind: radius > 0 ? 'rounded-rect' : 'rect',
+        bounds: {
+          minX: left, minY: top - height, maxX: left + width, maxY: top,
+          width, height
+        },
+        cornerRadius: Math.max(0, radius),
+        uniform: true
+      };
+    }
+  }
+  const points = parseOutlinePolylinePoints(source);
+  if (!points) return null;
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  const bounds = {
+    minX: Math.min(...xs), maxX: Math.max(...xs),
+    minY: Math.min(...ys), maxY: Math.max(...ys)
+  };
+  bounds.width = bounds.maxX - bounds.minX;
+  bounds.height = bounds.maxY - bounds.minY;
+  if (!(bounds.width > 0) || !(bounds.height > 0)) {
+    if (!fallbackBounds) return null;
+    bounds.minX = fallbackBounds.minX;
+    bounds.minY = fallbackBounds.minY;
+    bounds.maxX = fallbackBounds.maxX;
+    bounds.maxY = fallbackBounds.maxY;
+    bounds.width = fallbackBounds.width;
+    bounds.height = fallbackBounds.height;
+    return { kind: 'polygon', bounds, cornerRadius: 0, uniform: false };
+  }
+  // 检测轴对齐矩形（所有点都落在包围盒四角）
+  const corners = new Set(points.map((p) => (
+    (Math.abs(p[0] - bounds.minX) <= 0.05 || Math.abs(p[0] - bounds.maxX) <= 0.05)
+    && (Math.abs(p[1] - bounds.minY) <= 0.05 || Math.abs(p[1] - bounds.maxY) <= 0.05)
+      ? `${Math.abs(p[0] - bounds.minX) <= 0.05 ? '0' : '1'}${Math.abs(p[1] - bounds.minY) <= 0.05 ? '0' : '1'}`
+      : 'x'
+  )));
+  const isRect = points.length >= 4 && !corners.has('x');
+  return { kind: isRect ? 'rect' : 'polygon', bounds, cornerRadius: 0, uniform: true };
+}
+
+function boundsNear(a, b, tolerance) {
+  if (!a || !b) return false;
+  const tol = Number.isFinite(tolerance) ? tolerance : 0.05;
+  return ['minX', 'minY', 'maxX', 'maxY'].every((key) => Math.abs(a[key] - b[key]) <= tol);
+}
+
+function outlineGeometryEquivalent(left, right, tolerance) {
+  const tol = Number.isFinite(tolerance) ? tolerance : 0.05;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length === right.length) {
+      const same = left.every((lv, index) => {
+        const rv = right[index];
+        if (typeof lv === 'number' && typeof rv === 'number') return Math.abs(lv - rv) <= tol;
+        return common.text(lv).toUpperCase() === common.text(rv).toUpperCase();
+      });
+      if (same) return true;
+    }
+  }
+  const a = parseOutlineSource(left);
+  const b = parseOutlineSource(right);
+  if (!a || !b || !a.bounds || !b.bounds) return false;
+  if (!boundsNear(a.bounds, b.bounds, tol)) return false;
+  const kindOf = (g) => (g.kind === 'polygon' && g.cornerRadius === 0 ? 'polygon' : g.kind);
+  if (kindOf(a) !== kindOf(b)) return false;
+  return Math.abs((a.cornerRadius || 0) - (b.cornerRadius || 0)) <= tol;
+}
+
+function extractPourPolygonSource(pour) {
+  if (!pour || typeof pour !== 'object') return null;
+  const candidate = pour.ComplexPolygon || pour.complexPolygon || pour.Polygon || pour.polygon;
+  if (Array.isArray(candidate) && candidate.length >= 3) return candidate.slice();
+  if (candidate && Array.isArray(candidate.polygon) && candidate.polygon.length >= 3) return candidate.polygon.slice();
+  if (candidate && Array.isArray(candidate.source) && candidate.source.length >= 3) return candidate.source.slice();
+  return null;
+}
+
+function collectBoardContentBoxes(pcb, bounds) {
+  const board = bounds || (pcb && pcb.boardBounds) || null;
+  if (!pcb || !board) return [];
+  const entries = [];
+  const pushBox = (label, category, rawBox) => {
+    const box = common.normalizeBox(rawBox);
+    if (!box) return;
+    const clipped = boxClipTo(box, board);
+    if (!clipped) return;
+    const minDistance = Math.min(
+      clipped.minX - board.minX,
+      board.maxX - clipped.maxX,
+      clipped.minY - board.minY,
+      board.maxY - clipped.maxY
+    );
+    entries.push({
+      label,
+      category,
+      box: {
+        minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY,
+        width: box.maxX - box.minX, height: box.maxY - box.minY
+      },
+      clipped,
+      baselineClearance: Math.max(0, minDistance)
+    });
+  };
+  for (const via of pcb.vias || []) {
+    const x = finiteNumber(via && via.X);
+    const y = finiteNumber(via && via.Y);
+    if (x === null || y === null) continue;
+    const radius = Math.max(1, (Math.abs(finiteNumber(via.Diameter) || 0) || 24) / 2);
+    pushBox(`via:${common.text(via.Net) || 'NC'}`, 'copper', pointBox(x, y, radius));
+  }
+  for (const pad of pcb.pads || []) {
+    const frame = padFrame(pad);
+    if (!frame) continue;
+    const owner = common.text(pad && (pad.Designator || pad.ParentPrimitiveId || ''));
+    pushBox(`pad:${owner}.${common.text(pad && pad.PadNumber)}`, 'copper', frame);
+  }
+  for (const line of pcb.lines || []) {
+    const x1 = finiteNumber(line && line.StartX);
+    const y1 = finiteNumber(line && line.StartY);
+    const x2 = finiteNumber(line && line.EndX);
+    const y2 = finiteNumber(line && line.EndY);
+    if ([x1, y1, x2, y2].includes(null)) continue;
+    const half = Math.max(0.5, (Math.abs(finiteNumber(line.LineWidth) || 0) || 10) / 2);
+    const layer = finiteNumber(line.Layer);
+    const category = (layer === 1 || layer === 2) ? 'copper' : 'silk';
+    pushBox(`line:${common.text(line.Net) || 'NC'}@L${layer === null ? '?' : layer}`, category, expandBox({
+      minX: Math.min(x1, x2), minY: Math.min(y1, y2),
+      maxX: Math.max(x1, x2), maxY: Math.max(y1, y2)
+    }, half));
+  }
+  for (const item of pcb.arcs || []) {
+    const box = common.normalizeBox(item && item.BBox);
+    if (!box) continue;
+    const layer = finiteNumber(item.Layer);
+    const category = (layer === 1 || layer === 2) ? 'copper' : 'silk';
+    pushBox(`arc:${common.text(item.Net) || 'NC'}@L${layer === null ? '?' : layer}`, category, box);
+  }
+  for (const item of pcb.polylines || []) {
+    const layer = finiteNumber(item && item.Layer);
+    if (layer === 11) continue;
+    const box = common.normalizeBox(item && item.BBox);
+    if (!box) continue;
+    pushBox(`polyline:${common.text(item.Net) || 'NC'}@L${layer === null ? '?' : layer}`, (layer === 1 || layer === 2) ? 'copper' : 'silk', box);
+  }
+  for (const text of pcb.strings || []) {
+    const frame = pcbTextFrame(text, 'Text', 0);
+    if (!frame) continue;
+    pushBox(`string:${common.text(text && text.Text).slice(0, 16)}`, 'silk', frame);
+  }
+  const attributeRows = Array.isArray(pcb.attributes) && pcb.attributes.length
+    ? pcb.attributes
+    : (Array.isArray(pcb.designators) ? pcb.designators : []);
+  for (const attr of attributeRows) {
+    if (!attr || (attr.KeyVisible !== true && attr.ValueVisible !== true)) continue;
+    const frame = common.normalizeBox(attr.BBox)
+      || pcbTextFrame(attr, 'Value', 0)
+      || pcbTextFrame(attr, 'Key', 0);
+    if (!frame) continue;
+    pushBox(`attr:${common.text(attr.Key)}:${common.text(attr.Value).slice(0, 16)}`, 'silk', frame);
+  }
+  for (const item of pcb.builtinSilk || []) {
+    const box = common.normalizeBox(item && item.BBox);
+    if (!box) continue;
+    const clipped = boxClipTo(box, board);
+    if (!clipped) continue;
+    pushBox(`silk:${common.text(item.designator || item.componentId || '?')}`, 'silk', box);
+  }
+  return entries;
+}
+
+function boxDistanceToSegment(box, seg) {
+  // 轴对齐线段（水平或垂直）到轴对齐盒子的最小距离
+  const dx = Math.max(seg.minX - box.maxX, box.minX - seg.maxX, 0);
+  const dy = Math.max(seg.minY - box.maxY, box.minY - seg.maxY, 0);
+  return Math.hypot(dx, dy);
+}
+
+function boxDistanceToPoint(box, px, py) {
+  const dx = Math.max(box.minX - px, 0, px - box.maxX);
+  const dy = Math.max(box.minY - py, 0, py - box.maxY);
+  return Math.hypot(dx, dy);
+}
+
+function boxClearanceToRoundedBoundary(box, rect, radius) {
+  const r = Math.max(0, Math.min(radius, Math.min(rect.width, rect.height) / 2));
+  let minDistance = Infinity;
+  const sides = [
+    { minX: rect.minX, maxX: rect.minX, minY: rect.minY + r, maxY: rect.maxY - r }, // left
+    { minX: rect.maxX, maxX: rect.maxX, minY: rect.minY + r, maxY: rect.maxY - r }, // right
+    { minX: rect.minX + r, maxX: rect.maxX - r, minY: rect.minY, maxY: rect.minY }, // bottom
+    { minX: rect.minX + r, maxX: rect.maxX - r, minY: rect.maxY, maxY: rect.maxY } // top
+  ];
+  for (const side of sides) {
+    if (side.maxY >= side.minY && side.maxX >= side.minX) {
+      minDistance = Math.min(minDistance, boxDistanceToSegment(box, side));
+    }
+  }
+  if (r > 0) {
+    const arcs = [
+      { cx: rect.minX + r, cy: rect.minY + r, start: 180, end: 270 },
+      { cx: rect.maxX - r, cy: rect.minY + r, start: 270, end: 360 },
+      { cx: rect.maxX - r, cy: rect.maxY - r, start: 0, end: 90 },
+      { cx: rect.minX + r, cy: rect.maxY - r, start: 90, end: 180 }
+    ];
+    const steps = 24;
+    for (const arc of arcs) {
+      for (let i = 0; i <= steps; i += 1) {
+        const angle = (arc.start + (arc.end - arc.start) * (i / steps)) * Math.PI / 180;
+        const px = arc.cx + Math.cos(angle) * r;
+        const py = arc.cy + Math.sin(angle) * r;
+        minDistance = Math.min(minDistance, boxDistanceToPoint(box, px, py));
+      }
+    }
+  }
+  return minDistance;
+}
+
+function maxSafeCornerRadius(rect, content, requestedRadius, copperMargin, silkMargin) {
+  if (!(requestedRadius > 0)) return 0;
+  const cap = Math.floor(Math.min(requestedRadius, Math.min(rect.width, rect.height) / 2));
+  const constraints = [];
+  for (const entry of content) {
+    if (!entry || !entry.clipped) continue;
+    const margin = entry.category === 'copper' ? copperMargin : silkMargin;
+    const baseline = entry.baselineClearance;
+    const required = entry.category === 'copper'
+      ? Math.min(margin, Math.max(baseline, 5))
+      : (baseline <= 0.05 ? 0 : Math.min(margin, baseline));
+    if (required <= 0.05) continue;
+    constraints.push({ box: entry.clipped, required });
+  }
+  if (!constraints.length) return cap;
+  for (let radius = cap; radius >= 1; radius -= 1) {
+    const roundedRect = {
+      minX: rect.minX, minY: rect.minY, maxX: rect.maxX, maxY: rect.maxY,
+      width: rect.width, height: rect.height
+    };
+    const ok = constraints.every((item) => (
+      boxClearanceToRoundedBoundary(item.box, roundedRect, radius) + 0.15 >= item.required
+    ));
+    if (ok) return radius;
+  }
+  return 0;
+}
+
+function analyzeBoardFit(pcb, options) {
+  const o = options || {};
+  const bounds = pcb && pcb.boardBounds || null;
+  const source = boardOutlineSource(pcb);
+  const outlineItem = (pcb && Array.isArray(pcb.polylines) ? pcb.polylines : [])
+    .find((item) => item && Number(item.Layer) === 11) || null;
+  const copperMargin = Number.isFinite(o.marginMil) ? Math.max(0, o.marginMil) : DEFAULT_BOARD_FIT_MARGIN_MIL;
+  const silkMargin = DEFAULT_SILK_FIT_MARGIN_MIL;
+  const requestedRadius = Number.isFinite(o.cornerRadius)
+    ? Math.max(0, o.cornerRadius)
+    : DEFAULT_BOARD_CORNER_RADIUS_MIL;
+  if (!bounds || !(bounds.width > 0) || !(bounds.height > 0)) {
+    return { ok: false, reason: '基线缺少有效板框 boardBounds', bounds: null };
+  }
+  const geometry = parseOutlineSource(source, bounds);
+  const content = collectBoardContentBoxes(pcb, bounds);
+  const merged = (list) => list.reduce((acc, item) => (!acc ? Object.assign({}, item) : {
+    minX: Math.min(acc.minX, item.minX),
+    minY: Math.min(acc.minY, item.minY),
+    maxX: Math.max(acc.maxX, item.maxX),
+    maxY: Math.max(acc.maxY, item.maxY)
+  }), null);
+  const finalizeBox = (box) => box ? Object.assign({}, box, {
+    width: box.maxX - box.minX,
+    height: box.maxY - box.minY
+  }) : null;
+  const allClipped = merged(content.map((item) => item.clipped));
+  const copperBox = finalizeBox(merged(content.filter((item) => item.category === 'copper').map((item) => item.clipped)));
+  const silkBox = finalizeBox(merged(content.filter((item) => item.category === 'silk').map((item) => item.clipped)));
+  const contentBounds = finalizeBox(allClipped);
+  const boardArea = bounds.width * bounds.height;
+  const contentArea = contentBounds ? contentBounds.width * contentBounds.height : 0;
+
+  // 逐边求可收缩极限（仅收缩不扩张；整数 mil 且保证安全边距）
+  let lowX = Infinity;
+  let lowY = Infinity;
+  let highX = -Infinity;
+  let highY = -Infinity;
+  for (const entry of content) {
+    const margin = entry.category === 'copper' ? copperMargin : silkMargin;
+    lowX = Math.min(lowX, entry.clipped.minX - margin);
+    lowY = Math.min(lowY, entry.clipped.minY - margin);
+    highX = Math.max(highX, entry.clipped.maxX + margin);
+    highY = Math.max(highY, entry.clipped.maxY + margin);
+  }
+  const newMinX = Math.max(bounds.minX, Math.floor(lowX));
+  const newMinY = Math.max(bounds.minY, Math.floor(lowY));
+  const newMaxX = Math.min(bounds.maxX, Math.ceil(highX));
+  const newMaxY = Math.min(bounds.maxY, Math.ceil(highY));
+  const newRect = {
+    minX: newMinX, minY: newMinY, maxX: newMaxX, maxY: newMaxY,
+    width: newMaxX - newMinX, height: newMaxY - newMinY
+  };
+  const gain = {
+    left: newMinX - bounds.minX,
+    right: bounds.maxX - newMaxX,
+    bottom: newMinY - bounds.minY,
+    top: bounds.maxY - newMaxY
+  };
+  gain.total = gain.left + gain.right + gain.bottom + gain.top;
+  const validRect = newRect.width > 0 && newRect.height > 0;
+  const safeRadius = validRect
+    ? maxSafeCornerRadius(newRect, content, requestedRadius, copperMargin, silkMargin)
+    : 0;
+  const currentRadius = geometry ? geometry.cornerRadius : 0;
+  const currentBounds = geometry && geometry.bounds ? geometry.bounds : bounds;
+  const alreadyRounded = Boolean(geometry && geometry.kind === 'rounded-rect' && currentRadius > 0);
+  const boundsSame = boundsNear(currentBounds, newRect, 0.05);
+  const cornerSame = Math.abs(currentRadius - safeRadius) <= 0.05;
+  const shrinkPossible = gain.total > 0 && validRect;
+  const roundPossible = safeRadius > 0;
+  const actionRequired = Boolean(validRect && (!boundsSame || !cornerSame));
+  const radiusClamped = safeRadius < requestedRadius;
+  const radiusUnsafe = alreadyRounded && currentRadius > safeRadius + 0.05 && boundsSame;
+  return {
+    ok: true,
+    bounds,
+    outlinePrimitiveId: (outlineItem && outlineItem.PrimitiveId) || bounds.primitiveId || null,
+    outlineSource: source,
+    lineWidth: finiteNumber(outlineItem && outlineItem.LineWidth) || 10,
+    currentGeometry: geometry ? {
+      kind: geometry.kind,
+      cornerRadius: currentRadius,
+      bounds: currentBounds
+    } : null,
+    alreadyRounded,
+    contentCount: content.length,
+    contentBounds,
+    copperBounds: copperBox,
+    silkBounds: silkBox,
+    margins: contentBounds ? {
+      left: Math.round((contentBounds.minX - bounds.minX) * 100) / 100,
+      right: Math.round((bounds.maxX - contentBounds.maxX) * 100) / 100,
+      bottom: Math.round((contentBounds.minY - bounds.minY) * 100) / 100,
+      top: Math.round((bounds.maxY - contentBounds.maxY) * 100) / 100
+    } : null,
+    areaUtilization: boardArea > 0 ? Math.round((contentArea / boardArea) * 10000) / 10000 : null,
+    copperMarginMil: copperMargin,
+    silkMarginMil: silkMargin,
+    requestedCornerRadius: requestedRadius,
+    maxSafeCornerRadius: safeRadius,
+    targetCornerRadius: safeRadius,
+    radiusClamped,
+    radiusUnsafe,
+    newBounds: newRect,
+    gain,
+    shrinkPossible,
+    roundPossible,
+    actionRequired
+  };
+}
+
+function buildBoardFitActions(context) {
+  const o = context || {};
+  const snapshot = o.snapshot || null;
+  const pcb = o.pcb || (snapshot && snapshot.pcb) || null;
+  const mode = normalizeBoardFitMode(o.boardFitMode);
+  if (mode === 'off') return { actions: [], skipped: [], advice: null };
+  if (!pcb || !pcb.boardBounds) {
+    return {
+      actions: [],
+      skipped: [],
+      advice: {
+        schema: BOARD_FIT_ADVICE_SCHEMA,
+        mode,
+        ready: false,
+        blockers: ['基线缺少有效板框 boardBounds'],
+        actionRequired: false
+      }
+    };
+  }
+  const analysis = analyzeBoardFit(pcb, {
+    marginMil: o.boardFitMarginMil,
+    cornerRadius: o.boardCornerRadius
+  });
+  if (!analysis.ok) {
+    return {
+      actions: [],
+      skipped: [],
+      advice: {
+        schema: BOARD_FIT_ADVICE_SCHEMA,
+        mode,
+        ready: false,
+        blockers: [analysis.reason],
+        actionRequired: false
+      }
+    };
+  }
+  const blockers = [];
+  if (!analysis.outlineSource) blockers.push('未读取到 Layer11 板框轮廓源数组');
+  if (analysis.radiusUnsafe) blockers.push(`现有圆角 ${analysis.currentGeometry.cornerRadius}mil 超过安全半径 ${analysis.maxSafeCornerRadius}mil，需人工确认`);
+  const drcRule = (o.audit && Array.isArray(o.audit.rules) ? o.audit.rules : []).find((item) => item && item.id === 'pcb_drc') || null;
+  const drcCount = drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.officialDrcViolationCount)
+    ? drcRule.metrics.officialDrcViolationCount
+    : (drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.totalCount) ? drcRule.metrics.totalCount : null);
+  const drcOk = Boolean(drcRule && drcRule.status === 'pass' && (drcCount === null || drcCount === 0));
+  if (!drcOk) blockers.push(`基线官方 DRC 未通过（status=${drcRule ? drcRule.status : '未取得'}，违规=${drcCount === null ? '未知' : drcCount}）；须先清零 DRC 再改板框`);
+  const pours = Array.isArray(pcb.pours) ? pcb.pours : [];
+  const pourRecords = [];
+  for (const pour of pours) {
+    const pourSource = extractPourPolygonSource(pour);
+    const pourNet = common.text(pour && pour.Net);
+    const pourLayer = finiteNumber(pour && pour.Layer);
+    if (pourSource && !outlineGeometryEquivalent(pourSource, analysis.outlineSource, 0.1)
+      && !boundsNear(parseOutlineSource(pourSource) && parseOutlineSource(pourSource).bounds, analysis.bounds, 0.1)) {
+      blockers.push(`铺铜 ${common.text(pour && pour.PourName) || common.text(pour && pour.PrimitiveId)} 轮廓不是板框形状，改板框会改变设计意图，需工程判断`);
+    }
+    if (![1, 2].includes(pourLayer)) blockers.push(`铺铜层非法: ${String(pour && pour.Layer)}`);
+    pourRecords.push({
+      primitiveId: common.text(pour && pour.PrimitiveId) || null,
+      net: pourNet,
+      layer: pourLayer,
+      polygonSource: pourSource,
+      pourName: common.text(pour && pour.PourName) || null,
+      fillMethod: common.text(pour && (pour.PourFillMethod || pour.FillMethod)) || 'solid',
+      preserveSilos: Boolean(pour && pour.PreserveSilos === true),
+      priority: Number.isFinite(Number(pour && (pour.PourPriority !== undefined ? pour.PourPriority : pour.Priority)))
+        ? Math.max(0, Math.round(Number(pour && (pour.PourPriority !== undefined ? pour.PourPriority : pour.Priority))))
+        : 1,
+      lineWidth: (() => {
+        const lw = Number(pour && pour.LineWidth);
+        return Number.isFinite(lw) && lw >= 1 ? lw : 10;
+      })()
+    });
+  }
+  const newBounds = analysis.newBounds;
+  const finalRadius = analysis.targetCornerRadius;
+  const newWidth = newBounds.width;
+  const newHeight = newBounds.height;
+  const newPolygonSource = finalRadius > 0
+    ? ['R', newBounds.minX, newBounds.maxY, newWidth, newHeight, 0, finalRadius]
+    : [newBounds.minX, newBounds.minY, 'L', newBounds.minX, newBounds.maxY, newBounds.maxX, newBounds.maxY, newBounds.maxX, newBounds.minY, newBounds.minX, newBounds.minY];
+  const ready = blockers.length === 0 && analysis.actionRequired;
+
+  const advice = {
+    schema: BOARD_FIT_ADVICE_SCHEMA,
+    mode,
+    ready,
+    actionRequired: analysis.actionRequired,
+    boardBounds: {
+      minX: analysis.bounds.minX, minY: analysis.bounds.minY,
+      maxX: analysis.bounds.maxX, maxY: analysis.bounds.maxY,
+      width: analysis.bounds.width, height: analysis.bounds.height
+    },
+    outlinePrimitiveId: analysis.outlinePrimitiveId,
+    outlineSource: analysis.outlineSource,
+    currentGeometry: analysis.currentGeometry,
+    alreadyRounded: analysis.alreadyRounded,
+    contentCount: analysis.contentCount,
+    contentBounds: analysis.contentBounds,
+    copperBounds: analysis.copperBounds,
+    silkBounds: analysis.silkBounds,
+    margins: analysis.margins,
+    areaUtilization: analysis.areaUtilization,
+    copperMarginMil: analysis.copperMarginMil,
+    silkMarginMil: analysis.silkMarginMil,
+    requestedCornerRadius: analysis.requestedCornerRadius,
+    maxSafeCornerRadius: analysis.maxSafeCornerRadius,
+    cornerRadius: finalRadius,
+    radiusClamped: analysis.radiusClamped,
+    newBounds: {
+      minX: newBounds.minX, minY: newBounds.minY, maxX: newBounds.maxX, maxY: newBounds.maxY,
+      width: newWidth, height: newHeight
+    },
+    newPolygonSource,
+    shrink: {
+      left: analysis.gain.left,
+      right: analysis.gain.right,
+      bottom: analysis.gain.bottom,
+      top: analysis.gain.top,
+      total: analysis.gain.total,
+      widthMil: Math.round((analysis.bounds.width - newWidth) * 100) / 100,
+      heightMil: Math.round((analysis.bounds.height - newHeight) * 100) / 100,
+      savedAreaRatio: Math.round((1 - (newWidth * newHeight) / (analysis.bounds.width * analysis.bounds.height)) * 10000) / 10000
+    },
+    poursToRebuild: pourRecords.map((item) => ({
+      primitiveId: item.primitiveId, net: item.net, layer: item.layer, pourName: item.pourName
+    })),
+    blockers,
+    note: `${analysis.contentBounds && analysis.areaUtilization !== null && analysis.areaUtilization >= 0.9
+      ? '内容包围盒占比高但内部可能存在空白区；矩形板框缩小只能回收外缘留白，大面积内部空白需通过布局优化（--pcb-layout-optimize / --pcb-layout-plan）利用。'
+      : '矩形板框仅回收外缘留白；内部空白区需通过布局优化利用，本动作保留原有布局与走线。'}保留原有布局时收缩/圆角幅度受位号与丝印贴近板边、铜箔安全边距约束，可能仅有数十 mil；若需明显缩小或更大圆角，应先整理位号/丝印或做受控布局调整，或显式放宽 --board-fit-margin-mil / --board-corner-radius（可能带来丝印出板或制造工艺风险，需用户确认）。`,
+    enableCommand: `node scripts/run.js <工程.eprj3> --mode modify --pcb-board-fit auto --board-corner-radius ${analysis.requestedCornerRadius} --board-fit-margin-mil ${analysis.copperMarginMil}`
+  };
+
+  if (mode === 'advise') {
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.modify_board_outline',
+        reason: `板框适配分析完成（空间利用率 ${Math.round((analysis.areaUtilization || 0) * 100)}%，可收缩 left/right/bottom/top=${analysis.gain.left}/${analysis.gain.right}/${analysis.gain.bottom}/${analysis.gain.top}mil，建议圆角 ${finalRadius}mil${analysis.radiusClamped ? `（受几何约束由 ${analysis.requestedCornerRadius}mil 收敛）` : ''}）；默认策略仅建议不修改。显式授权：--pcb-board-fit auto`,
+        evidence: advice
+      }]
+    };
+  }
+  if (o.deferredByOtherActions) {
+    advice.deferred = true;
+    advice.deferredActionTypes = Array.isArray(o.deferredActionTypes) ? o.deferredActionTypes : [];
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.modify_board_outline',
+        reason: `同一计划包含其他 PCB 几何修改动作（${advice.deferredActionTypes.join('、') || '未知'}），板框修改与铺铜重建顺延到下一轮：先完成其他动作，再基于新快照重跑 --pcb-board-fit auto。`,
+        evidence: { kind: 'board-fit-deferred-geometry', actionTypes: advice.deferredActionTypes }
+      }]
+    };
+  }
+  if (!ready) {
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.modify_board_outline',
+        reason: blockers.length
+          ? `板框适配条件不满足，不生成动作：${blockers.join('；')}`
+          : '当前板框已满足目标尺寸与圆角，无需修改。',
+        evidence: advice
+      }]
+    };
+  }
+  const action = {
+    type: 'pcb.modify_board_outline',
+    controlled: true,
+    target: { scope: 'pcb', primitiveId: analysis.outlinePrimitiveId, layer: 11 },
+    sourceRuleIds: ['pcb_drc'],
+    params: {
+      controlled: true,
+      outlinePrimitiveId: analysis.outlinePrimitiveId,
+      baselinePolygonSource: analysis.outlineSource,
+      baselineBounds: {
+        minX: analysis.bounds.minX, minY: analysis.bounds.minY,
+        maxX: analysis.bounds.maxX, maxY: analysis.bounds.maxY,
+        width: analysis.bounds.width, height: analysis.bounds.height
+      },
+      newPolygonSource,
+      newBounds: {
+        minX: newBounds.minX, minY: newBounds.minY, maxX: newBounds.maxX, maxY: newBounds.maxY,
+        width: newWidth, height: newHeight
+      },
+      lineWidth: analysis.lineWidth,
+      requestedCornerRadius: analysis.requestedCornerRadius,
+      cornerRadius: finalRadius,
+      shape: finalRadius > 0 ? 'rounded-rect' : 'rect',
+      shrink: {
+        left: analysis.gain.left, right: analysis.gain.right,
+        bottom: analysis.gain.bottom, top: analysis.gain.top,
+        total: analysis.gain.total
+      },
+      pours: pourRecords,
+      rebuildPours: true,
+      drcGate: true,
+      maxDrcViolations: 0
+    },
+    reason: `保留原有布局的板框适配：内容包围盒 ${analysis.contentBounds ? `${analysis.contentBounds.width}×${analysis.contentBounds.height}mil` : '未取得'}，外缘留白 left/right/bottom/top=${analysis.margins ? `${analysis.margins.left}/${analysis.margins.right}/${analysis.margins.bottom}/${analysis.margins.top}mil` : '未取得'}；新板框 ${newWidth}×${newHeight}mil（收缩 ${analysis.gain.total}mil，圆角 ${finalRadius}mil${analysis.radiusClamped ? `，受焊盘/走线安全间距约束由 ${analysis.requestedCornerRadius}mil 自动收敛` : ''}）。执行端删旧板框→建新圆角板框→按新轮廓重建既有铺铜（${pourRecords.length} 个）→官方 DRC=0 硬门禁，失败恢复旧板框与旧铺铜。`,
+    expectedChange: `Layer11 板框由 ${analysis.bounds.width}×${analysis.bounds.height}mil 调整为 ${newWidth}×${newHeight}mil、圆角 ${finalRadius}mil；既有铺铜定义按新板框轮廓重建（数量保持 ${pourRecords.length} 个），官方 DRC 保持 0。`
+  };
+  return { actions: [action], skipped: [], advice };
+}
+
+function thermalViaGrid(padBox, diameter, maxPerPad) {
+  const edgeInset = 8;
+  const minGap = 8;
+  const width = padBox.width;
+  const height = padBox.height;
+  const combos = [];
+  for (let rows = 1; rows <= 4; rows += 1) {
+    for (let cols = 1; cols <= 4; cols += 1) {
+      if (rows * cols <= maxPerPad && rows * cols <= 9) combos.push({ rows, cols });
+    }
+  }
+  combos.sort((a, b) => {
+    const countDiff = (b.rows * b.cols) - (a.rows * a.cols);
+    if (countDiff) return countDiff;
+    const aspect = width / Math.max(height, 0.001);
+    return Math.abs(a.cols / a.rows - aspect) - Math.abs(b.cols / b.rows - aspect);
+  });
+  for (const combo of combos) {
+    const { rows, cols } = combo;
+    const marginX = edgeInset + diameter / 2;
+    const marginY = edgeInset + diameter / 2;
+    const usableX = width - marginX * 2;
+    const usableY = height - marginY * 2;
+    if (usableX < -0.01 || usableY < -0.01) continue;
+    const pitch = diameter + minGap;
+    if (cols > 1 && usableX < (cols - 1) * pitch - 0.01) continue;
+    if (rows > 1 && usableY < (rows - 1) * pitch - 0.01) continue;
+    const xs = [];
+    const ys = [];
+    for (let c = 0; c < cols; c += 1) {
+      const x = cols === 1 ? (padBox.minX + padBox.maxX) / 2 : padBox.minX + marginX + usableX * (c / (cols - 1));
+      xs.push(Math.round(x * 1000) / 1000);
+    }
+    for (let r = 0; r < rows; r += 1) {
+      const y = rows === 1 ? (padBox.minY + padBox.maxY) / 2 : padBox.minY + marginY + usableY * (r / (rows - 1));
+      ys.push(Math.round(y * 1000) / 1000);
+    }
+    const vias = [];
+    for (const y of ys) {
+      for (const x of xs) vias.push({ x, y });
+    }
+    return { rows, cols, vias, edgeInset, minGap };
+  }
+  return null;
+}
+
+function buildThermalViaActions(context) {
+  const o = context || {};
+  const snapshot = o.snapshot || null;
+  const pcb = o.pcb || (snapshot && snapshot.pcb) || null;
+  const mode = normalizeThermalViaMode(o.thermalViaMode);
+  if (mode === 'off') return { actions: [], skipped: [], advice: null };
+  if (!pcb || !pcb.boardBounds) {
+    return { actions: [], skipped: [], advice: { schema: THERMAL_VIA_ADVICE_SCHEMA, mode, ready: false, blockers: ['基线缺少有效板框'], candidates: [] } };
+  }
+  const bounds = pcb.boardBounds;
+  const effectiveBounds = o.effectiveBounds || bounds;
+  const rules = o.audit && Array.isArray(o.audit.rules) ? o.audit.rules : [];
+  const drcRule = rules.find((item) => item && item.id === 'pcb_drc') || null;
+  const drcCount = drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.officialDrcViolationCount)
+    ? drcRule.metrics.officialDrcViolationCount
+    : (drcRule && Number.isFinite(drcRule.metrics && drcRule.metrics.totalCount) ? drcRule.metrics.totalCount : null);
+  const drcOk = Boolean(drcRule && drcRule.status === 'pass' && (drcCount === null || drcCount === 0));
+  const VIA_DEFAULT = { holeDiameter: 12, diameter: 24 };
+  const viaPairs = new Map();
+  for (const via of pcb.vias || []) {
+    const hole = finiteNumber(via && via.HoleDiameter);
+    const dia = finiteNumber(via && via.Diameter);
+    if (hole === null || dia === null || hole <= 0 || dia <= hole) continue;
+    const key = `${hole}/${dia}`;
+    viaPairs.set(key, (viaPairs.get(key) || 0) + 1);
+  }
+  let chosenVia = VIA_DEFAULT;
+  if (viaPairs.size) {
+    const best = [...viaPairs.entries()].sort((a, b) => b[1] - a[1])[0][0].split('/').map(Number);
+    if (best.length === 2 && best[1] > best[0]) chosenVia = { holeDiameter: best[0], diameter: best[1] };
+  }
+  const maxPerPadRaw = Number.parseInt(o.thermalViasPerPad, 10);
+  const maxPerPad = Number.isFinite(maxPerPadRaw) ? Math.min(9, Math.max(1, maxPerPadRaw)) : DEFAULT_THERMAL_VIAS_PER_PAD;
+  const blockers = [];
+  if (!drcOk) blockers.push(`基线官方 DRC 未通过（status=${drcRule ? drcRule.status : '未取得'}，违规=${drcCount === null ? '未知' : drcCount}）；须先清零 DRC 再添加过孔`);
+
+  const candidates = [];
+  // 与 audit.js pcb_heat_via 共用 common.collectHeatViaCandidates，避免两处阈值/筛选口径漂移。
+  for (const heatCandidate of common.collectHeatViaCandidates(pcb)) {
+    if (heatCandidate.nearbyGndVias > 0) continue;
+    const designator = heatCandidate.designator;
+    const pad = heatCandidate.pad;
+    const padBox = padFrame(pad);
+    const rotation = ((finiteNumber(pad && pad.Rotation) || 0) % 360 + 360) % 360;
+    const axisAligned = [0, 90, 180, 270].some((angle) => Math.abs(rotation - angle) <= 0.01);
+    let grid = null;
+    let reason = null;
+    if (!axisAligned) {
+      reason = `焊盘旋转角 ${Math.round(rotation * 100) / 100}° 非 0/90/180/270 轴对齐，包围盒无法保证过孔外缘落在真实焊盘内`;
+    } else if (!padBox) {
+      reason = '散热焊盘几何缺失';
+    } else {
+      grid = thermalViaGrid(padBox, chosenVia.diameter, maxPerPad);
+      if (!grid) reason = `焊盘 ${Math.round(heatCandidate.padSize.width)}×${Math.round(heatCandidate.padSize.height)}mil 放不下 ${chosenVia.diameter}mil 外径过孔阵列`;
+    }
+    if (grid) {
+      const viaList = grid.vias.map((p) => ({
+        x: p.x, y: p.y,
+        holeDiameter: chosenVia.holeDiameter,
+        diameter: chosenVia.diameter,
+        viaType: 0
+      }));
+      const frameOk = viaList.every((v) => boxInsideBox(
+        pointBox(v.x, v.y, v.diameter / 2), padBox, 0.05
+      ) && boxInsideBox(pointBox(v.x, v.y, v.diameter / 2), effectiveBounds, 0.05));
+      if (!frameOk) reason = '过孔外缘超出焊盘或板框，已放弃';
+      else {
+        candidates.push({
+          designator,
+          padNumber: heatCandidate.padNumber,
+          padPrimitiveId: heatCandidate.padPrimitiveId,
+          net: common.text(pad.Net),
+          padSize: heatCandidate.padSize,
+          padBox: {
+            minX: padBox.minX, minY: padBox.minY, maxX: padBox.maxX, maxY: padBox.maxY,
+            width: padBox.maxX - padBox.minX, height: padBox.maxY - padBox.minY
+          },
+          padCenter: heatCandidate.padCenter,
+          nearbyGndVias: heatCandidate.nearbyGndVias,
+          grid: { rows: grid.rows, cols: grid.cols, edgeInset: grid.edgeInset, minGap: grid.minGap },
+          vias: viaList,
+          status: 'planned'
+        });
+        continue;
+      }
+    }
+    candidates.push({
+      designator,
+      padNumber: heatCandidate.padNumber,
+      padPrimitiveId: heatCandidate.padPrimitiveId,
+      net: common.text(pad && pad.Net),
+      padSize: heatCandidate.padSize,
+      padBox: padBox ? { minX: padBox.minX, minY: padBox.minY, maxX: padBox.maxX, maxY: padBox.maxY, width: padBox.width, height: padBox.height } : null,
+      padCenter: heatCandidate.padCenter,
+      nearbyGndVias: heatCandidate.nearbyGndVias,
+      vias: [],
+      status: 'blocked',
+      reason
+    });
+  }
+  const planned = candidates.filter((item) => item.status === 'planned');
+  const ready = blockers.length === 0 && planned.length > 0;
+  const advice = {
+    schema: THERMAL_VIA_ADVICE_SCHEMA,
+    mode,
+    ready,
+    viaGeometry: chosenVia,
+    maxViasPerPad: maxPerPad,
+    padEdgeInsetMil: 8,
+    minViaGapMil: 8,
+    candidates,
+    blockers,
+    enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-thermal-via auto'
+  };
+  if (mode === 'advise') {
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.add_thermal_vias',
+        reason: ready
+          ? `识别到 ${planned.length} 个无就近 GND 过孔的散热焊盘，可在焊盘内布置 2×2 级 GND 过孔阵列（${chosenVia.holeDiameter}/${chosenVia.diameter}mil，共 ${planned.reduce((n, c) => n + c.vias.length, 0)} 个），默认仅建议；显式授权：--pcb-thermal-via auto`
+          : `未生成散热过孔动作：${blockers.length ? blockers.join('；') : (candidates.length ? candidates.map((c) => `${c.designator}.${c.padNumber}:${c.reason || '不可布置'}`).join('；') : '未发现需要新增散热过孔的 GND 大焊盘')}`,
+        evidence: advice
+      }]
+    };
+  }
+  if (!ready) {
+    return {
+      actions: [],
+      advice,
+      skipped: [{
+        target: 'pcb.add_thermal_vias',
+        reason: `已指定 --pcb-thermal-via auto，但条件不满足或无需添加：${blockers.length ? blockers.join('；') : '未发现待修复的散热焊盘'}`,
+        evidence: advice
+      }]
+    };
+  }
+  const actions = planned.map((item) => ({
+    type: 'pcb.add_thermal_vias',
+    controlled: true,
+    target: { scope: 'pcb', designator: item.designator, padNumber: item.padNumber, primitiveId: item.padPrimitiveId },
+    sourceRuleIds: ['pcb_heat_via'],
+    params: {
+      controlled: true,
+      net: item.net,
+      padPrimitiveId: item.padPrimitiveId,
+      designator: item.designator,
+      padNumber: item.padNumber,
+      vias: item.vias.map((v) => ({
+        x: v.x, y: v.y,
+        holeDiameter: v.holeDiameter, diameter: v.diameter, viaType: 0
+      })),
+      viaType: 0,
+      drcGate: true,
+      maxDrcViolations: 0
+    },
+    reason: `散热焊盘 ${item.designator}.${item.padNumber}（${item.net}，${Math.round(item.padSize.width)}×${Math.round(item.padSize.height)}mil，180mil 内无 GND 过孔）在焊盘内布置 ${item.grid.rows}×${item.grid.cols} GND 过孔阵列（${item.vias.length} 个，${chosenVia.holeDiameter}/${chosenVia.diameter}mil，距焊盘边≥8mil、孔间铜间隙≥8mil），执行端逐个创建后复跑官方 DRC 增量门禁，失败删除新建过孔并复检回滚。`,
+    expectedChange: `在 ${item.designator} 焊盘 ${item.padNumber}（${item.padPrimitiveId}）内新增 ${item.vias.length} 个 ${item.net} 过孔，官方 DRC 保持 0。`
   }));
   return { actions, skipped: [], advice };
 }
@@ -4468,7 +5388,8 @@ function buildRoutingBeautifyActions(context) {
     candidates: result.candidates.slice(0, 60).map(routingCandidateBrief),
     deferred: result.deferred.slice(0, 40).map(routingCandidateBrief),
     enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto',
-    suppressedByReroute: Boolean(o.suppressedByReroute)
+    suppressedByReroute: Boolean(o.suppressedByReroute),
+    suppressedByBoardFit: Boolean(o.suppressedByBoardFit)
   };
   const actions = [];
   const skipped = [];
@@ -4476,7 +5397,9 @@ function buildRoutingBeautifyActions(context) {
     if (result.candidates.length) {
       skipped.push({
         target: 'pcb.beautify_routing',
-        reason: `同一计划包含会清线重布的器件移动/布局动作（pcb.move_component / apply_layout_plan / auto_relayout），本轮先执行重布线；已识别的 ${result.candidates.length} 处布线精简候选不基于旧线 ID 执行，留待下一轮基于新快照重跑 modify 自动续做。`,
+        reason: o.suppressedByBoardFit
+          ? `同一计划包含板框适配动作（pcb.modify_board_outline），本轮先执行板框收缩/圆角与铺铜重建；已识别的 ${result.candidates.length} 处布线精简候选留待下一轮基于新快照重跑 modify 自动续做。`
+          : `同一计划包含会清线重布的器件移动/布局动作（pcb.move_component / apply_layout_plan / auto_relayout），本轮先执行重布线；已识别的 ${result.candidates.length} 处布线精简候选不基于旧线 ID 执行，留待下一轮基于新快照重跑 modify 自动续做。`,
         evidence: {
           kind: 'routing-beautify-deferred-reroute',
           summary: result.summary,
@@ -5525,7 +6448,32 @@ function buildPlan(options) {
   if (layoutOptimize.action) actions.push(layoutOptimize.action);
   skipped.push(...layoutOptimize.skipped);
 
-  // 2027-01-01：走线整洁度自动精简（与清线重布动作同计划时顺延到下一轮，避免旧线 ID 失效）。
+  // 2027-01-01：板框适配（外缘留白收缩 + 圆角 + 既有铺铜按新轮廓重建）。
+  // 默认 advise 仅输出建议；--pcb-board-fit auto 且硬条件满足时生成 pcb.modify_board_outline。
+  // 同计划存在其他 PCB 几何修改动作时顺延到下一轮，避免坐标/线 ID 交叉失效。
+  const boardFitGeometryTypes = new Set([
+    'pcb.move_component', 'pcb.modify_silk', 'pcb.modify_attribute', 'pcb.auto_relayout',
+    'pcb.apply_layout_plan', 'pcb.create_string', 'pcb.beautify_routing',
+    'pcb.modify_line', 'pcb.create_line', 'pcb.create_via'
+  ]);
+  const boardFitBlockingTypes = [...new Set(actions
+    .filter((a) => a && boardFitGeometryTypes.has(a.type))
+    .map((a) => a.type))];
+  const boardFit = buildBoardFitActions({
+    snapshot,
+    pcb,
+    audit,
+    boardFitMode: o.boardFitMode,
+    boardFitMarginMil: o.boardFitMarginMil,
+    boardCornerRadius: o.boardCornerRadius,
+    deferredByOtherActions: boardFitBlockingTypes.length > 0,
+    deferredActionTypes: boardFitBlockingTypes
+  });
+  const outlineAction = boardFit.actions.find((a) => a && a.type === 'pcb.modify_board_outline') || null;
+  if (outlineAction) actions.push(outlineAction);
+  skipped.push(...boardFit.skipped);
+
+  // 2027-01-01：走线整洁度自动精简（与清线重布/板框适配动作同计划时顺延到下一轮，避免旧线 ID/边界失效）。
   const hasRerouteAction = Boolean(relayout.action || layoutOptimize.action)
     || silkResidual.actions.some((a) => a && (a.type === 'pcb.move_component' || a.type === 'pcb.modify_silk' || a.type === 'pcb.auto_relayout'));
   const routingBeautify = buildRoutingBeautifyActions({
@@ -5534,7 +6482,8 @@ function buildPlan(options) {
     routingOptimizeMode: o.routingOptimizeMode,
     maxRoutingRewrites: o.maxRoutingRewrites,
     routingClearanceMil: o.routingClearanceMil,
-    suppressedByReroute: hasRerouteAction
+    suppressedByReroute: hasRerouteAction || Boolean(outlineAction),
+    suppressedByBoardFit: Boolean(outlineAction) && !hasRerouteAction
   });
   actions.push(...routingBeautify.actions);
   skipped.push(...routingBeautify.skipped);
@@ -5548,10 +6497,23 @@ function buildPlan(options) {
     copperPourMode: o.copperPourMode,
     copperPourNet: o.copperPourNet,
     copperPourLayers: o.copperPourLayers,
-    copperPourInsetMil: o.copperPourInsetMil
+    copperPourInsetMil: o.copperPourInsetMil,
+    forceLiveOutline: Boolean(outlineAction)
   });
   actions.push(...copperPour.actions);
   skipped.push(...copperPour.skipped);
+
+  // 2027-01-01：散热过孔建议/受控动作（按 pcb_heat_via 候选在焊盘内生成 GND 过孔阵列）。
+  const thermalVia = buildThermalViaActions({
+    snapshot,
+    pcb,
+    audit,
+    thermalViaMode: o.thermalViaMode,
+    thermalViasPerPad: o.thermalViasPerPad,
+    effectiveBounds: outlineAction ? outlineAction.params.newBounds : null
+  });
+  actions.push(...thermalVia.actions);
+  skipped.push(...thermalVia.skipped);
 
   actions.forEach((action, index) => {
     action.id = `ACT-${String(index + 1).padStart(3, '0')}`;
@@ -5587,10 +6549,12 @@ function buildPlan(options) {
       repairExistingFrames,
       trustedFrameCount: trustedFrames.length,
       baselineSummary: audit.summary || null,
-      policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号并把远离所属器件的位号就近归位（仅平移位号文本，最多 32 个；--designator-align auto|advise|off），并写入版本记录与板级丝印；拓扑、地分割、防反接、高速重布和散热过孔等高风险项目保持需工程判断。'
+      policy: '自动创建已识别模块标题的安全分区矩形（默认不删除/覆盖既有图形；显式 --repair-existing-frames 时仅删除可证明来源且未被修改的旧技能框），按实时几何移动碰撞位号并把远离所属器件的位号就近归位（仅平移位号文本，最多 32 个；--designator-align auto|advise|off），并写入版本记录与板级丝印；--pcb-board-fit auto 时在保留布局前提下收缩外缘留白、将板框改为安全圆角并按新轮廓重建既有铺铜；--pcb-thermal-via auto 时按 pcb_heat_via 候选在散热焊盘内添加 GND 过孔阵列；拓扑、地分割、防反接、高速重布和散热数量/工艺等高风险项仍保留工程判断。'
     },
     moduleLayout: rectangleResult.moduleLayout || [],
     copperPourAdvice: copperPour.advice,
+    boardFitAdvice: boardFit.advice || null,
+    thermalViaAdvice: thermalVia.advice || null,
     designatorAlign: designators.designatorAlign || null,
     routingBeautify: routingBeautify.routingBeautify || null,
     pcbLayoutAdvice: layoutOptimize.layoutAdvice || null,
@@ -6955,6 +7919,172 @@ function validatePlan(plan, snapshot) {
           || [...netSet].some((name) => name.toUpperCase() === pourNet.toUpperCase());
         if (!netFound) errors.push(`${prefix}.params.net 网络名在基线快照网络集合中不存在: ${pourNet}`);
       }
+    } else if (action.type === 'pcb.modify_board_outline') {
+      if (params.controlled !== true) errors.push(`${prefix} pcb.modify_board_outline 必须 controlled=true`);
+      if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框 boardBounds`);
+      if (!common.text(params.outlinePrimitiveId)) errors.push(`${prefix}.params.outlinePrimitiveId 必须为非空 string`);
+      const baselineSource = boardOutlineSource(snapshot.pcb || {});
+      if (!Array.isArray(params.baselinePolygonSource) || params.baselinePolygonSource.length < 3) {
+        errors.push(`${prefix}.params.baselinePolygonSource 必须为 3 元素以上多边形源数组`);
+      } else if (baselineSource && !outlineGeometryEquivalent(params.baselinePolygonSource, baselineSource, 0.1)) {
+        errors.push(`${prefix}.params.baselinePolygonSource 与基线板框轮廓不一致`);
+      }
+      const nb = isPlainObject(params.newBounds) ? params.newBounds : null;
+      let newBoundsValid = false;
+      if (!nb || !['minX', 'minY', 'maxX', 'maxY'].every((key) => isStrictFinite(nb[key]))) {
+        errors.push(`${prefix}.params.newBounds 缺少有限 minX/minY/maxX/maxY`);
+      } else {
+        const width = nb.maxX - nb.minX;
+        const height = nb.maxY - nb.minY;
+        if (!(width > 0) || !(height > 0)) {
+          errors.push(`${prefix}.params.newBounds 宽高必须大于 0`);
+        } else {
+          newBoundsValid = true;
+          if (bounds && (nb.minX < bounds.minX - 0.01 || nb.minY < bounds.minY - 0.01
+            || nb.maxX > bounds.maxX + 0.01 || nb.maxY > bounds.maxY + 0.01)) {
+            errors.push(`${prefix} 新板框不得超出原板框（仅允许收缩或保持）`);
+          }
+          const radius = params.cornerRadius;
+          if (!isStrictFinite(radius) || radius < 0) {
+            errors.push(`${prefix}.params.cornerRadius 必须为非负有限 number`);
+          } else if (radius > Math.min(width, height) / 2 + 0.01) {
+            errors.push(`${prefix}.params.cornerRadius 不能超过新板框短边的一半`);
+          }
+          if (!Array.isArray(params.newPolygonSource) || params.newPolygonSource.length < 3) {
+            errors.push(`${prefix}.params.newPolygonSource 必须为 3 元素以上多边形源数组`);
+          } else {
+            const parsed = parseOutlineSource(params.newPolygonSource);
+            if (!parsed || !parsed.bounds
+              || !boundsNear(parsed.bounds, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }, 0.05)) {
+              errors.push(`${prefix}.params.newPolygonSource 几何与 newBounds 不一致`);
+            } else if (isStrictFinite(radius) && Math.abs((parsed.cornerRadius || 0) - radius) > 0.05) {
+              errors.push(`${prefix}.params.newPolygonSource 圆角半径与 params.cornerRadius 不一致`);
+            } else if (isStrictFinite(radius) && radius > 0
+              && common.text(params.newPolygonSource[0]).toUpperCase() !== 'R') {
+              errors.push(`${prefix} 圆角板框的 newPolygonSource 必须为 ['R', leftX, topY, width, height, 0, radius] 形式`);
+            } else if (isStrictFinite(radius) && radius > 0 && parsed.kind !== 'rounded-rect') {
+              errors.push(`${prefix}.params.newPolygonSource 未形成圆角矩形轮廓`);
+            }
+          }
+          if (bounds) {
+            const content = collectBoardContentBoxes(snapshot.pcb || {}, bounds);
+            const outside = content.find((entry) => !boxInsideBox(entry.clipped, nb, 0.05));
+            if (outside) errors.push(`${prefix} 新板框会切到基线内容 ${outside.label}，拒绝收缩`);
+          }
+        }
+      }
+      requireStrictNumber(errors, `${prefix}.params.lineWidth`, params.lineWidth, { positive: true });
+      if (hasOwn(params, 'requestedCornerRadius')) {
+        requireStrictNumber(errors, `${prefix}.params.requestedCornerRadius`, params.requestedCornerRadius, { nonNegative: true });
+      }
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'rebuildPours');
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
+      if (hasOwn(params, 'maxDrcViolations')) {
+        requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+      const pours = Array.isArray(params.pours) ? params.pours : null;
+      if (!pours) {
+        errors.push(`${prefix}.params.pours 必须为数组（可为空数组）`);
+      } else {
+        const snapPours = Array.isArray(snapshot.pcb && snapshot.pcb.pours) ? snapshot.pcb.pours : [];
+        if (pours.length !== snapPours.length) {
+          errors.push(`${prefix}.params.pours 数量(${pours.length})与基线铺铜数量(${snapPours.length})不一致`);
+        }
+        if (pours.length && params.rebuildPours !== true) {
+          errors.push(`${prefix} 存在既有铺铜时 rebuildPours 必须为 true`);
+        }
+        pours.forEach((pour, pi) => {
+          const label = `${prefix}.params.pours[${pi}]`;
+          if (!isPlainObject(pour)) { errors.push(`${label} 必须为对象`); return; }
+          if (!PCB_COPPER_LAYERS.has(pour.layer)) errors.push(`${label}.layer 必须为 1(顶层) 或 2(底层)`);
+          if (typeof pour.net !== 'string') errors.push(`${label}.net 必须为 string`);
+          if (typeof pour.pourName !== 'string' || !pour.pourName.trim() || pour.pourName.length > 64) {
+            errors.push(`${label}.pourName 必须为 1..64 字符 string`);
+          }
+          if (pour.fillMethod !== undefined && !PCB_COPPER_FILL_METHODS.has(pour.fillMethod)) {
+            errors.push(`${label}.fillMethod 必须是 solid/45grid/90grid 之一`);
+          }
+          if (hasOwn(pour, 'priority')) {
+            requireStrictNumber(errors, `${label}.priority`, pour.priority, { nonNegative: true, integer: true });
+          }
+          requireStrictNumber(errors, `${label}.lineWidth`, pour.lineWidth, { positive: true });
+          requireBooleanIfPresent(errors, label, pour, 'preserveSilos');
+          if (pour.polygonSource !== null && pour.polygonSource !== undefined) {
+            if (!Array.isArray(pour.polygonSource) || pour.polygonSource.length < 3) {
+              errors.push(`${label}.polygonSource 必须为 3 元素以上数组或 null`);
+            } else if (baselineSource
+              && !outlineGeometryEquivalent(pour.polygonSource, baselineSource, 0.1)
+              && !boundsNear(parseOutlineSource(pour.polygonSource) && parseOutlineSource(pour.polygonSource).bounds, bounds, 0.1)) {
+              errors.push(`${label}.polygonSource 与板框形状不一致，禁止自动改板框`);
+            }
+          }
+        });
+      }
+      if (newBoundsValid && params.shrink !== undefined && !isPlainObject(params.shrink)) {
+        errors.push(`${prefix}.params.shrink 必须为对象`);
+      }
+    } else if (action.type === 'pcb.add_thermal_vias') {
+      if (params.controlled !== true) errors.push(`${prefix} pcb.add_thermal_vias 必须 controlled=true`);
+      if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框 boardBounds`);
+      const thermalNet = common.text(params.net);
+      if (!thermalNet) {
+        errors.push(`${prefix}.params.net 必须为非空 string`);
+      } else {
+        const netSet = pcbNetNames(snapshot.pcb || {});
+        const netFound = netSet.has(thermalNet)
+          || [...netSet].some((name) => name.toUpperCase() === thermalNet.toUpperCase());
+        if (!netFound) errors.push(`${prefix}.params.net 网络名在基线快照网络集合中不存在: ${thermalNet}`);
+      }
+      const padId = common.text(params.padPrimitiveId);
+      const pad = (snapshot.pcb && Array.isArray(snapshot.pcb.pads) ? snapshot.pcb.pads : [])
+        .find((item) => common.text(item && item.PrimitiveId) === padId) || null;
+      if (!padId) errors.push(`${prefix}.params.padPrimitiveId 必须为非空 string`);
+      else if (!pad) errors.push(`${prefix}.params.padPrimitiveId 不存在于基线焊盘集合: ${padId}`);
+      else if (thermalNet && common.text(pad.Net).toUpperCase() !== thermalNet.toUpperCase()) {
+        errors.push(`${prefix} 目标焊盘网络(${common.text(pad.Net)})与动作 net(${thermalNet})不一致`);
+      }
+      const padBox = pad ? padFrame(pad) : null;
+      if (pad && !padBox) errors.push(`${prefix} 目标散热焊盘几何缺失`);
+      const viaType = hasOwn(params, 'viaType') ? params.viaType : 0;
+      if (!PCB_VIA_TYPES.has(viaType)) errors.push(`${prefix}.params.viaType 必须为 0/1/2`);
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
+      if (hasOwn(params, 'maxDrcViolations')) {
+        requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+      const outlinePlanAction = (Array.isArray(plan.actions) ? plan.actions : [])
+        .find((item) => item && item.type === 'pcb.modify_board_outline'
+          && item.params && isPlainObject(item.params.newBounds)
+          && isStrictFinite(item.params.newBounds.minX));
+      const viaBounds = outlinePlanAction ? outlinePlanAction.params.newBounds : bounds;
+      const vias = Array.isArray(params.vias) ? params.vias : null;
+      if (!vias || vias.length < 1 || vias.length > 12) {
+        errors.push(`${prefix}.params.vias 必须为 1..12 元素数组`);
+      } else {
+        const placed = [];
+        vias.forEach((via, vi) => {
+          const label = `${prefix}.params.vias[${vi}]`;
+          if (!isPlainObject(via)) { errors.push(`${label} 必须为对象`); return; }
+          const numbersOk = ['x', 'y', 'holeDiameter', 'diameter']
+            .map((key) => requireStrictNumber(errors, `${label}.${key}`, via[key], {
+              positive: key === 'holeDiameter' || key === 'diameter'
+            }))
+            .every(Boolean);
+          if (!numbersOk) return;
+          if (via.diameter <= via.holeDiameter) errors.push(`${label} 过孔直径必须大于孔径`);
+          const viaKind = via.viaType === undefined ? viaType : via.viaType;
+          if (!PCB_VIA_TYPES.has(viaKind)) errors.push(`${label}.viaType 必须为 0/1/2`);
+          const frame = pointBox(via.x, via.y, via.diameter / 2);
+          if (viaBounds && !common.rectInside(frame, viaBounds)) errors.push(`${label} 过孔外缘超出目标板框`);
+          if (padBox && !boxInsideBox(frame, padBox, 0.05)) errors.push(`${label} 过孔外缘超出目标散热焊盘`);
+          for (const prev of placed) {
+            const minimum = (prev.diameter + via.diameter) / 2 + 4;
+            if (Math.hypot(prev.x - via.x, prev.y - via.y) < minimum - 0.01) {
+              errors.push(`${label} 与同组过孔间距不足（需边缘间隙≥4mil）`);
+            }
+          }
+          placed.push({ x: via.x, y: via.y, diameter: via.diameter });
+        });
+      }
     }
   }
   return errors;
@@ -7054,6 +8184,21 @@ module.exports = {
   DEFAULT_COPPER_POUR_LAYERS,
   DEFAULT_COPPER_POUR_INSET_MIL,
   COPPER_POUR_ADVICE_SCHEMA,
+  BOARD_FIT_ADVICE_SCHEMA,
+  THERMAL_VIA_ADVICE_SCHEMA,
+  DEFAULT_BOARD_FIT_MARGIN_MIL,
+  DEFAULT_SILK_FIT_MARGIN_MIL,
+  DEFAULT_BOARD_CORNER_RADIUS_MIL,
+  DEFAULT_THERMAL_VIAS_PER_PAD,
+  normalizeBoardFitMode,
+  normalizeThermalViaMode,
+  parseOutlineSource,
+  outlineGeometryEquivalent,
+  extractPourPolygonSource,
+  collectBoardContentBoxes,
+  analyzeBoardFit,
+  buildBoardFitActions,
+  buildThermalViaActions,
   buildPlan,
   validatePlan
 };

@@ -86,6 +86,8 @@ Common fields on every step:
 | `copper-pour-enable` | `explicit-authorization` | `plan.copperPourAdvice.mode=advise` and `ready=true` | Only after user authorization run `command` (`--pcb-copper-pour on ...`). |
 | `routing-optimize-enable` | `explicit-authorization` | `plan.routingBeautify.mode=advise` and `candidateCount>0` | Only after user authorization run `command` (`--pcb-routing-optimize auto`). |
 | `layout-optimize-enable` | `explicit-authorization` | `plan.pcbLayoutAdvice.mode=advise` and `suggestionCount>0` | Only after user authorization use `--pcb-layout-optimize auto|on`, or feed `pcb-layout-suggestion.json` via `--pcb-layout-plan`. |
+| `board-fit-enable` | `explicit-authorization` | `plan.boardFitAdvice.mode=advise` and `ready=true` | Only after user authorization run `command` (`--pcb-board-fit auto`); review `newBounds`, `cornerRadius`, `poursToRebuild` and blockers first. |
+| `thermal-via-enable` | `explicit-authorization` | `plan.thermalViaAdvice.mode=advise` and `ready=true` | Only after user authorization run `command` (`--pcb-thermal-via auto`); review candidate pads, via grid and `--thermal-vias-per-pad`. |
 | `guarded-modify-available` | `suggestion` | `inspect` run with error/warning findings | Only if the user asks to fix, run the guarded modify command. |
 | `execute-guarded-modify` | `rerun` | `preflight` run with `preflight.json.readyForRealExecution=true` | Following user intent, run the guarded modify command; safety gates still apply. |
 
@@ -132,6 +134,8 @@ Guardrails for loops: honor `--silk-moves-per-run`/`--routing-rewrites-per-run`/
 | `--pcb-copper-pour on` | `advise` | **yes** |
 | `--pcb-routing-optimize auto` | `advise` | **yes** |
 | `--pcb-layout-optimize auto\|on` | `advise` | **yes** |
+| `--pcb-board-fit auto` | `advise` | **yes** |
+| `--pcb-thermal-via auto` | `advise` | **yes** |
 | `--pcb-relayout native` | `auto` (提示) | **yes** |
 | `--pcb-layout-plan <file>` / `--sch-layout-plan <file>` | off | **yes** |
 | BOM recommendations (`bom-quote.json`) | advice-only | **yes** to apply anywhere (never auto-edit BOM) |

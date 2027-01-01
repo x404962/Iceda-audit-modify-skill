@@ -3066,53 +3066,16 @@ function auditSnapshot(snapshot, options) {
     }
   }));
 
-  const heatCandidates = [];
-  for (const component of pcb.components || []) {
-    const designator = common.text(component.Designator);
-    if (!/^(U|Q|IC)\d+/i.test(designator)) continue;
-    const footprintText = [
-      component.Footprint && component.Footprint.name,
-      component.Name,
-      componentProperty(component, 'Footprint'),
-      componentProperty(component, 'LCSC Part Name')
-    ].map(common.text).join(' ');
-    const hasThermalHint = /(?:QFN|DFN|SON|ESOP|HTSSOP|THERMAL|EXPOSED|POWERPAD|散热焊盘)/i.test(footprintText);
-    const componentPads = padsOfComponent(pcb, component);
-    const gndPads = componentPads.filter((pad) => /^GND$/i.test(common.text(pad.Net)));
-    if (!gndPads.length) continue;
-    const sorted = gndPads
-      .map((pad) => ({
-        pad,
-        size: padShapeSize(pad),
-        shapeType: common.text(Array.isArray(pad.Pad) ? pad.Pad[0] : '').toUpperCase()
-      }))
-      .sort((a, b) => (b.size.width || 0) * (b.size.height || 0) - (a.size.width || 0) * (a.size.height || 0));
-    const largest = sorted[0];
-    const padArea = largest
-      ? (largest.size.width || 0) * (largest.size.height || 0)
-      : 0;
-    if (
-      !largest
-      || (largest.size.width || 0) < 50
-      || (largest.size.height || 0) < 50
-      || !['RECT', 'RECTANGLE'].includes(largest.shapeType)
-      || (!hasThermalHint && padArea < 6000)
-    ) continue;
-    const center = padCenter(largest.pad);
-    if (!center) continue;
-    const nearbyVias = gndVias.filter((via) => {
-      const x = common.finite(via.X);
-      const y = common.finite(via.Y);
-      return x !== null && y !== null && nearestDistance(center, { x, y }) <= 180;
-    });
-    heatCandidates.push({
-      designator,
-      padNumber: common.text(largest.pad.PadNumber),
-      shapeType: largest.shapeType,
-      padSize: largest.size,
-      nearbyGndVias: nearbyVias.length
-    });
-  }
+  // 2027-01-01：与 plan.buildThermalViaActions 共用 common.collectHeatViaCandidates 统一筛选口径。
+  const heatCandidates = common.collectHeatViaCandidates(pcb).map((item) => ({
+    designator: item.designator,
+    padNumber: item.padNumber,
+    padPrimitiveId: item.padPrimitiveId,
+    padCenter: item.padCenter,
+    shapeType: item.shapeType,
+    padSize: item.padSize,
+    nearbyGndVias: item.nearbyGndVias
+  }));
   const insufficientHeat = heatCandidates.filter((item) => item.nearbyGndVias === 0);
   rules.push(makeRule({
     id: 'pcb_heat_via',
@@ -3132,7 +3095,7 @@ function auditSnapshot(snapshot, options) {
     suggestion: heatCandidates.length === 0
       ? '当前快照未识别到明显的大面积 GND 散热焊盘。'
       : insufficientHeat.length
-      ? '评估在散热焊盘附近增加 GND 过孔，并验证回流与焊接工艺；Skill 不自动添加散热过孔。'
+      ? '评估在散热焊盘内增加 GND 过孔阵列：默认 `--pcb-thermal-via advise` 仅按本规则候选输出布局建议；经用户显式授权可传 `--pcb-thermal-via auto` 由受控动作 `pcb.add_thermal_vias` 生成（执行端逐个建孔+官方 DRC 增量门禁，失败回滚）；孔径/数量与塞孔或开窗焊接工艺仍需工程确认。'
         : '大面积 GND 焊盘附近已有 GND 过孔；仍需结合热仿真或实测温升确认数量。',
     metrics: { candidateCount: heatCandidates.length, insufficientCount: insufficientHeat.length }
   }));

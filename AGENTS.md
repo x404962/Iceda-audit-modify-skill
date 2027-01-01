@@ -19,7 +19,7 @@ This directory is a portable skill for **live inspection, rule audit, and guarde
    - `kind=model-decision`: use the structured evidence inside the step (e.g. `pages[].candidates` for `--title-block-model-convention`, or `layout-manifest.json` → `jlc-eda-live/pcb-layout-plan/v1` → `--pcb-layout-plan`). The script still hard-validates the model's choice.
    - `kind=rerun`: run the provided command unchanged (e.g. next silk-collision iteration on a fresh snapshot).
    - `kind=explicit-authorization`: contains a flag/value that may only be used after the user explicitly requested or authorized that action.
-5. **Explicit authorization required** for: `--pcb-copper-pour on`, `--pcb-routing-optimize auto`, `--pcb-layout-optimize auto|on`, `--pcb-relayout native`, `--pcb-layout-plan <file>`, `--sch-layout-plan <file>`, and `--mode modify` when the user only asked for inspection.
+5. **Explicit authorization required** for: `--pcb-copper-pour on`, `--pcb-routing-optimize auto`, `--pcb-layout-optimize auto|on`, `--pcb-relayout native`, `--pcb-layout-plan <file>`, `--sch-layout-plan <file>`, `--pcb-board-fit auto`, `--pcb-thermal-via auto`, and `--mode modify` when the user only asked for inspection.
 6. **Never**: modify without real-time baseline re-validation and backup; prefill primitive IDs / coordinates / attributes without a live snapshot; change thresholds to fake zero collisions; treat `manual`/`unknown`/`blocked` as pass; edit the BOM automatically from BOM advice; treat legacy static skill results as evidence; claim success without fresh-session readback.
 
 ## Environment

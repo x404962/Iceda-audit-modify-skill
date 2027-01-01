@@ -278,6 +278,19 @@ function __bounds(points) {
 function __polygonPoints(polygon) {
   const source = polygon && Array.isArray(polygon.polygon) ? polygon.polygon : polygon;
   if (!Array.isArray(source) || source.length < 4) return [];
+  // 2027-01-01：圆角矩形源 ['R', leftX, topY, width, height, rotation, radius] 的精确包围盒四角点。
+  if (/^R$/i.test(__text(source[0])) && source.length >= 7) {
+    const left = __finite(source[1]);
+    const top = __finite(source[2]);
+    const width = __finite(source[3]);
+    const height = __finite(source[4]);
+    if ([left, top, width, height].every((v) => v !== null) && width > 0 && height > 0) {
+      return [
+        [left, top - height], [left + width, top - height],
+        [left + width, top], [left, top], [left, top - height]
+      ];
+    }
+  }
   const nums = source.filter((value) => typeof value === 'number' && Number.isFinite(value));
   const points = [];
   for (let i = 0; i + 1 < nums.length; i += 2) points.push([nums[i], nums[i + 1]]);
@@ -294,6 +307,36 @@ function __extractBoardBounds(polylines) {
     }
   }
   return null;
+}
+
+function __polygonSourceOf(polygon) {
+  if (Array.isArray(polygon) && polygon.length >= 3) return polygon.slice();
+  if (polygon && typeof polygon === 'object') {
+    if (Array.isArray(polygon.polygon) && polygon.polygon.length >= 3) return polygon.polygon.slice();
+    if (Array.isArray(polygon.source) && polygon.source.length >= 3) return polygon.source.slice();
+    if (polygon.polygon && typeof polygon.polygon === 'object') {
+      const nested = __polygonSourceOf(polygon.polygon);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function __samePolygonSource(left, right, tolerance) {
+  const a = __polygonSourceOf(left) || (Array.isArray(left) ? left.slice() : null);
+  const b = __polygonSourceOf(right) || (Array.isArray(right) ? right.slice() : null);
+  if (!a || !b || a.length !== b.length) return false;
+  const tol = tolerance === undefined ? 0.05 : tolerance;
+  for (let i = 0; i < a.length; i += 1) {
+    const l = a[i];
+    const r = b[i];
+    if (typeof l === 'number' && typeof r === 'number') {
+      if (Math.abs(l - r) > tol) return false;
+    } else if (__text(l).toUpperCase() !== __text(r).toUpperCase()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function __rectInside(box, outer) {
@@ -2655,6 +2698,84 @@ async function __preflightAction(action) {
     };
   }
 
+  if (action.type === 'pcb.add_thermal_vias') {
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('pcb.add_thermal_vias 仅允许 controlled=true 动作');
+    }
+    const viaSpecs = Array.isArray(p.vias) ? p.vias : [];
+    if (!viaSpecs.length) throw new Error('pcb.add_thermal_vias 缺少 vias');
+    for (const via of viaSpecs) {
+      if (!via || !(via.diameter > via.holeDiameter)) throw new Error('过孔外径必须大于孔径');
+      const frame = __pointBox(via.x, via.y, via.diameter / 2);
+      if (!__rectInside(frame, liveBounds)) throw new Error('待创建散热过孔外缘超出实时板框');
+    }
+    const thermalPadId = __text(p.padPrimitiveId);
+    const basePad = thermalPadId
+      ? (__baseline.pcb && Array.isArray(__baseline.pcb.pads) ? __baseline.pcb.pads : [])
+        .find((row) => __text(row && row.PrimitiveId) === thermalPadId)
+      : null;
+    if (!basePad) throw new Error('基线中不存在目标散热焊盘: ' + thermalPadId);
+    if (__text(basePad.Net) !== __text(p.net)) throw new Error('目标散热焊盘网络已变化: 基线 ' + __text(basePad.Net) + ' / 动作 ' + __text(p.net));
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        target: basePad,
+        viaCount: viaSpecs.length
+      }
+    };
+  }
+
+  if (action.type === 'pcb.modify_board_outline') {
+    if (action.controlled !== true || p.controlled !== true) {
+      throw new Error('pcb.modify_board_outline 仅允许 controlled=true 动作');
+    }
+    const outlineObjects = await __getAll(() => eda.pcb_PrimitivePolyline.getAll(), 3);
+    const outlineStates = (Array.isArray(outlineObjects) ? outlineObjects : []).map((item) => __state(item));
+    const outlines = outlineStates.filter((item) => __finite(item.Layer) === 11);
+    const targetOutline = outlines.find((item) => __text(item.PrimitiveId) === __text(p.outlinePrimitiveId)) || outlines[0] || null;
+    if (!targetOutline) throw new Error('实时 PCB 未找到 Layer11 板框');
+    if (__text(p.outlinePrimitiveId) && __text(targetOutline.PrimitiveId) !== __text(p.outlinePrimitiveId)) {
+      throw new Error('实时 Layer11 板框 PrimitiveId 与计划不一致');
+    }
+    const liveOutlineSource = __polygonSourceOf(targetOutline.Polygon || targetOutline.polygon);
+    if (!liveOutlineSource) throw new Error('实时板框缺少多边形源');
+    if (!__samePolygonSource(liveOutlineSource, p.baselinePolygonSource, 0.1)) {
+      throw new Error('实时板框轮廓已变化，与计划基线不一致');
+    }
+    if (!Array.isArray(p.newPolygonSource) || p.newPolygonSource.length < 3) {
+      throw new Error('计划缺少新板框多边形源');
+    }
+    const pourObjects = await __getAll(() => eda.pcb_PrimitivePour.getAll(), 3);
+    const pourStates = (Array.isArray(pourObjects) ? pourObjects : []).map((item) => __state(item))
+      .filter((row) => __text(row.PrimitiveId));
+    const plannedPours = Array.isArray(p.pours) ? p.pours : [];
+    if (pourStates.length !== plannedPours.length) {
+      throw new Error('实时铺铜数量与计划基线不一致: 实时 ' + pourStates.length + ' / 计划 ' + plannedPours.length);
+    }
+    for (const planned of plannedPours) {
+      if (!planned.primitiveId) continue;
+      const livePour = pourStates.find((row) => __text(row.PrimitiveId) === __text(planned.primitiveId));
+      if (!livePour) throw new Error('实时铺铜缺失: ' + planned.primitiveId);
+      if (__text(livePour.Net) !== __text(planned.net) || __finite(livePour.Layer) !== __finite(planned.layer)) {
+        throw new Error('实时铺铜参数已变化: ' + planned.primitiveId);
+      }
+    }
+    return {
+      ok: true,
+      evidence: {
+        liveProjectId: __liveProjectId,
+        pcbUuid: __pcbInfo.uuid,
+        boardBounds: liveBounds,
+        outlinePrimitiveId: targetOutline.PrimitiveId,
+        outlineSource: liveOutlineSource,
+        pourCount: pourStates.length
+      }
+    };
+  }
+
   if (action.type === 'pcb.modify_attribute') {
     const targetId = __text(p.primitiveId);
     if (!targetId) throw new Error('pcb.modify_attribute 缺少 primitiveId');
@@ -3941,6 +4062,302 @@ async function __executeAction(action, precheck) {
       }
       result.warnings = pourWarnings;
       result.readbackValid = true;
+    } else if (action.type === 'pcb.add_thermal_vias') {
+      // 2027-01-01：散热焊盘过孔阵列（逐个建 GND 过孔→官方 DRC 增量门禁→失败删除新建过孔并复检回滚）。
+      await __openDocument(__pcbInfo.uuid);
+      const viaSpecs = Array.isArray(p.vias) ? p.vias : [];
+      if (!viaSpecs.length) throw new Error('pcb.add_thermal_vias 缺少 vias');
+      const liveBoundsNow = await __liveBoardBounds();
+      if (!liveBoundsNow) throw new Error('实时 PCB 缺少有效板框');
+      for (const via of viaSpecs) {
+        if (!(via.diameter > via.holeDiameter)) throw new Error('过孔外径必须大于孔径');
+        const frame = __pointBox(via.x, via.y, via.diameter / 2);
+        if (!__rectInside(frame, liveBoundsNow)) throw new Error('待创建散热过孔外缘超出实时板框');
+      }
+      let baselineDrc = null;
+      try { baselineDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (baselineError) { baselineDrc = null; }
+      const baselineDrcTotal = baselineDrc && __finite(baselineDrc.totalCount) !== null ? __finite(baselineDrc.totalCount) : null;
+      const createdViaIds = [];
+      let viaDrc = null;
+      let gateFailure = null;
+      try {
+        for (const via of viaSpecs) {
+          const viaType = via.viaType === undefined
+            ? (__finite(p.viaType) !== null ? __finite(p.viaType) : 0)
+            : via.viaType;
+          const object = await eda.pcb_PrimitiveVia.create(
+            __text(p.net), via.x, via.y, via.holeDiameter, via.diameter, viaType,
+            null, null, false
+          );
+          if (!object) throw new Error('PCB_PrimitiveVia.create 返回空值');
+          const id = __text(object.getState_PrimitiveId ? object.getState_PrimitiveId() : __state(object).PrimitiveId);
+          if (!id) throw new Error('PCB_PrimitiveVia.create 未返回 PrimitiveId');
+          createdViaIds.push(id);
+          await __sleep(120);
+        }
+        await __sleep(600);
+        viaDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        const viaDrcTotal = viaDrc && __finite(viaDrc.totalCount) !== null ? __finite(viaDrc.totalCount) : null;
+        const viaDrcFailed = viaDrc && __text(viaDrc.state) === 'failed';
+        const newViolations = __drcNewViolations(baselineDrc, viaDrc);
+        const maxViolations = __finite(p.maxDrcViolations) || 0;
+        if (p.drcGate !== false && (!viaDrc || viaDrcFailed || viaDrcTotal === null
+          || viaDrcTotal > maxViolations || newViolations.length > 0)) {
+          throw new Error('散热过孔后 DRC 门禁失败：新增违规 ' + newViolations.length + ' 个，当前总数 '
+            + (viaDrcTotal === null ? '未取得' : viaDrcTotal)
+            + (newViolations.length ? '（' + newViolations.slice(0, 3).join(' / ') + '）' : ''));
+        }
+      } catch (gateError) {
+        gateFailure = gateError;
+      }
+      if (gateFailure) {
+        for (const id of createdViaIds) {
+          try { await eda.pcb_PrimitiveVia.delete([id]); } catch (deleteError) { /* 尽力删除 */ }
+        }
+        await __sleep(600);
+        let postDrc = null;
+        try { postDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (postError) { postDrc = null; }
+        const postTotal = postDrc && __finite(postDrc.totalCount) !== null ? __finite(postDrc.totalCount) : null;
+        const postNew = __drcNewViolations(baselineDrc, postDrc);
+        const restoredClean = Boolean(postDrc) && __text(postDrc.state) !== 'failed'
+          && postNew.length === 0
+          && (baselineDrc !== null
+            ? (postTotal === null || baselineDrcTotal === null || postTotal <= baselineDrcTotal)
+            : (postTotal !== null && postTotal === 0));
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.rolledBack = true;
+        result.returnValue = {
+          net: __text(p.net),
+          padPrimitiveId: __text(p.padPrimitiveId),
+          createdIds: [],
+          rolledBack: true,
+          deletedViaIds: createdViaIds,
+          baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+          gateDrc: viaDrc ? {
+            state: __text(viaDrc.state), totalCount: __finite(viaDrc.totalCount),
+            newViolationCount: __drcNewViolations(baselineDrc, viaDrc).length,
+            violations: __drcViolationBrief(viaDrc)
+          } : null,
+          postRestoreDrc: postDrc ? {
+            state: __text(postDrc.state), totalCount: postTotal,
+            newViolationCount: postNew.length, violations: __drcViolationBrief(postDrc)
+          } : null
+        };
+        result.after = { rolledBack: true, postRestoreDrc: result.returnValue.postRestoreDrc };
+        if (restoredClean) {
+          result.isolatedFailure = true;
+          result.readbackValid = true;
+          result.warnings = [__errorText(gateFailure) + '；已删除新建散热过孔并复检 DRC 回到基线，工程保持无该过孔状态。'];
+          result.elapsedMs = Date.now() - started;
+          return result;
+        }
+        result.readbackValid = false;
+        throw new Error(__errorText(gateFailure) + '；删除新建散热过孔后复检仍有 DRC: '
+          + JSON.stringify(result.returnValue.postRestoreDrc) + '。请使用本轮开始时的工程备份恢复。');
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = {
+        net: __text(p.net),
+        padPrimitiveId: __text(p.padPrimitiveId),
+        createdIds: createdViaIds,
+        createdCount: createdViaIds.length,
+        baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+        drc: viaDrc ? {
+          state: __text(viaDrc.state), totalCount: __finite(viaDrc.totalCount),
+          newViolationCount: __drcNewViolations(baselineDrc, viaDrc).length,
+          violations: __drcViolationBrief(viaDrc)
+        } : null
+      };
+      result.after = result.returnValue;
+      result.readbackValid = true;
+    } else if (action.type === 'pcb.modify_board_outline') {
+      // 2027-01-01：保留布局的板框适配事务：
+      // 记录既有铺铜 → 删旧铺铜/旧板框 → 建新板框（R 圆角/矩形）→ 按新轮廓重建既有铺铜 →
+      // 官方 DRC=0 硬门禁；失败则删新建铺铜/新板框、恢复旧板框并按旧轮廓重建旧铺铜后复检 DRC。
+      await __openDocument(__pcbInfo.uuid);
+      const outlineObjects = await __getAll(() => eda.pcb_PrimitivePolyline.getAll(), 3);
+      const outlineStates = (Array.isArray(outlineObjects) ? outlineObjects : []).map((item) => __state(item));
+      const liveOutline = outlineStates.find((item) => __finite(item.Layer) === 11
+        && __text(item.PrimitiveId) === __text(p.outlinePrimitiveId))
+        || outlineStates.find((item) => __finite(item.Layer) === 11);
+      if (!liveOutline) throw new Error('实时 PCB 未找到 Layer11 板框');
+      const oldOutlineId = __text(liveOutline.PrimitiveId);
+      const oldOutlineSource = __polygonSourceOf(liveOutline.Polygon || liveOutline.polygon);
+      if (!oldOutlineSource) throw new Error('实时板框缺少多边形源');
+      const oldLineWidth = __finite(liveOutline.LineWidth) !== null
+        ? __finite(liveOutline.LineWidth)
+        : (__finite(p.lineWidth) || 10);
+      if (!Array.isArray(p.newPolygonSource) || p.newPolygonSource.length < 3) {
+        throw new Error('计划缺少新板框多边形源');
+      }
+      const pourObjects = await __getAll(() => eda.pcb_PrimitivePour.getAll(), 3);
+      const oldPours = (Array.isArray(pourObjects) ? pourObjects : []).map((item) => {
+        const st = __state(item);
+        return {
+          primitiveId: __text(st.PrimitiveId),
+          net: __text(st.Net),
+          layer: __finite(st.Layer),
+          polygonSource: __polygonSourceOf(st.ComplexPolygon || st.Polygon || st.polygon),
+          fillMethod: __text(st.PourFillMethod || st.FillMethod) || 'solid',
+          preserveSilos: st.PreserveSilos === true,
+          pourName: __text(st.PourName),
+          priority: __finite(st.PourPriority) !== null ? __finite(st.PourPriority) : 1,
+          lineWidth: __finite(st.LineWidth) !== null && __finite(st.LineWidth) >= 1 ? __finite(st.LineWidth) : 10
+        };
+      }).filter((row) => row.primitiveId);
+      if (oldPours.length !== (Array.isArray(p.pours) ? p.pours.length : 0)) {
+        throw new Error('实时铺铜数量与计划基线不一致: 实时 ' + oldPours.length + ' / 计划 ' + (Array.isArray(p.pours) ? p.pours.length : 0));
+      }
+      const buildPourFromSource = async (spec, source) => {
+        const poly = eda.pcb_MathPolygon.createPolygon(source);
+        if (!poly) throw new Error('pcb_MathPolygon.createPolygon 返回空值');
+        const created = await eda.pcb_PrimitivePour.create(
+          spec.net, spec.layer, poly, spec.fillMethod || 'solid',
+          spec.preserveSilos === true, spec.pourName, spec.priority, spec.lineWidth, false
+        );
+        if (!created) throw new Error('PCB_PrimitivePour.create 返回空值');
+        const id = __text(created.getState_PrimitiveId ? created.getState_PrimitiveId() : __state(created).PrimitiveId);
+        if (!id) throw new Error('PCB_PrimitivePour.create 未返回 PrimitiveId');
+        try { await created.rebuildCopperRegion(); } catch (rebuildError) { /* 成品重建失败由 DRC 门禁判定 */ }
+        await __sleep(300);
+        return id;
+      };
+      let baselineDrc = null;
+      try { baselineDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (baselineError) { baselineDrc = null; }
+      const baselineDrcTotal = baselineDrc && __finite(baselineDrc.totalCount) !== null ? __finite(baselineDrc.totalCount) : null;
+      let oldPoursDeleted = false;
+      let oldOutlineDeleted = false;
+      let newOutlineId = null;
+      const createdPourIds = [];
+      let outlineDrc = null;
+      let outlineFailure = null;
+      try {
+        if (oldPours.length) {
+          const delPoursResult = await eda.pcb_PrimitivePour.delete(oldPours.map((row) => row.primitiveId));
+          oldPoursDeleted = true;
+          await __sleep(500);
+        }
+        await eda.pcb_PrimitivePolyline.delete([oldOutlineId]);
+        oldOutlineDeleted = true;
+        await __sleep(500);
+        const newPolygon = eda.pcb_MathPolygon.createPolygon(p.newPolygonSource);
+        if (!newPolygon) throw new Error('新板框 pcb_MathPolygon.createPolygon 返回空值');
+        const createdOutline = await eda.pcb_PrimitivePolyline.create('', 11, newPolygon, __finite(p.lineWidth) || oldLineWidth, false);
+        if (!createdOutline) throw new Error('PCB_PrimitivePolyline.create 返回空值');
+        newOutlineId = __text(createdOutline.getState_PrimitiveId ? createdOutline.getState_PrimitiveId() : __state(createdOutline).PrimitiveId);
+        if (!newOutlineId) throw new Error('新板框未返回 PrimitiveId');
+        await __sleep(600);
+        for (const spec of oldPours) {
+          const id = await buildPourFromSource(spec, p.newPolygonSource);
+          createdPourIds.push(id);
+        }
+        await __sleep(800);
+        outlineDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        const outlineDrcTotal = outlineDrc && __finite(outlineDrc.totalCount) !== null ? __finite(outlineDrc.totalCount) : null;
+        const outlineDrcFailed = outlineDrc && __text(outlineDrc.state) === 'failed';
+        const maxViolations = __finite(p.maxDrcViolations) || 0;
+        if (p.drcGate !== false && (!outlineDrc || outlineDrcFailed || outlineDrcTotal === null || outlineDrcTotal > maxViolations)) {
+          const brief = __drcViolationBrief(outlineDrc).slice(0, 4)
+            .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '')
+              + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))
+            .join('；');
+          throw new Error('板框/铺铜修改后 DRC 门禁失败（当前违规 ' + (outlineDrcTotal === null ? '未取得' : outlineDrcTotal) + '：' + brief + '）');
+        }
+      } catch (gateError) {
+        outlineFailure = gateError;
+      }
+      if (outlineFailure) {
+        for (const id of createdPourIds) {
+          try { await eda.pcb_PrimitivePour.delete([id]); } catch (deleteError) { /* 尽力删除 */ }
+        }
+        if (createdPourIds.length) await __sleep(500);
+        if (newOutlineId) {
+          try { await eda.pcb_PrimitivePolyline.delete([newOutlineId]); } catch (deleteError) { /* 尽力删除 */ }
+          await __sleep(400);
+        }
+        let restoredOutlineId = null;
+        if (oldOutlineDeleted) {
+          try {
+            const oldPoly = eda.pcb_MathPolygon.createPolygon(oldOutlineSource);
+            const restored = await eda.pcb_PrimitivePolyline.create('', 11, oldPoly, oldLineWidth, false);
+            restoredOutlineId = restored
+              ? __text(restored.getState_PrimitiveId ? restored.getState_PrimitiveId() : __state(restored).PrimitiveId)
+              : null;
+          } catch (restoreOutlineError) { restoredOutlineId = null; }
+          await __sleep(500);
+        }
+        const restoredPours = [];
+        if (oldPoursDeleted) {
+          for (const spec of oldPours) {
+            try {
+              const id = await buildPourFromSource(spec, spec.polygonSource || p.baselinePolygonSource);
+              restoredPours.push({ primitiveId: id, net: spec.net, layer: spec.layer, pourName: spec.pourName });
+            } catch (restorePourError) { /* 复检 DRC 判定 */ }
+          }
+          await __sleep(800);
+        }
+        let postDrc = null;
+        try { postDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (postError) { postDrc = null; }
+        const postTotal = postDrc && __finite(postDrc.totalCount) !== null ? __finite(postDrc.totalCount) : null;
+        const outlineRestored = !oldOutlineDeleted || Boolean(restoredOutlineId);
+        const poursRestored = !oldPoursDeleted || restoredPours.length === oldPours.length;
+        const restoredClean = Boolean(postDrc) && __text(postDrc.state) !== 'failed'
+          && postTotal !== null && postTotal === 0 && outlineRestored && poursRestored;
+        result.mutated = true;
+        result.modifiedScopes = ['pcb'];
+        result.rolledBack = true;
+        result.returnValue = {
+          outlinePrimitiveId: newOutlineId,
+          previousOutlineId: oldOutlineId,
+          rolledBack: true,
+          restoredOutlineId: restoredOutlineId || oldOutlineId,
+          restoredPours,
+          baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+          gateDrc: outlineDrc ? {
+            state: __text(outlineDrc.state), totalCount: __finite(outlineDrc.totalCount),
+            violations: __drcViolationBrief(outlineDrc)
+          } : null,
+          postRestoreDrc: postDrc ? {
+            state: __text(postDrc.state), totalCount: postTotal,
+            violations: __drcViolationBrief(postDrc)
+          } : null
+        };
+        result.after = { rolledBack: true, restoredOutlineId: restoredOutlineId || oldOutlineId, restoredPours, postRestoreDrc: result.returnValue.postRestoreDrc };
+        if (restoredClean) {
+          result.isolatedFailure = true;
+          result.readbackValid = true;
+          result.warnings = [__errorText(outlineFailure) + '；已恢复旧板框并按旧轮廓重建旧铺铜，复检 DRC=0，工程保持基线板框与铺铜状态。'];
+          result.elapsedMs = Date.now() - started;
+          return result;
+        }
+        result.readbackValid = false;
+        throw new Error(__errorText(outlineFailure) + '；恢复旧板框/旧铺铜后复检仍有 DRC: '
+          + JSON.stringify(result.returnValue.postRestoreDrc) + '。请使用本轮开始时的工程备份恢复。');
+      }
+      result.mutated = true;
+      result.modifiedScopes = ['pcb'];
+      result.returnValue = {
+        outlinePrimitiveId: newOutlineId,
+        previousOutlineId: oldOutlineId,
+        newBounds: p.newBounds || null,
+        cornerRadius: __finite(p.cornerRadius),
+        newPolygonSource: p.newPolygonSource,
+        pours: createdPourIds.map((id, index) => ({
+          primitiveId: id,
+          net: oldPours[index].net,
+          layer: oldPours[index].layer,
+          pourName: oldPours[index].pourName
+        })),
+        baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
+        drc: outlineDrc ? {
+          state: __text(outlineDrc.state), totalCount: __finite(outlineDrc.totalCount),
+          violations: __drcViolationBrief(outlineDrc)
+        } : null
+      };
+      result.after = result.returnValue;
+      result.readbackValid = true;
     } else if (action.type === 'sch.remove_rectangle') {
       const page = __findSchematicPage(p);
       if (!page) throw new Error('实时工程中不存在目标原理图页面');
@@ -4864,9 +5281,18 @@ function applyPlan(options) {
     const routingBeautifyCount = Array.isArray(plan.actions)
       ? plan.actions.filter((a) => a && a.type === 'pcb.beautify_routing').length
       : 0;
+    // 每个板框适配动作含删旧铺铜/板框+建新板框+重建铺铜+DRC 门禁（失败还有回滚重建），按 600s/个追加；
+    // 每个散热过孔动作含建过孔+DRC 门禁（失败回滚删除+复检），按 180s/个追加。
+    const boardOutlineCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && a.type === 'pcb.modify_board_outline').length
+      : 0;
+    const thermalViaCount = Array.isArray(plan.actions)
+      ? plan.actions.filter((a) => a && a.type === 'pcb.add_thermal_vias').length
+      : 0;
     const adaptiveTimeout = Math.min(
       1800000,
-      360000 + heavyMoveCount * 240000 + relayoutCount * 900000 + copperPourCount * 300000 + routingBeautifyCount * 120000
+      360000 + heavyMoveCount * 240000 + relayoutCount * 900000 + copperPourCount * 300000
+      + routingBeautifyCount * 120000 + boardOutlineCount * 600000 + thermalViaCount * 180000
     );
     jlc.withProjectSession(o.cliInfo, o.projectInfo, (context) => {
       sessionContext = context;

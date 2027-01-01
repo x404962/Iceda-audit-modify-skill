@@ -2212,6 +2212,225 @@ test('路由感知布局：非固定器件网格平移缩短 HPWL，固定连接
   assert.ok(routed.skipped.some((s) => s.evidence && s.evidence.kind === 'routing-beautify-deferred-reroute') || routed.routingBeautify.suppressedByReroute === true);
 });
 
+test('板框适配与散热过孔：保留布局收缩+圆角+铺铜重建动作通过 validatePlan；散热焊盘生成 GND 过孔阵列并受校验保护', () => {
+  const planLib = require('../scripts/plan.js');
+  const fs = require('fs');
+  const path = require('path');
+  const pcb = {
+    boardBounds: { minX: 0, minY: 0, maxX: 1000, maxY: 600, width: 1000, height: 600 },
+    polylines: [{
+      PrimitiveId: 'outline-1',
+      Layer: 11,
+      LineWidth: 10,
+      Polygon: { polygon: [0, 0, 'L', 0, 600, 1000, 600, 1000, 0, 0, 0] }
+    }],
+    components: [
+      { PrimitiveId: 'compU3', Designator: 'U3', X: 500, Y: 300, Name: 'TP4056', Footprint: { name: 'ESOP-8_L4.9-W3.9-P1.27-LS6.0-BL-EP' }, Pads: [{ primitiveId: 'e9', net: 'GND', padNumber: '9' }] }
+    ],
+    componentPins: {
+      compU3: [{ ParentComponentPrimitiveId: 'compU3', PrimitiveId: 'compU3e9' }]
+    },
+    pads: [
+      { PrimitiveId: 'padA', Designator: 'R1', PadNumber: '1', Net: 'SIG', Layer: 1, X: 90, Y: 110, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'padB', Designator: 'R2', PadNumber: '1', Net: 'SIG', Layer: 1, X: 900, Y: 500, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'compU3e9', Designator: 'U3', PadNumber: '9', Net: 'GND', Layer: 1, X: 500, Y: 300, Pad: ['RECT', 120, 90], Rotation: 0 }
+    ],
+    vias: [],
+    lines: [],
+    pours: [{
+      PrimitiveId: 'pour-1', Net: 'GND', Layer: 1, PourName: 'JLC-LIVE-GND-L1', PourFillMethod: 'solid',
+      PreserveSilos: false, PourPriority: 1, LineWidth: 0.2,
+      ComplexPolygon: { polygon: [0, 0, 'L', 0, 600, 1000, 600, 1000, 0, 0, 0] }
+    }]
+  };
+  const audit = {
+    schema: 'jlc-eda-live/audit/1',
+    rules: [
+      { id: 'pcb_drc', status: 'pass', metrics: { officialDrcViolationCount: 0, totalCount: 0 } },
+      { id: 'pcb_heat_via', status: 'warning', metrics: { candidateCount: 1, insufficientCount: 1 } }
+    ]
+  };
+  const snapshot = { schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-outline-test' } }, schematic: {}, pcb };
+
+  // 默认 advise：只输出建议，不产生动作
+  const advise = planLib.buildBoardFitActions({ snapshot, pcb, audit, boardFitMode: 'advise' });
+  assert.strictEqual(advise.actions.length, 0, '板框适配默认 advise 不得生成动作');
+  assert.strictEqual(advise.advice.mode, 'advise');
+  assert.ok(advise.advice.actionRequired === true && advise.advice.shrink.total === 160, '应识别外缘留白收缩 160mil: ' + JSON.stringify(advise.advice.shrink));
+
+  // auto：收缩边界 = 内容包围盒 + 安全边距，圆角受安全间距约束
+  const built = planLib.buildBoardFitActions({ snapshot, pcb, audit, boardFitMode: 'auto', boardFitMarginMil: 50, boardCornerRadius: 100 });
+  assert.strictEqual(built.actions.length, 1, 'auto 应生成 1 个板框动作');
+  const outline = built.actions[0];
+  assert.strictEqual(outline.type, 'pcb.modify_board_outline');
+  assert.deepStrictEqual(outline.params.newBounds, { minX: 30, minY: 50, maxX: 960, maxY: 560, width: 930, height: 510 });
+  assert.ok(outline.params.cornerRadius > 0 && outline.params.cornerRadius <= 100, '圆角应大于 0 且不超过请求值');
+  assert.deepStrictEqual(outline.params.newPolygonSource.slice(0, 6), ['R', 30, 560, 930, 510, 0]);
+  assert.strictEqual(outline.params.pours.length, 1, '既有铺铜记录必须随动作携带以按新轮廓重建');
+  assert.strictEqual(outline.params.pours[0].pourName, 'JLC-LIVE-GND-L1');
+  assert.deepStrictEqual(outline.params.pours[0].polygonSource, [0, 0, 'L', 0, 600, 1000, 600, 1000, 0, 0, 0]);
+  assert.strictEqual(outline.params.pours[0].lineWidth, 10, '铺铜状态 LineWidth<1 时重建应回退 10mil');
+  outline.id = 'ACT-001';
+
+  // 散热过孔：默认 advise；auto 生成焊盘内 2×2 GND 过孔阵列
+  const thermalAdvise = planLib.buildThermalViaActions({ snapshot, pcb, audit, thermalViaMode: 'advise' });
+  assert.strictEqual(thermalAdvise.actions.length, 0, '散热过孔默认 advise 不得生成动作');
+  assert.ok(thermalAdvise.advice.ready === true && thermalAdvise.advice.candidates[0].designator === 'U3');
+  const thermal = planLib.buildThermalViaActions({ snapshot, pcb, audit, thermalViaMode: 'auto', thermalViasPerPad: 4 });
+  assert.strictEqual(thermal.actions.length, 1, 'auto 应为 U3 焊盘生成 1 个散热过孔动作');
+  const viaAction = thermal.actions[0];
+  assert.strictEqual(viaAction.type, 'pcb.add_thermal_vias');
+  assert.strictEqual(viaAction.params.vias.length, 4, '默认最多 4 孔应为 2×2 阵列');
+  assert.strictEqual(viaAction.params.net, 'GND');
+  for (const via of viaAction.params.vias) {
+    assert.ok(via.diameter > via.holeDiameter && via.holeDiameter === 12 && via.diameter === 24, '过孔几何应沿用工程常见 12/24mil');
+    assert.ok(via.x - via.diameter / 2 >= 440 + 4 && via.x + via.diameter / 2 <= 560 - 4, '过孔外缘必须在焊盘内并保持边距');
+    assert.ok(via.y - via.diameter / 2 >= 255 + 4 && via.y + via.diameter / 2 <= 345 - 4, '过孔外缘必须在焊盘内并保持边距');
+  }
+  viaAction.id = 'ACT-002';
+
+  // validatePlan：合法计划通过；越界/非板框铺铜/坏过孔被拒绝
+  const plan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-outline-test' }, actions: [outline, viaAction] };
+  assert.deepStrictEqual(planLib.validatePlan(plan, snapshot), [], '合法板框+散热过孔动作应通过 validatePlan');
+
+  const badExpand = JSON.parse(JSON.stringify(plan));
+  badExpand.actions[0].params.newBounds = { minX: -10, minY: 0, maxX: 1000, maxY: 600, width: 1010, height: 600 };
+  badExpand.actions[0].params.newPolygonSource = ['R', -10, 600, 1010, 600, 0, outline.params.cornerRadius];
+  assert.ok(planLib.validatePlan(badExpand, snapshot).some((e) => /不得超出原板框/.test(e)), '放大板框必须被拒绝');
+  const badSource = JSON.parse(JSON.stringify(plan));
+  badSource.actions[0].params.newPolygonSource = [0, 0, 'L', 0, 600, 1000, 600, 1000, 0, 0, 0];
+  assert.ok(planLib.validatePlan(badSource, snapshot).some((e) => /newPolygonSource/.test(e)), '新多边形与 newBounds 不一致必须被拒绝');
+  const badPour = JSON.parse(JSON.stringify(plan));
+  badPour.actions[0].params.pours[0].polygonSource = ['R', 100, 500, 200, 200, 0, 20];
+  assert.ok(planLib.validatePlan(badPour, snapshot).some((e) => /铺铜|polygonSource/.test(e)), '非板框形状的自定义铺铜必须拒绝自动改板框');
+  const badVia = JSON.parse(JSON.stringify(plan));
+  badVia.actions[1].params.vias[0].x = 442;
+  assert.ok(planLib.validatePlan(badVia, snapshot).some((e) => /超出目标散热焊盘/.test(e)), '过孔外缘超出焊盘必须被拒绝');
+  const badViaNet = JSON.parse(JSON.stringify(plan));
+  badViaNet.actions[1].params.net = 'VBUS';
+  assert.ok(planLib.validatePlan(badViaNet, snapshot).some((e) => /网络/.test(e)), '网络不匹配必须被拒绝');
+
+  // 同计划存在几何修改动作时板框修改应顺延；DRC 未通过时阻断
+  const deferred = planLib.buildBoardFitActions({ snapshot, pcb, audit, boardFitMode: 'auto', deferredByOtherActions: true, deferredActionTypes: ['pcb.move_component'] });
+  assert.strictEqual(deferred.actions.length, 0, '存在其他几何动作时板框修改应顺延');
+  assert.ok(deferred.advice.deferred === true);
+  const badDrcAudit = { rules: [{ id: 'pcb_drc', status: 'error', metrics: { totalCount: 2 } }] };
+  const blocked = planLib.buildBoardFitActions({ snapshot, pcb, audit: badDrcAudit, boardFitMode: 'auto' });
+  assert.strictEqual(blocked.actions.length, 0, '基线 DRC 非 0 时不得改板框');
+  assert.ok(blocked.advice.blockers.some((b) => /DRC/.test(b)));
+
+  // 已为圆角且无需收缩时幂等：R 源解析 bounds 正确
+  const roundedPcb = JSON.parse(JSON.stringify(pcb));
+  roundedPcb.polylines[0].Polygon.polygon = outline.params.newPolygonSource;
+  roundedPcb.boardBounds = { minX: 30, minY: 50, maxX: 960, maxY: 560, width: 930, height: 510 };
+  const roundedParsed = planLib.parseOutlineSource(outline.params.newPolygonSource);
+  assert.strictEqual(roundedParsed.kind, 'rounded-rect');
+  assert.strictEqual(roundedParsed.cornerRadius, outline.params.cornerRadius);
+  assert.ok(Math.abs(roundedParsed.bounds.maxY - 560) < 1e-6 && Math.abs(roundedParsed.bounds.minY - 50) < 1e-6, 'R 源 bounds 必须按 top=maxY 解析');
+  const repeat = planLib.buildBoardFitActions({ snapshot: { schema: snapshot.schema, meta: snapshot.meta, schematic: {}, pcb: roundedPcb }, pcb: roundedPcb, audit, boardFitMode: 'auto', boardFitMarginMil: 50, boardCornerRadius: outline.params.cornerRadius });
+  assert.strictEqual(repeat.actions.length, 0, '板框已达标时不应重复生成动作: ' + JSON.stringify(repeat.advice && repeat.advice.shrink));
+
+  // 源码守卫：执行端事务/回滚、回读分发、报告章节、CLI 标志与环境变量
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(applySrc.includes("action.type === 'pcb.modify_board_outline'") && applySrc.includes('pcb_PrimitivePolyline.create'), '执行端必须包含板框重建分支');
+  assert.ok(applySrc.includes('rebuildCopperRegion') && applySrc.includes('恢复旧板框'), '执行端必须按新轮廓重建铺铜并支持恢复旧板框');
+  assert.ok(applySrc.includes("action.type === 'pcb.add_thermal_vias'") && applySrc.includes('pcb_PrimitiveVia.create'), '执行端必须包含散热过孔分支');
+  assert.ok(runSrc.includes('function readbackPcbBoardOutline') && runSrc.includes('function readbackPcbThermalVias'), 'run.js 必须有板框与散热过孔回读器');
+  assert.ok(runSrc.includes("action.type === 'pcb.modify_board_outline'") && runSrc.includes("action.type === 'pcb.add_thermal_vias'"), 'readback 必须分派新动作');
+  assert.ok(/pcb-board-fit/.test(runSrc) && /pcb-thermal-via/.test(runSrc) && /JLC_PCB_BOARD_FIT/.test(runSrc) && /JLC_PCB_THERMAL_VIA/.test(runSrc), 'run.js 必须提供新 flags 与环境变量');
+  assert.ok(/boardFitMode:\s*'advise'/.test(runSrc) && /thermalViaMode:\s*'advise'/.test(runSrc), 'run.js 初始状态默认必须为 advise');
+  assert.ok(reportSrc.includes('renderBoardFitAndThermalSection') && reportSrc.includes('板框空间利用、圆角轮廓与散热过孔'), '报告必须输出板框适配与散热过孔章节');
+  assert.strictEqual(planLib.normalizeBoardFitMode(), 'advise');
+  assert.strictEqual(planLib.normalizeBoardFitMode('auto'), 'auto');
+  assert.strictEqual(planLib.normalizeThermalViaMode('on'), 'auto');
+  assert.strictEqual(planLib.normalizeThermalViaMode('off'), 'off');
+});
+
+test('复核要点 N1/N2/N3：报告状态映射、默认优先级、旋转焊盘阻断、ARC/R 旋转解析与共用候选口径', () => {
+  const planLib = require('../scripts/plan.js');
+  const common = require('../scripts/common.js');
+  const fs = require('fs');
+  const path = require('path');
+
+  // N3e：铺铜缺少 PourPriority/Priority 时默认优先级应与执行端/快照一致为 1
+  const pcbNoPriority = {
+    boardBounds: { minX: 0, minY: 0, maxX: 400, maxY: 300, width: 400, height: 300 },
+    polylines: [{ PrimitiveId: 'o1', Layer: 11, LineWidth: 10, Polygon: { polygon: [0, 0, 'L', 0, 300, 400, 300, 400, 0, 0, 0] } }],
+    components: [], componentPins: {}, vias: [], lines: [],
+    pads: [{ PrimitiveId: 'pA', Designator: 'R9', PadNumber: '1', Net: 'SIG', Layer: 1, X: 200, Y: 150, Pad: ['RECT', 20, 20], Rotation: 0 }],
+    pours: [{ PrimitiveId: 'p1', Net: 'GND', Layer: 1, PourName: 'POUR-A', ComplexPolygon: { polygon: [0, 0, 'L', 0, 300, 400, 300, 400, 0, 0, 0] } }]
+  };
+  const auditPass = { rules: [{ id: 'pcb_drc', status: 'pass', metrics: { officialDrcViolationCount: 0, totalCount: 0 } }] };
+  const built = planLib.buildBoardFitActions({ snapshot: { pcb: pcbNoPriority }, pcb: pcbNoPriority, audit: auditPass, boardFitMode: 'auto' });
+  assert.strictEqual(built.actions[0].params.pours[0].priority, 1, '缺省 PourPriority 应回退为 1');
+  assert.strictEqual(built.actions[0].params.pours[0].lineWidth, 10, '缺省 LineWidth 应回退为 10');
+
+  // N3d：非 0/90/180/270 旋转的焊盘不得生成散热过孔动作，且给出 blocked 证据
+  const rotatedPadPcb = {
+    boardBounds: { minX: 0, minY: 0, maxX: 400, maxY: 300, width: 400, height: 300 },
+    components: [{ PrimitiveId: 'compU3', Designator: 'U3', Name: 'TP4056', Footprint: { name: 'ESOP-8' }, Pads: [{ primitiveId: 'e9', net: 'GND', padNumber: '9' }] }],
+    componentPins: { compU3: [{ ParentComponentPrimitiveId: 'compU3', PrimitiveId: 'compU3e9' }] },
+    pads: [{ PrimitiveId: 'compU3e9', Designator: 'U3', PadNumber: '9', Net: 'GND', Layer: 1, X: 200, Y: 150, Pad: ['RECT', 120, 90], Rotation: 45 }],
+    vias: [], lines: [], pours: []
+  };
+  const rotatedAudit = { rules: [{ id: 'pcb_drc', status: 'pass', metrics: { officialDrcViolationCount: 0, totalCount: 0 } }] };
+  const rotatedThermal = planLib.buildThermalViaActions({ snapshot: { pcb: rotatedPadPcb }, pcb: rotatedPadPcb, audit: rotatedAudit, thermalViaMode: 'auto' });
+  assert.strictEqual(rotatedThermal.actions.length, 0, '45° 旋转焊盘不得自动生成散热过孔');
+  assert.ok(rotatedThermal.advice.candidates.some((c) => c.status === 'blocked' && /旋转角/.test(String(c.reason))), '应输出旋转角 blocked 证据');
+  const axisPcb = JSON.parse(JSON.stringify(rotatedPadPcb));
+  axisPcb.pads[0].Rotation = 270;
+  const axisThermal = planLib.buildThermalViaActions({ snapshot: { pcb: axisPcb }, pcb: axisPcb, audit: rotatedAudit, thermalViaMode: 'auto' });
+  assert.strictEqual(axisThermal.actions.length, 1, '270° 轴对齐旋转焊盘仍可生成 2×2 散热过孔');
+
+  // N3f：audit 与 plan 共用 common.collectHeatViaCandidates 候选口径
+  const sharedCandidates = common.collectHeatViaCandidates(rotatedPadPcb);
+  assert.strictEqual(sharedCandidates.length, 1);
+  assert.strictEqual(sharedCandidates[0].designator, 'U3');
+  assert.strictEqual(sharedCandidates[0].padNumber, '9');
+  assert.strictEqual(sharedCandidates[0].padPrimitiveId, 'compU3e9');
+  assert.ok(sharedCandidates[0].pad && common.padsOfComponent(rotatedPadPcb, rotatedPadPcb.components[0]).includes(sharedCandidates[0].pad), '共享候选应携带 pad 引用供 plan 计算焊盘框');
+
+  // N3b：ARC 指令按 token 解析（不再把扫掠角/终点误当坐标）；未知指令显式返回 null
+  const arcParsed = planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'ARC', 90, 100, 100]);
+  assert.ok(arcParsed && arcParsed.kind === 'polygon', 'ARC 轮廓应解析为 polygon');
+  assert.ok(Math.abs(arcParsed.bounds.minX) < 0.01 && Math.abs(arcParsed.bounds.minY) < 0.01, 'ARC 轮廓 min 边界错误');
+  assert.ok(Math.abs(arcParsed.bounds.maxY - 100) < 0.01, 'ARC 轮廓 maxY 应为 100');
+  assert.ok(Math.abs(arcParsed.bounds.maxX - 120.71) < 0.2, 'ARC 轮廓应包含 90° 圆弧外凸 maxX≈120.71，实际 ' + arcParsed.bounds.maxX);
+  assert.strictEqual(planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'BEZIER', 1, 2, 3, 4]), null, '未知指令必须返回 null 而非误解析数字');
+  assert.strictEqual(planLib.parseOutlineSource(['R', 0, 100, 200, 100, 0, 10]).kind, 'rounded-rect');
+  const rotatedOutline = planLib.parseOutlineSource(['R', 0, 100, 200, 100, 90, 10]);
+  assert.ok(rotatedOutline && rotatedOutline.kind === 'polygon', '旋转 R 轮廓不得误判为轴对齐 rounded-rect');
+  assert.ok(Math.abs(rotatedOutline.bounds.minX - 50) < 0.5 && Math.abs(rotatedOutline.bounds.maxX - 150) < 0.5
+    && Math.abs(rotatedOutline.bounds.minY - (-50)) < 0.5 && Math.abs(rotatedOutline.bounds.maxY - 150) < 0.5,
+  '旋转 R 轮廓 bounds 应按中心旋转近似: ' + JSON.stringify(rotatedOutline.bounds));
+
+  // N3a：非 0 旋转 R 源按中心旋转生成近似顶点（用于包围盒/内容分析）
+  const rotatedR = common.roundedRectPathPoints(['R', 0, 100, 200, 100, 90, 20]);
+  assert.ok(Array.isArray(rotatedR) && rotatedR.length > 4, '旋转 R 源应返回离散顶点');
+  const xs = rotatedR.map((p) => p[0]);
+  const ys = rotatedR.map((p) => p[1]);
+  assert.ok(Math.abs(Math.min(...xs) - 50) < 0.5 && Math.abs(Math.max(...xs) - 150) < 0.5, '90° 旋转 200×100 矩形 AABB x 应为 50..150');
+  assert.ok(Math.abs(Math.min(...ys) - (-50)) < 0.5 && Math.abs(Math.max(...ys) - 150) < 0.5, '90° 旋转 200×100 矩形 AABB y 应为 -50..150');
+
+  // N3c：snapshot 兜底解析与快照路径解析支持 R 源
+  const snapshotSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'snapshot.js'), 'utf8');
+  assert.ok(/function __polylineFallbackBox[\s\S]{0,900}roundedRectPathPoints/.test(snapshotSrc), 'snapshot.__polylineFallbackBox 必须识别 R 圆角矩形源');
+  assert.ok(/function __parsePolyPath[\s\S]{0,700}roundedRectPathPoints/.test(snapshotSrc), 'snapshot.__parsePolyPath 必须识别 R 圆角矩形源');
+
+  // N3f 源码守卫：audit 不再维护重复散热候选筛选循环
+  const auditSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'audit.js'), 'utf8');
+  assert.ok(auditSrc.includes('common.collectHeatViaCandidates'), 'audit.js 必须复用 common.collectHeatViaCandidates');
+  assert.ok(!/const hasThermalHint = .*QFN/.test(auditSrc), 'audit.js 不应保留重复的散热焊盘筛选逻辑');
+
+  // N1/N2 源码守卫：报告候选状态合并执行结果；板框建议包含幅度受约束说明
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(reportSrc.includes('thermalStatusOf') && reportSrc.includes('applied（已添加）') && reportSrc.includes('planned'), '报告必须把候选 planned 状态与执行结果合并显示');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(planSrc.includes('可能仅有数十 mil'), '板框建议必须注明保留布局时收缩/圆角幅度受限');
+});
+
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
 if (failed) {
   process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');

@@ -18,7 +18,7 @@
 ## 核心能力
 
 - **40 条设计规则审计**：基础规范 28 条（原理图 16 / PCB 12）+ 扩展检查 8 条 + 扩展优化 4 条，覆盖模块化分区、器件参数、电源/地、BOM 成本与库存、网络命名、布局、丝印（碰撞 + 位号贴近所属器件）、走线、阻抗、差分、线宽、间距、焊盘等；每条输出 `pass / warning / error / blocked / unknown / not_applicable / manual` 明确状态，高风险工程判断（电源拓扑、地分割、高速布线、散热、制造包）保留人工边界。
-- **21 类受控动作**：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、位号避让与近位归位、走线精简 `pcb.beautify_routing`、铺铜、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
+- **23 类受控动作**：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、位号避让与近位归位、走线精简 `pcb.beautify_routing`、铺铜、板框适配 `pcb.modify_board_outline`、散热过孔 `pcb.add_thermal_vias`、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
 - **走线整洁度自动精简**：扩展既有 `pcb_routing_clean` 规则为自动检测（子链弯折/不必要弯折/非 45°/微短段/绕行比/异网走线穿越器件本体）；默认 `--pcb-routing-optimize advise` 仅输出候选与报告（高影响动作默认建议模式）；显式 `auto` 才在锚点（焊盘/过孔/分支/端点）间用最短 45°/90° 梯形/直连路径重写无分支同网子链（长度不增、弯折不增、障碍间距预检、每轮上限可调），执行端删旧建新 + 官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）+ 失败恢复旧线并复检；`off` 关闭。
 - **路由感知布局优化**：扩展既有 `layout-manifest.json`、复用 `pcb.apply_layout_plan` 与 `pcb-layout-plan/v1`，按“总 HPWL + 异网走线穿越器件本体干扰 + 位移惩罚”在 10mil 网格生成非固定器件平移建议并落盘 `pcb-layout-suggestion.json`；默认 `--pcb-layout-optimize advise` 仅建议，显式 `auto` 自动应用干扰驱动建议（`on` 应用全部），固定连接器/开关/锁定/贴边器件受 `fixedDesignators` 保护，所有重布线统一显式 `autoRouting({cornerStyle:0, optimization:1})` 45° 选项并保留 DRC=0 门禁与确定性回滚。
 - **位号丝印归属可读性**：审计按位号到所属器件焊盘本体的间距（阈值 `max(40, ceil(1.1×字号))` mil，上限 120）识别“远离所属器件 / 更贴近其他器件”的位号；默认 modify 生成 `pcb.modify_attribute` 仅平移位号文本到所属器件四周最近安全位置（避让焊盘、封装内建丝印、其他位号与板边，且不比其他器件更近，保持旋转/字号/对齐，不移动器件、不改走线、无需重布线），`--designator-align auto|advise|off` 可切换。
@@ -27,6 +27,7 @@
 - **原理图自动化**：模块分区框 + 标题栏几何避让/自动调框；技能戳“黑字压框”经 Source 源数据通道删旧增新并刷新真实计数；器件移动做“导线顶点联动 + 锚定属性跟随”，不撕导线。
 - **PCB 布局兜底**：局部逃逸穷尽时输出 `layout-manifest.json`（板框/器件/网络/机械锚点/碰撞分组），支持大模型回灌 `pcb-layout-plan/v1` 布局计划，或显式 `--pcb-relayout native` 原生盲排（默认不触发）。
 - **条件判断自动铺铜**：默认 `--pcb-copper-pour advise` 仅给建议；显式 `on` 且同时满足“四通道确认无铺铜（absent/high）、板框有效、目标网络存在（默认 GND）、基线 DRC=0、层合法”才创建铺铜（默认顶层+底层），创建后重建铜皮并过 DRC=0 门禁，失败删除回滚，全新会话核对 Net/Layer/名称/成品；已有铺铜时幂等拒绝重复创建。
+- **板框空间利用/缩小/圆角与散热过孔**：默认 `--pcb-board-fit advise` / `--pcb-thermal-via advise` 仅输出建议；显式 `--pcb-board-fit auto` 在保留原有布局前提下按内容包围盒+安全边距收缩板框、改为安全圆角（受焊盘/走线净距自动收敛），并按新轮廓重建既有铺铜（单事务 + DRC=0 硬门禁 + 失败恢复旧板框/旧铺铜）；显式 `--pcb-thermal-via auto` 按 `pcb_heat_via` 候选在散热 GND 焊盘内添加 2×2 级 GND 过孔阵列（DRC 增量门禁 + 失败删除回滚）；报告单列 `## 板框空间利用、圆角轮廓与散热过孔`。注意：保留原有布局时收缩/圆角幅度受贴边位号/丝印与安全边距限制，常只有数十 mil；需明显缩小应先整理位号/丝印或布局调整，或显式放宽参数（需用户确认工艺风险）。
 - **安全与证据链**：修改前强制工程级备份；官方 DRC 硬门禁 + 失败确定性回滚 + 隔离失败标记；修改前后文件指纹、逐项新会话回读、CLI 会话残留审计、`result.json` 与固定路径报告；报告如实记录失败阶段与“未取得”项，隔离回滚在回读表、警告证据小节、动作日志三处留痕。
 - **跨模型 / 跨 Agent 兼容**：采用 Agent Skills 标准 `SKILL.md`（含 `license`/`compatibility`/`metadata` frontmatter）并附通用 `AGENTS.md` 入口；`node scripts/run.js --capabilities` 输出机器可读能力清单 JSON（模式/参数/默认值/环境变量/退出码/产物/决策点/授权边界）；每次运行在 `result.json` 与标准输出摘要给出 `nextSteps` 续做指令。任意能执行 shell 的模型/框架（TRAE、Claude Code、Codex、Cursor、Gemini CLI、opencode、自研 Agent）均可驱动，不绑定特定模型或工具协议；非中文或上下文受限模型可先读 `--capabilities` 与 [Agent 协议](references/agent-protocol.md)。
 
@@ -43,6 +44,8 @@ node scripts/run.js "<工程>.eprj3" --mode modify
 node scripts/run.js "<工程>.eprj3" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto
 # 条件满足时自动铺顶层+底层 GND
 node scripts/run.js "<工程>.eprj3" --mode modify --pcb-copper-pour on
+# 板框收缩+圆角（重建既有铺铜）与散热焊盘 GND 过孔阵列（显式授权后）
+node scripts/run.js "<工程>.eprj3" --mode modify --pcb-board-fit auto --pcb-thermal-via auto
 # 位号就近归位仅建议 / 关闭 BOM 联网询价 / 离线报价文件
 node scripts/run.js "<工程>.eprj3" --mode modify --designator-align advise --bom-quote off
 node scripts/run.js "<工程>.eprj3" --mode modify --bom-quote-file bom-quote-input.json
@@ -60,6 +63,8 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--sch-layout-plan <file>`、`--sch-grid-align` | 原理图批量布局计划 / 显式启用 100mil 网格吸附（默认关） |
 | `--pcb-copper-pour advise\|on\|off` | 铺铜策略，默认 `advise`；环境变量 `JLC_PCB_COPPER_POUR` |
 | `--copper-pour-net <GND\|网络名\|none>`、`--copper-pour-layers 1,2`、`--copper-pour-inset-mil <20>` | 铺铜网络（默认 GND）/ 层（默认顶+底）/ 矩形兜底内缩 |
+| `--pcb-board-fit advise\|auto\|off`、`--board-fit-margin-mil N`、`--board-corner-radius N` | 板框适配策略（默认 `advise` 仅分析外缘留白/圆角建议；`auto` 收缩+圆角+重建铺铜），铜箔安全边距默认 50mil、目标圆角默认 100mil（受净距约束自动收敛）；环境变量 `JLC_PCB_BOARD_FIT` |
+| `--pcb-thermal-via advise\|auto\|off`、`--thermal-vias-per-pad N` | 散热过孔策略（默认 `advise` 仅按 `pcb_heat_via` 候选建议；`auto` 在散热 GND 焊盘内添加过孔阵列），单焊盘最多 4 个（1–9）；环境变量 `JLC_PCB_THERMAL_VIA` |
 | `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
 | `--pcb-routing-optimize advise\|auto\|off`、`--routing-rewrites-per-run N` | 走线最短 45°/90° 精简策略（默认 `advise` 仅建议，显式 `auto` 才执行，每轮默认 12、上限 40）；环境变量 `JLC_PCB_ROUTING_OPTIMIZE` / `JLC_ROUTING_REWRITES_PER_RUN` |
 | `--pcb-layout-optimize advise\|auto\|on\|off`、`--layout-suggestions-max N`、`--layout-moves-max N`、`--layout-max-displacement-mil N` | 路由感知布局策略（默认 `advise` 仅建议，显式 `auto` 仅干扰驱动，`on` 全部建议），建议上限/每轮移动上限 8/最大位移 200mil；环境变量 `JLC_PCB_LAYOUT_OPTIMIZE` |
@@ -94,7 +99,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **82 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 82 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **84 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 84 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
@@ -105,7 +110,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 82 项回归套件与脱敏 esch2 夹具
+└── test/                       # 84 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境

@@ -62,7 +62,7 @@
 
 - `pcb_layer_balance`：布线与参考平面分布均衡。
 - `pcb_ground_return`：地回流路径与覆铜完整性。
-- `pcb_heat_via`：散热焊盘就近过孔。
+- `pcb_heat_via`：散热焊盘就近过孔；候选证据含 `padPrimitiveId/padCenter/padSize/nearbyGndVias`，可受控消费为 `pcb.add_thermal_vias`（默认 advise，显式 `--pcb-thermal-via auto` 才在焊盘内添加 GND 过孔阵列，需 DRC 增量门禁；具体孔径/数量/塞孔工艺保留工程判断）。
 - `sch_bom_cost_stock`：物料价格与库存对比及最优搭配（只读询价建议）。
 
 ## 分区框与丝印规则的实时判定口径

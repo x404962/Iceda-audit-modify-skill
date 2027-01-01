@@ -881,6 +881,91 @@ function renderRoutingOptimizeSection(d, push) {
   push('- 说明：本能力覆盖“可几何证明更短/更少弯且通过官方 DRC=0 的同网子链重写”和“小范围网格平移的布局建议/受控重排”；不保证自动消除全部主观美化需求，密集板上的整板 45° 美化、电源平面/地分割/高速拓扑仍保留工程判断。', '');
 }
 
+function renderBoardFitAndThermalSection(d, push) {
+  const plan = d.plan || {};
+  const fit = plan.boardFitAdvice || null;
+  const thermal = plan.thermalViaAdvice || null;
+  const heatRule = ruleById(d.afterAudit, 'pcb_heat_via') || ruleById(d.beforeAudit, 'pcb_heat_via');
+  if (!fit && !thermal && !heatRule) return;
+  const show = (value) => (value === undefined || value === null ? '未取得' : value);
+  const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
+  const actions = Array.isArray(plan.actions) ? plan.actions : [];
+  const outlineActions = actions.filter((a) => a && a.type === 'pcb.modify_board_outline');
+  const thermalActions = actions.filter((a) => a && a.type === 'pcb.add_thermal_vias');
+  // 计划候选状态与执行结果合并：已执行成功/回滚/失败不再显示为 planned。
+  const thermalStatusOf = (item) => {
+    const action = thermalActions.find((a) => a && a.target
+      && String(a.target.designator) === String(item.designator)
+      && String(a.target.padNumber) === String(item.padNumber));
+    if (!action) return item.status;
+    const applied = appliedById.get(action.id);
+    if (!applied) return item.status;
+    if (applied.rolledBack === true) return 'rolled-back（已回滚）';
+    if (applied.error) return 'failed（失败）';
+    if (applied.skipped) return item.status;
+    if (applied.readbackValid === true) return 'applied（已添加）';
+    return item.status;
+  };
+  const actionStatus = (id) => {
+    const applied = appliedById.get(id) || {};
+    if (!appliedById.has(id)) return '未执行/未取得';
+    if (applied.rolledBack === true) return '门禁失败已回滚';
+    if (applied.error) return '失败';
+    if (applied.skipped) return '跳过';
+    if (applied.readbackValid === true) return '成功';
+    return '未取得';
+  };
+  push('## 板框空间利用、圆角轮廓与散热过孔', '');
+  if (fit) {
+    const shrink = fit.shrink || {};
+    const margins = fit.margins || {};
+    push(`- 板框适配模式：${code(fit.mode)}${fit.ready ? '（条件满足）' : ''}${fit.actionRequired === false ? '，当前板框已达标无需修改' : ''}。`);
+    push(`- 空间分析（保留原有布局）：原板框 ${show(fit.boardBounds && fit.boardBounds.width)}×${show(fit.boardBounds && fit.boardBounds.height)}mil；内容（焊盘/过孔/走线/丝印/位号/字符，忽略完全在板外的连接器悬出部分）包围盒 ${show(fit.contentBounds && fit.contentBounds.width)}×${show(fit.contentBounds && fit.contentBounds.height)}mil，外缘留白 left/right/bottom/top = ${show(margins.left)}/${show(margins.right)}/${show(margins.bottom)}/${show(margins.top)}mil；内容包围盒面积占比 ${fit.areaUtilization !== null && fit.areaUtilization !== undefined ? `${Math.round(fit.areaUtilization * 10000) / 100}%` : '未取得'}。`);
+    if (fit.note) push(`- 利用口径：${inline(fit.note)}`);
+    push(`- 收缩方案：铜箔安全边距 ${show(fit.copperMarginMil)}mil / 丝印安全边距 ${show(fit.silkMarginMil)}mil → 可收缩 left/right/bottom/top = ${show(shrink.left)}/${show(shrink.right)}/${show(shrink.bottom)}/${show(shrink.top)}mil（合计 ${show(shrink.total)}mil；宽 ${show(shrink.widthMil)}mil、高 ${show(shrink.heightMil)}mil、面积约减 ${shrink.savedAreaRatio !== null && shrink.savedAreaRatio !== undefined ? `${Math.round(shrink.savedAreaRatio * 1000) / 10}%` : '未取得'}）；目标板框 ${show(fit.newBounds && fit.newBounds.width)}×${show(fit.newBounds && fit.newBounds.height)}mil，圆角 ${show(fit.cornerRadius)}mil（请求 ${show(fit.requestedCornerRadius)}mil${fit.radiusClamped ? `，受焊盘/走线安全间距约束自动收敛为 ${show(fit.maxSafeCornerRadius)}mil` : ''}）。`);
+    push(`- 圆角轮廓：目标多边形源 ${code(JSON.stringify(fit.newPolygonSource || null))}；当前板框形态 ${code(fit.currentGeometry ? `${fit.currentGeometry.kind}${fit.currentGeometry.cornerRadius ? `(r=${fit.currentGeometry.cornerRadius}mil)` : ''}` : '未取得')}；既有铺铜 ${show((fit.poursToRebuild || []).length)} 个${(fit.poursToRebuild || []).length ? '（执行时按新板框轮廓重建并重建铜皮成品）' : ''}。`);
+    if (Array.isArray(fit.blockers) && fit.blockers.length) push(`- 阻碍项：${fit.blockers.map(inline).join('；')}`);
+    if (fit.mode === 'advise') push(`- 当前为 \`--pcb-board-fit advise\` 仅建议模式：未生成板框动作；显式授权启用：${code(fit.enableCommand || 'node scripts/run.js <工程.eprj3> --mode modify --pcb-board-fit auto')}。`);
+    if (outlineActions.length) {
+      push(`- 本次板框动作（${outlineActions.length} 个，\`pcb.modify_board_outline\` 事务：删旧铺铜/旧板框→建新圆角板框→按新轮廓重建既有铺铜→官方 DRC=0 硬门禁→失败恢复旧板框/旧铺铜并复检）：`);
+      for (const action of outlineActions.slice(0, 10)) {
+        const applied = appliedById.get(action.id) || {};
+        push(`  - ${code(action.id || '动作')}：状态=${code(actionStatus(action.id))}，回读=${code(applied.readbackValid === true ? '通过' : applied.readbackValid === false ? '未通过' : '未取得')}${applied.rolledBack === true ? '（已恢复基线板框与旧铺铜并复检 DRC=0）' : ''}${applied.error ? `；${inline(applied.error)}` : ''}。`);
+        if (Array.isArray(applied.warnings) && applied.warnings.length) push(`    - 告警：${applied.warnings.map(inline).join('；')}`);
+      }
+    }
+  }
+  if (thermal || heatRule) {
+    if (thermal) {
+      const candidates = Array.isArray(thermal.candidates) ? thermal.candidates : [];
+      const planned = candidates.filter((item) => item.status === 'planned');
+      const blocked = candidates.filter((item) => item.status === 'blocked');
+      push(`- 散热过孔模式：${code(thermal.mode)}${thermal.ready ? '（条件满足）' : ''}；几何默认 ${show(thermal.viaGeometry && thermal.viaGeometry.holeDiameter)}/${show(thermal.viaGeometry && thermal.viaGeometry.diameter)}mil（孔径/外径），单焊盘最多 ${show(thermal.maxViasPerPad)} 个，距焊盘边≥${show(thermal.padEdgeInsetMil)}mil、孔间铜间隙≥${show(thermal.minViaGapMil)}mil；规则 \`pcb_heat_via\` 状态 ${code(heatRule ? heatRule.status : '未取得')}。`);
+      if (Array.isArray(thermal.blockers) && thermal.blockers.length) push(`- 散热过孔阻碍项：${thermal.blockers.map(inline).join('；')}`);
+      if (candidates.length) {
+        push('', '| 位号 | 焊盘 | 网络 | 焊盘尺寸(mil) | 180mil 内 GND 过孔 | 计划过孔 | 计划/执行状态 | 说明 |');
+        push('| --- | --- | --- | --- | ---: | --- | --- | --- |');
+        for (const item of candidates.slice(0, 20)) {
+          push(`| ${inline(item.designator)} | ${inline(item.padNumber)} | ${inline(item.net)} | ${show(item.padSize && Math.round(item.padSize.width))}×${show(item.padSize && Math.round(item.padSize.height))} | ${show(item.nearbyGndVias)} | ${item.vias && item.vias.length ? `${item.grid ? `${item.grid.rows}×${item.grid.cols}` : ''} ${item.vias.length} 个` : '-'} | ${inline(thermalStatusOf(item))} | ${inline(item.reason || (item.vias && item.vias.length ? `坐标 ${item.vias.map((v) => `(${v.x},${v.y})`).join(' ')}` : '-'))} |`);
+        }
+        push('');
+      }
+      if (thermal.mode === 'advise') push(`- 当前为 \`--pcb-thermal-via advise\` 仅建议模式：未生成散热过孔动作；显式授权启用：${code(thermal.enableCommand || 'node scripts/run.js <工程.eprj3> --mode modify --pcb-thermal-via auto')}。`);
+      if (thermalActions.length) {
+        push(`- 本次散热过孔动作（${thermalActions.length} 个，\`pcb.add_thermal_vias\` 事务：逐个建 GND 过孔→官方 DRC 增量门禁→失败删除新建过孔并复检回滚）：`);
+        for (const action of thermalActions.slice(0, 20)) {
+          const applied = appliedById.get(action.id) || {};
+          push(`  - ${code(action.id || '动作')}：${inline(action.target && action.target.designator || '')}.${inline(action.target && action.target.padNumber || '')} ${(action.params && action.params.vias || []).length} 个 ${inline(action.params && action.params.net || '')} 过孔；状态=${code(actionStatus(action.id))}，回读=${code(applied.readbackValid === true ? '通过' : applied.readbackValid === false ? '未通过' : '未取得')}${applied.error ? `；${inline(applied.error)}` : ''}。`);
+          if (Array.isArray(applied.warnings) && applied.warnings.length) push(`    - 告警：${applied.warnings.map(inline).join('；')}`);
+        }
+      }
+    } else if (heatRule) {
+      push(`- 规则 \`pcb_heat_via\` 状态：${code(heatRule.status)}（未启用散热过孔建议数据结构，按规则证据为准）。`);
+    }
+    push('- 说明：散热过孔只解决“大 GND 散热焊盘缺少就近接地过孔”的连通/散热路径问题；具体孔径/数量/塞孔或开窗工艺、热设计与制造说明仍保留工程判断。', '');
+  }
+}
+
 function renderBomCostStockSection(d, push) {
   const quote = d.bomQuote || null;
   const rule = ruleById(d.afterAudit, 'sch_bom_cost_stock') || ruleById(d.beforeAudit, 'sch_bom_cost_stock');
@@ -1156,6 +1241,7 @@ function renderReport(data) {
   renderKnownResidualRiskSection(d, push);
   renderDesignatorAlignSection(d, push);
   renderRoutingOptimizeSection(d, push);
+  renderBoardFitAndThermalSection(d, push);
   renderBomCostStockSection(d, push);
 
   push('## 未完成、跳过与需工程判断项', '');

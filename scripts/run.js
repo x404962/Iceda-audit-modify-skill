@@ -47,6 +47,11 @@ const RUN_FLAG_SPECS = [
   { name: 'copper-pour-net', kind: 'string', default: 'GND', env: ['JLC_COPPER_POUR_NET'], description: '铺铜网络名（none 允许无网络铜皮）/ Copper pour net name (none = no-net pour).' },
   { name: 'copper-pour-layers', kind: 'list', default: '1,2', env: ['JLC_COPPER_POUR_LAYERS'], description: '铺铜层（1=顶层，2=底层）/ Copper pour layers.' },
   { name: 'copper-pour-inset-mil', kind: 'number', min: 0, default: 20, env: null, description: '矩形兜底轮廓内缩（mil）/ Inset in mil for the fallback rectangle outline.' },
+  { name: 'pcb-board-fit', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_BOARD_FIT'], description: '板框适配策略；advise 仅分析外缘留白/圆角建议，auto 需用户显式授权后收缩板框、改为圆角并按新轮廓重建既有铺铜 / Board-outline fit policy; advise only advises, auto requires explicit user authorization.' },
+  { name: 'board-fit-margin-mil', kind: 'number', min: 0, max: 200, default: 50, env: null, description: '板框收缩时铜箔内容到板边的最小安全边距（mil）/ Minimum copper-to-edge margin in mil when shrinking the board.' },
+  { name: 'board-corner-radius', kind: 'number', min: 0, max: 500, default: 100, env: null, description: '目标板框圆角半径（mil，0=直角；受焊盘/走线安全间距约束会自动收敛）/ Target board corner radius in mil (0 = square; auto-clamped by copper clearance).' },
+  { name: 'pcb-thermal-via', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_THERMAL_VIA'], description: '散热过孔策略；advise 仅根据 pcb_heat_via 候选给出建议，auto 需显式授权后在散热 GND 焊盘内添加过孔阵列（DRC 门禁+失败回滚）/ Thermal-via policy; advise only advises, auto requires explicit authorization.' },
+  { name: 'thermal-vias-per-pad', kind: 'number', min: 1, max: 9, default: 4, env: null, description: '单个散热焊盘最多过孔数 / Max thermal vias per exposed pad.' },
   { name: 'designator-align', kind: 'enum', values: ['auto', 'advise', 'off'], default: 'auto', env: ['JLC_DESIGNATOR_ALIGN'], description: '位号远离所属器件时的就近归位策略（仅平移位号文本）/ Near-owner designator alignment policy (moves designator text only).' },
   { name: 'bom-quote', kind: 'enum', values: ['online', 'file', 'off'], default: 'online', env: ['JLC_BOM_QUOTE'], description: 'BOM 价格/库存询价策略（只读建议，不改 BOM）/ BOM price & stock quoting policy (advice-only, never edits BOM).' },
   { name: 'bom-quote-file', kind: 'path', default: null, env: ['JLC_BOM_QUOTE_FILE'], description: '离线 BOM 报价输入文件 / Offline BOM quote input file.' },
@@ -87,6 +92,8 @@ const RUN_USAGE = [
   '  --silk-moves-per-run N --pcb-relayout auto|native|off --pcb-layout-plan <file>',
   '  --sch-layout-plan <file> --sch-grid-align',
   '  --pcb-copper-pour advise|on|off --copper-pour-net <net|none> --copper-pour-layers 1,2 --copper-pour-inset-mil N',
+  '  --pcb-board-fit advise|auto|off --board-fit-margin-mil N --board-corner-radius N（默认 advise 仅分析外缘留白与圆角；auto 收缩板框+圆角+重建铺铜）',
+  '  --pcb-thermal-via advise|auto|off --thermal-vias-per-pad N（默认 advise 仅按 pcb_heat_via 候选建议；auto 添加散热焊盘 GND 过孔阵列）',
   '  --designator-align auto|advise|off',
   '  --pcb-routing-optimize auto|advise|off --routing-rewrites-per-run N（布线精简：默认 advise 仅建议；auto 才删旧建新，DRC 增量门禁）',
   '  --pcb-layout-optimize advise|auto|on|off --layout-suggestions-max N --layout-moves-max N --layout-max-displacement-mil N（默认 advise 仅建议）',
@@ -703,6 +710,219 @@ function readbackPcbCopperPour(action, applyAction, afterSnapshot) {
     compared,
     warnings,
     error: ok ? null : '铺铜新会话回读不匹配: ' + mismatches.join(',')
+  };
+}
+
+// 2027-01-01：pcb.modify_board_outline 强制新会话回读。
+// 成功：afterSnapshot 的 Layer11 板框轮廓/boardBounds 等于新轮廓，既有铺铜按新轮廓重建（数量/net/layer/pourName/多边形源一致），DRC 达标。
+// 隔离回滚：板框轮廓/边界回到基线、铺铜数量与旧轮廓恢复、DRC=0。
+function readbackPcbBoardOutline(action, applyAction, baselineSnapshot, afterSnapshot) {
+  const params = action.params || {};
+  const returnValue = applyAction && applyAction.returnValue || {};
+  const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
+  const applyOk = Boolean(applyAction && applyAction.readbackValid === true && !applyAction.error);
+  const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
+  if (applyAction && applyAction.error) warnings.push(applyAction.error);
+  const afterPcb = afterSnapshot && afterSnapshot.pcb || {};
+  const drcRaw = afterPcb.drc;
+  const drc = drcRaw && drcRaw.value && typeof drcRaw.value === 'object' ? drcRaw.value : drcRaw;
+  const drcTotal = drc && Number.isFinite(drc.totalCount) ? drc.totalCount : null;
+  const drcFailed = Boolean(drc && common.text(drc.state) === 'failed');
+  const maxViolations = Number.isFinite(params.maxDrcViolations) ? params.maxDrcViolations : 0;
+  const drcOk = drcTotal !== null && !drcFailed && drcTotal <= maxViolations;
+  const afterBounds = afterPcb.boardBounds || null;
+  const outlinePolylines = (afterPcb.polylines || []).filter((item) => Number(item && item.Layer) === 11);
+  const afterOutlineSource = outlinePolylines.length
+    ? planLib.extractPourPolygonSource({
+      Polygon: outlinePolylines[0].Polygon || outlinePolylines[0].polygon,
+      polygon: outlinePolylines[0].polygon
+    })
+    : null;
+  const poursAfter = Array.isArray(afterPcb.pours) ? afterPcb.pours : [];
+  const pourSourceOf = (row) => planLib.extractPourPolygonSource(row);
+  const polygonEquivalent = (left, right) => planLib.outlineGeometryEquivalent(left, right, 0.1);
+  const boundsNear = (left, right, tolerance) => Boolean(left && right)
+    && ['minX', 'minY', 'maxX', 'maxY'].every((key) => Math.abs(Number(left[key]) - Number(right[key])) <= tolerance);
+  const plannedPours = Array.isArray(params.pours) ? params.pours : [];
+  const compared = [
+    { param: 'apply.readbackValid', expected: true, actual: Boolean(applyAction && applyAction.readbackValid), ok: applyOk }
+  ];
+
+  if (rolledBack && isolated) {
+    const boundsOk = boundsNear(afterBounds, params.baselineBounds, 0.6);
+    const sourceOk = Boolean(afterOutlineSource) && polygonEquivalent(afterOutlineSource, params.baselinePolygonSource);
+    const pourShapeOk = poursAfter.length === plannedPours.length && plannedPours.every((planned) => poursAfter.some((row) => (
+      common.text(row && row.Net) === common.text(planned.net)
+      && Number(row && row.Layer) === Number(planned.layer)
+      && common.text(row && row.PourName) === common.text(planned.pourName)
+      && polygonEquivalent(pourSourceOf(row), params.baselinePolygonSource)
+    )));
+    compared.push({ param: 'rollback.boardBounds', expected: params.baselineBounds || null, actual: afterBounds, ok: boundsOk });
+    compared.push({ param: 'rollback.outlineSource', expected: params.baselinePolygonSource || null, actual: afterOutlineSource, ok: sourceOk });
+    compared.push({ param: 'rollback.poursRestored', expected: plannedPours.length, actual: poursAfter.length, ok: pourShapeOk });
+    compared.push({ param: 'after.drc.totalCount', expected: 0, actual: drcTotal, ok: drcOk });
+    const ok = boundsOk && sourceOk && pourShapeOk && drcOk;
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId: returnValue.restoredOutlineId || params.outlinePrimitiveId || null,
+      ok,
+      rolledBack: true,
+      isolatedFailure: true,
+      mismatches: ok ? [] : [
+        ...(boundsOk ? [] : ['rollback-bounds']),
+        ...(sourceOk ? [] : ['rollback-outline-source']),
+        ...(pourShapeOk ? [] : ['rollback-pours']),
+        ...(drcOk ? [] : ['post-rollback-drc'])
+      ],
+      compared,
+      warnings,
+      error: ok ? null : '板框适配门禁失败并回滚后，新会话读回的板框/铺铜/DRC 与基线不一致'
+    };
+  }
+
+  const boundsOk = boundsNear(afterBounds, params.newBounds, 0.6);
+  const sourceOk = Boolean(afterOutlineSource) && polygonEquivalent(afterOutlineSource, params.newPolygonSource);
+  const returnedPours = Array.isArray(returnValue.pours) ? returnValue.pours : [];
+  const poursMatch = (plannedPours.length === 0 || returnedPours.length === plannedPours.length)
+    && poursAfter.length === plannedPours.length
+    && plannedPours.every((planned, index) => {
+      const expected = returnedPours[index] || {};
+      const row = poursAfter.find((item) => common.text(item && item.PrimitiveId) === common.text(expected.primitiveId))
+        || poursAfter.find((item) => common.text(item && item.Net) === common.text(planned.net)
+          && Number(item && item.Layer) === Number(planned.layer)
+          && common.text(item && item.PourName) === common.text(planned.pourName));
+      if (!row) return false;
+      if (common.text(row.Net) !== common.text(planned.net)) return false;
+      if (Number(row.Layer) !== Number(planned.layer)) return false;
+      if (common.text(row.PourName) !== common.text(planned.pourName)) return false;
+      return polygonEquivalent(pourSourceOf(row), params.newPolygonSource);
+    });
+  const poured = Array.isArray(afterPcb.poured) ? afterPcb.poured : [];
+  const pouredMissing = plannedPours.filter((planned, index) => {
+    const expected = returnedPours[index] || {};
+    const id = common.text(expected.primitiveId);
+    return !poured.some((row) => (
+      (id && common.text(row && (row.PourPrimitiveId || row.pourPrimitiveId)) === id)
+      || (id && common.text(row && row.PrimitiveId) === id)
+    ));
+  }).length;
+  if (pouredMissing > 0) {
+    warnings.push('新会话未读回 ' + pouredMissing + ' 个重建铺铜的成品铜皮（pcb.poured）：铺铜定义已持久化，成品可能需要在 EDA 客户端执行“重建覆铜”。');
+  }
+  compared.push({ param: 'boardBounds', expected: params.newBounds || null, actual: afterBounds, ok: boundsOk });
+  compared.push({ param: 'outline.source', expected: params.newPolygonSource || null, actual: afterOutlineSource, ok: sourceOk });
+  compared.push({ param: 'pours.rebuilt', expected: plannedPours.length, actual: poursAfter.length, ok: poursMatch });
+  compared.push({ param: 'after.drc.totalCount', expected: `<=${maxViolations}`, actual: drcTotal, ok: drcOk });
+  const ok = applyOk && boundsOk && sourceOk && poursMatch && drcOk;
+  const mismatches = [];
+  if (!boundsOk) mismatches.push('boardBounds');
+  if (!sourceOk) mismatches.push('outlineSource');
+  if (!poursMatch) mismatches.push('pours');
+  if (!drcOk) mismatches.push('drc');
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId: common.text(returnValue.outlinePrimitiveId) || null,
+    ok,
+    rolledBack: false,
+    isolatedFailure: false,
+    mismatches,
+    compared,
+    warnings,
+    error: ok ? null : '板框适配新会话回读不匹配: ' + mismatches.join(',')
+  };
+}
+
+// 2027-01-01：pcb.add_thermal_vias 强制新会话回读。
+// 成功：afterSnapshot.pcb.vias 中相对基线新增的过孔完整覆盖计划坐标（Net/孔径/外径一致），DRC 达标；
+// 隔离回滚：apply 返回的 createdIds 已全部消失、计划坐标处无新增过孔且 DRC 回到基线。
+function readbackPcbThermalVias(action, applyAction, baselineSnapshot, afterSnapshot) {
+  const params = action.params || {};
+  const returnValue = applyAction && applyAction.returnValue || {};
+  const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
+  const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
+  const applyOk = Boolean(applyAction && applyAction.readbackValid === true && !applyAction.error);
+  const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
+  if (applyAction && applyAction.error) warnings.push(applyAction.error);
+  const afterPcb = afterSnapshot && afterSnapshot.pcb || {};
+  const afterVias = Array.isArray(afterPcb.vias) ? afterPcb.vias : [];
+  const baselineVias = baselineSnapshot && baselineSnapshot.pcb && Array.isArray(baselineSnapshot.pcb.vias)
+    ? baselineSnapshot.pcb.vias : [];
+  const baselineIds = new Set(baselineVias.map((item) => common.text(item && item.PrimitiveId)).filter(Boolean));
+  const plannedVias = Array.isArray(params.vias) ? params.vias : [];
+  const createdIds = Array.isArray(returnValue.createdIds) ? returnValue.createdIds : [];
+  const drcRaw = afterPcb.drc;
+  const drc = drcRaw && drcRaw.value && typeof drcRaw.value === 'object' ? drcRaw.value : drcRaw;
+  const drcTotal = drc && Number.isFinite(drc.totalCount) ? drc.totalCount : null;
+  const drcFailed = Boolean(drc && common.text(drc.state) === 'failed');
+  const baselineDrcRaw = baselineSnapshot && baselineSnapshot.pcb && baselineSnapshot.pcb.drc;
+  const baselineDrc = baselineDrcRaw && baselineDrcRaw.value && typeof baselineDrcRaw.value === 'object' ? baselineDrcRaw.value : baselineDrcRaw;
+  const baselineTotal = baselineDrc && Number.isFinite(baselineDrc.totalCount) ? baselineDrc.totalCount : 0;
+  const maxViolations = Number.isFinite(params.maxDrcViolations) ? params.maxDrcViolations : 0;
+  const near = (a, b, tolerance) => Math.abs(Number(a) - Number(b)) <= (tolerance === undefined ? 0.5 : tolerance);
+  const matchesPlanned = (via, planned) => common.text(via && via.Net) === common.text(params.net)
+    && near(via.X, planned.x)
+    && near(via.Y, planned.y)
+    && near(via.Diameter, planned.diameter, 0.1)
+    && near(via.HoleDiameter, planned.holeDiameter, 0.1);
+  const newVias = afterVias.filter((via) => !baselineIds.has(common.text(via && via.PrimitiveId)));
+  const compared = [
+    { param: 'apply.readbackValid', expected: true, actual: Boolean(applyAction && applyAction.readbackValid), ok: applyOk }
+  ];
+
+  if (rolledBack && isolated) {
+    const leftover = createdIds.filter((id) => afterVias.some((via) => common.text(via && via.PrimitiveId) === common.text(id)));
+    const extraAtPlanned = newVias.filter((via) => plannedVias.some((planned) => matchesPlanned(via, planned)));
+    const drcOk = drcTotal !== null && !drcFailed && drcTotal <= Math.max(baselineTotal, maxViolations) && drcTotal === baselineTotal;
+    compared.push({ param: 'rollback.createdViasDeleted', expected: true, actual: leftover.length === 0 && extraAtPlanned.length === 0, ok: leftover.length === 0 && extraAtPlanned.length === 0 });
+    compared.push({ param: 'after.drc.totalCount', expected: baselineTotal, actual: drcTotal, ok: drcOk });
+    const ok = leftover.length === 0 && extraAtPlanned.length === 0 && drcOk;
+    return {
+      actionId: action.id || null,
+      type: action.type || null,
+      primitiveId: common.text(params.padPrimitiveId) || null,
+      ok,
+      rolledBack: true,
+      isolatedFailure: true,
+      mismatches: ok ? [] : [
+        ...(leftover.length || extraAtPlanned.length ? ['via-still-exists-after-rollback'] : []),
+        ...(drcOk ? [] : ['post-rollback-drc'])
+      ],
+      compared,
+      warnings,
+      error: ok ? null : '散热过孔门禁失败回滚后，新会话仍读回新增过孔或 DRC 未回到基线'
+    };
+  }
+
+  const matched = plannedVias.map((planned) => newVias.find((via) => matchesPlanned(via, planned)) || null);
+  const allMatched = matched.length === plannedVias.length && matched.every(Boolean);
+  matched.forEach((via, index) => {
+    compared.push({
+      param: `via[${index}]`,
+      expected: { x: plannedVias[index].x, y: plannedVias[index].y, net: params.net, diameter: plannedVias[index].diameter },
+      actual: via ? { x: via.X, y: via.Y, net: via.Net, diameter: via.Diameter } : null,
+      ok: Boolean(via)
+    });
+  });
+  const drcOk = drcTotal !== null && !drcFailed && drcTotal <= maxViolations && drcTotal <= baselineTotal;
+  compared.push({ param: 'after.drc.totalCount', expected: `<=${maxViolations}`, actual: drcTotal, ok: drcOk });
+  const ok = applyOk && allMatched && drcOk;
+  const mismatches = [];
+  if (!allMatched) mismatches.push('thermal-vias-missing-in-fresh-session');
+  if (!drcOk) mismatches.push('drc');
+  return {
+    actionId: action.id || null,
+    type: action.type || null,
+    primitiveId: common.text(params.padPrimitiveId) || null,
+    ok,
+    rolledBack: false,
+    isolatedFailure: false,
+    mismatches,
+    compared,
+    warnings,
+    error: ok ? null : '散热过孔新会话回读不匹配: ' + mismatches.join(',')
   };
 }
 
@@ -1373,6 +1593,12 @@ function evaluateReadback(options) {
       if (action.type === 'pcb.beautify_routing') {
         return readbackPcbBeautifyRouting(action, applyAction, baselineSnapshot, afterSnapshot);
       }
+      if (action.type === 'pcb.modify_board_outline') {
+        return readbackPcbBoardOutline(action, applyAction, baselineSnapshot, afterSnapshot);
+      }
+      if (action.type === 'pcb.add_thermal_vias') {
+        return readbackPcbThermalVias(action, applyAction, baselineSnapshot, afterSnapshot);
+      }
       return {
         actionId: action.id || null,
         type: action.type || null,
@@ -1577,6 +1803,11 @@ function createState(options) {
     designatorAlignMode: 'auto',
     routingOptimizeMode: 'advise',
     maxRoutingRewrites: 12,
+    boardFitMode: 'advise',
+    boardFitMarginMil: 50,
+    boardCornerRadius: 100,
+    thermalViaMode: 'advise',
+    thermalViasPerPad: 4,
     layoutOptimizeMode: 'advise',
     layoutManifest: null,
     plan: null,
@@ -1768,6 +1999,8 @@ function buildCapabilities() {
       ],
       requiresExplicitUserAuthorization: [
         { flag: '--pcb-copper-pour on', reason: 'Creates copper pours on the board.' },
+        { flag: '--pcb-board-fit auto', reason: 'Shrinks the board outline, rounds its corners and rebuilds existing copper pours.' },
+        { flag: '--pcb-thermal-via auto', reason: 'Adds GND thermal via arrays inside exposed GND pads.' },
         { flag: '--pcb-routing-optimize auto', reason: 'Deletes and re-creates routing segments.' },
         { flag: '--pcb-layout-optimize auto|on', reason: 'Moves components and reroutes the whole board.' },
         { flag: '--pcb-relayout native', reason: 'Blind native auto-layout moves/rotates mechanical anchors.' },
@@ -1790,6 +2023,7 @@ function buildCapabilities() {
       { id: 'modify-default', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode modify', summary: 'Default guarded modify; high-impact optimizations stay advice-only.' },
       { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify and interference-driven layout moves.' },
       { id: 'modify-copper-pour', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-copper-pour on --copper-pour-net GND --copper-pour-layers 1,2', summary: 'Create top+bottom GND copper pours when hard gates pass.' },
+      { id: 'modify-board-fit-thermal-via', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-board-fit auto --pcb-thermal-via auto', summary: 'Shrink/round the board outline keeping layout (rebuild pours) and add GND thermal vias with DRC=0 gates and rollback.' },
       { id: 'modify-layout-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-layout-plan <pcb-layout-plan.json>', summary: 'Apply an agent-generated PCB layout plan with DRC=0 gate and rollback.' },
       { id: 'apply-external-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode apply --plan plan.json --baseline before-snapshot.json', summary: 'Execute a previously generated plan against its baseline.' }
     ],
@@ -1845,6 +2079,22 @@ function buildCapabilities() {
         requiresUserAuthorization: true
       },
       {
+        id: 'board-fit-application',
+        evidencePath: 'plan.json#boardFitAdvice',
+        trigger: 'boardFitAdvice.mode=advise and ready=true',
+        action: 'With explicit user authorization rerun with --pcb-board-fit auto (optionally --board-corner-radius / --board-fit-margin-mil).',
+        requiresModelDecision: false,
+        requiresUserAuthorization: true
+      },
+      {
+        id: 'thermal-via-application',
+        evidencePath: 'plan.json#thermalViaAdvice',
+        trigger: 'thermalViaAdvice.mode=advise and ready=true',
+        action: 'With explicit user authorization rerun with --pcb-thermal-via auto (optionally --thermal-vias-per-pad).',
+        requiresModelDecision: false,
+        requiresUserAuthorization: true
+      },
+      {
         id: 'bom-recommendation-review',
         evidencePath: 'bom-quote.json',
         trigger: 'BOM quoting runs by default (online/file)',
@@ -1878,6 +2128,18 @@ function buildRerunCommand(state, options) {
   if (state.routingOptimizeMode === 'auto') parts.push('--pcb-routing-optimize', 'auto');
   if (state.layoutOptimizeMode === 'auto' || state.layoutOptimizeMode === 'on') parts.push('--pcb-layout-optimize', state.layoutOptimizeMode);
   if (state.designatorAlignMode && state.designatorAlignMode !== 'auto') parts.push('--designator-align', state.designatorAlignMode);
+  if (state.boardFitMode === 'auto') {
+    parts.push('--pcb-board-fit', 'auto');
+    if (state.boardCornerRadius !== undefined && state.boardCornerRadius !== null
+      && Number(state.boardCornerRadius) !== 100) parts.push('--board-corner-radius', String(state.boardCornerRadius));
+    if (state.boardFitMarginMil !== undefined && state.boardFitMarginMil !== null
+      && Number(state.boardFitMarginMil) !== 50) parts.push('--board-fit-margin-mil', String(state.boardFitMarginMil));
+  }
+  if (state.thermalViaMode === 'auto') {
+    parts.push('--pcb-thermal-via', 'auto');
+    if (state.thermalViasPerPad !== undefined && state.thermalViasPerPad !== null
+      && Number(state.thermalViasPerPad) !== 4) parts.push('--thermal-vias-per-pad', String(state.thermalViasPerPad));
+  }
   if (state.bomQuoteMode && state.bomQuoteMode !== 'online') parts.push('--bom-quote', state.bomQuoteMode);
   if (Array.isArray(o.extra) && o.extra.length) parts.push(...o.extra);
   return parts.join(' ');
@@ -2024,6 +2286,37 @@ function computeNextSteps(state) {
       suggestionPath: state.artifacts && state.artifacts.layoutSuggestion || (artifactsDir ? path.join(artifactsDir, 'pcb-layout-suggestion.json') : null),
       command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-layout-optimize', 'auto'] }),
       instruction: 'Routing-aware layout suggestions are ready but the default policy is advise-only. With explicit user authorization use --pcb-layout-optimize auto (interference only) or on (all suggestions), or feed pcb-layout-suggestion.json via --pcb-layout-plan.'
+    });
+  }
+
+  const boardFit = plan && plan.boardFitAdvice ? plan.boardFitAdvice : null;
+  if (boardFit && boardFit.mode === 'advise' && boardFit.ready === true) {
+    steps.push({
+      id: 'board-fit-enable',
+      kind: 'explicit-authorization',
+      requiresUserAuthorization: true,
+      requiresModelDecision: false,
+      flag: '--pcb-board-fit',
+      value: 'auto',
+      newBounds: boardFit.newBounds || null,
+      cornerRadius: boardFit.cornerRadius,
+      enableCommand: boardFit.enableCommand || null,
+      command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-board-fit', 'auto'] }),
+      instruction: 'Board outline shrink/rounding analysis is ready but the default policy is advise-only. Only enable auto after explicit user authorization; the outline change runs in one transaction (rebuild existing pours, DRC=0 gate, restore on failure).'
+    });
+  }
+  const thermal = plan && plan.thermalViaAdvice ? plan.thermalViaAdvice : null;
+  if (thermal && thermal.mode === 'advise' && thermal.ready === true) {
+    steps.push({
+      id: 'thermal-via-enable',
+      kind: 'explicit-authorization',
+      requiresUserAuthorization: true,
+      requiresModelDecision: false,
+      flag: '--pcb-thermal-via',
+      value: 'auto',
+      plannedCount: (thermal.candidates || []).filter((c) => c.status === 'planned').length,
+      command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-thermal-via', 'auto'] }),
+      instruction: 'Thermal-via candidates are ready but the default policy is advise-only. Only enable auto after explicit user authorization; each array is created with an incremental DRC gate and rollback.'
     });
   }
 
@@ -2399,6 +2692,26 @@ async function prepareStage(state, parsed) {
   state.copperPourInsetMil = Number.isFinite(copperInsetParsed) && copperInsetParsed >= 0
     ? copperInsetParsed
     : planLib.DEFAULT_COPPER_POUR_INSET_MIL;
+  // 2027-01-01：板框适配（外缘留白收缩+圆角+按新轮廓重建铺铜）与散热过孔。
+  // 默认 advise 仅输出 boardFitAdvice/thermalViaAdvice 与建议项；显式 auto 才生成动作（均带 DRC 硬门禁与失败恢复）。
+  state.boardFitMode = planLib.normalizeBoardFitMode(
+    flagString(flags, 'pcb-board-fit') || process.env.JLC_PCB_BOARD_FIT || 'advise'
+  );
+  const boardFitMarginParsed = Number.parseFloat(flagString(flags, 'board-fit-margin-mil') || '50');
+  state.boardFitMarginMil = Number.isFinite(boardFitMarginParsed) && boardFitMarginParsed >= 0
+    ? Math.min(200, boardFitMarginParsed)
+    : planLib.DEFAULT_BOARD_FIT_MARGIN_MIL;
+  const boardCornerParsed = Number.parseFloat(flagString(flags, 'board-corner-radius') || '100');
+  state.boardCornerRadius = Number.isFinite(boardCornerParsed) && boardCornerParsed >= 0
+    ? Math.min(500, boardCornerParsed)
+    : planLib.DEFAULT_BOARD_CORNER_RADIUS_MIL;
+  state.thermalViaMode = planLib.normalizeThermalViaMode(
+    flagString(flags, 'pcb-thermal-via') || process.env.JLC_PCB_THERMAL_VIA || 'advise'
+  );
+  const thermalPerPadParsed = Number.parseInt(flagString(flags, 'thermal-vias-per-pad') || '4', 10);
+  state.thermalViasPerPad = Number.isFinite(thermalPerPadParsed)
+    ? Math.min(9, Math.max(1, thermalPerPadParsed))
+    : planLib.DEFAULT_THERMAL_VIAS_PER_PAD;
   // 2027-01-01：位号归属可读性自动归位（默认 auto：远离所属器件的位号在所属器件四周就近放置）。
   state.designatorAlignMode = planLib.normalizeDesignatorAlignMode(
     flagString(flags, 'designator-align') || process.env.JLC_DESIGNATOR_ALIGN || 'auto'
@@ -2626,6 +2939,11 @@ function buildPlanWithAutoRepair(state, overrides) {
     copperPourNet: state.copperPourNet,
     copperPourLayers: state.copperPourLayers,
     copperPourInsetMil: state.copperPourInsetMil,
+    boardFitMode: state.boardFitMode,
+    boardFitMarginMil: state.boardFitMarginMil,
+    boardCornerRadius: state.boardCornerRadius,
+    thermalViaMode: state.thermalViaMode,
+    thermalViasPerPad: state.thermalViasPerPad,
     designatorAlignMode: state.designatorAlignMode,
     routingOptimizeMode: state.routingOptimizeMode,
     maxRoutingRewrites: state.maxRoutingRewrites,
