@@ -1084,9 +1084,68 @@ test('PCB 布局门禁回滚：apply-plan 含确定性恢复助手且失败后�
   assert.ok(branchStart > 0, '必须存在 pcb.apply_layout_plan 执行分支');
   const nextBranch = src.indexOf("} else if (action.type === 'pcb.modify_attribute') {", branchStart);
   const branch = src.slice(branchStart, nextBranch > 0 ? nextBranch : branchStart + 12000);
-  assert.ok(/__pcbGateRollback\(baselinePositions,\s*(groupCommitted \? null : )?groupId\)/.test(branch), '布局动作 catch 必须使用确定性回滚');
+  assert.ok(/__pcbGateRollback\(baselinePositions,\s*(groupCommitted \? null : )?groupId(?:,\s*copperBaseline)?\)/.test(branch), '布局动作 catch 必须使用确定性回滚');
   assert.ok(branch.includes('result.isolatedFailure = true'), '干净恢复必须标记 isolatedFailure');
   assert.ok(branch.includes('return result;'), '隔离回滚后必须提前返回，避免被成功路径覆盖');
+});
+
+test('重布线质量保持：自动补回 GND 缝合/散热过孔且约束输出不新增锐角（不新增规则/动作/开关）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = 'const LIVE_APPLIER = `';
+  const start = src.indexOf(marker);
+  assert.ok(start > 0, 'LIVE_APPLIER 必须存在');
+  const ends = [src.indexOf('\n`;', start), src.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
+  assert.ok(ends.length > 0, 'LIVE_APPLIER 模板结束标记缺失');
+  const body = src.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
+  assert.ok(body.length > 10000, 'LIVE_APPLIER 提取失败');
+  assert.ok(!body.includes('`'), '注入脚本内禁止模板反引号');
+  assert.ok(!/\$\{/.test(body), '注入脚本内禁止模板插值');
+  assert.doesNotThrow(() => new Function('return (async () => {' + body + '})'), 'LIVE_APPLIER 必须语法可编译');
+  for (const fn of [
+    'function __isGroundNetName',
+    'function __acuteStatsFromLineRows',
+    'async function __captureCopperBaseline',
+    'async function __restoreGndStitchingVias',
+    'async function __routingAcuteStats',
+    'async function __enforceRerouteQualityGate',
+    'async function __restoreBaselineCopper'
+  ]) {
+    assert.ok(body.includes(fn), '缺少重布线质量保持助手: ' + fn);
+  }
+  // 四个清线重布分支：重布前抓基线 → 重布 → 质量门禁（补 GND 过孔 + 锐角不超基线）→ 回滚精确恢复。
+  assert.strictEqual((body.match(/const copperBaseline = await __captureCopperBaseline\(\);/g) || []).length, 4, '四个清线重布分支都必须先抓取铜箔基线');
+  assert.strictEqual((body.match(/await __enforceRerouteQualityGate\(copperBaseline\)/g) || []).length, 4, '四个清线重布分支都必须执行质量门禁');
+  assert.strictEqual((body.match(/if \(!rerouteQuality\.guard\.ok\)/g) || []).length, 4, '锐角超基线必须拒绝落盘');
+  assert.strictEqual((body.match(/autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline\)/g) || []).length, 4, '锐角门禁必须在 autoRouting 之后、重建铺铜之前执行');
+  assert.ok((body.match(/__restoreBaselineCopper\(copperBaseline\)/g) || []).length >= 4, '回滚路径必须优先按基线精确恢复走线与 GND 过孔');
+  assert.ok(body.includes('__restoreGndStitchingVias(copperBaseline.vias)'), '兜底重布路径必须补回 GND 缝合/散热过孔');
+  // 与 audit pcb_corner_45deg 同口径的锐角判定函数（去外部依赖后单元测试）。
+  const fnStart = body.indexOf('function __isGroundNetName(net) {');
+  const fnEnd = body.indexOf('\nasync function __captureCopperBaseline', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, '必须存在 __isGroundNetName/__acuteStatsFromLineRows');
+  assert.ok(body.slice(fnStart, fnEnd).includes('function __acuteStatsFromLineRows(rows) {'), '必须存在 __acuteStatsFromLineRows');
+  const helperFactory = new Function(
+    'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
+    + 'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + body.slice(fnStart, fnEnd)
+    + '\nreturn { __acuteStatsFromLineRows, __isGroundNetName };'
+  );
+  const { __acuteStatsFromLineRows, __isGroundNetName } = helperFactory();
+  const rows = (segments) => segments.map(([net, layer, x1, y1, x2, y2]) => ({ net, layer, startX: x1, startY: y1, endX: x2, endY: y2 }));
+  const acuteCase = rows([['GND', 1, 0, 0, 10, 0], ['GND', 1, 10, 0, 20, 0], ['GND', 1, 10, 0, 20, 10]]);
+  assert.strictEqual(__acuteStatsFromLineRows(acuteCase).acuteCount, 1, '45° 分支锐角必须被识别');
+  const rightCase = rows([['GND', 1, 0, 0, 10, 0], ['GND', 1, 10, 0, 20, 0], ['GND', 1, 10, 0, 10, 10]]);
+  assert.strictEqual(__acuteStatsFromLineRows(rightCase).acuteCount, 0, '90° T 形分支不得误判为锐角');
+  const otherNetCase = rows([['GND', 1, 0, 0, 10, 0], ['GND', 1, 10, 0, 20, 0], ['BAT+', 1, 10, 0, 20, 10]]);
+  assert.strictEqual(__acuteStatsFromLineRows(otherNetCase).acuteCount, 0, '不同网络共享端点不得互判');
+  const otherLayerCase = rows([['GND', 1, 0, 0, 10, 0], ['GND', 1, 10, 0, 20, 0], ['GND', 2, 10, 0, 20, 10]]);
+  assert.strictEqual(__acuteStatsFromLineRows(otherLayerCase).acuteCount, 0, '不同铜层共享端点不得互判');
+  for (const net of ['GND', 'AGND', 'PGND', 'VSS', 'VEE', 'GROUND', '0V', 'gnd']) {
+    assert.ok(__isGroundNetName(net), '地网名必须命中: ' + net);
+  }
+  for (const net of ['VCC', 'VBUS', 'BAT+', 'SIG', '']) {
+    assert.ok(!__isGroundNetName(net), '非地网名不得命中: ' + net);
+  }
 });
 
 test('PCB 布局回读：run.js 对 isolated+rolledBack+干净 DRC 判通过（与 move_component 同口径）', () => {

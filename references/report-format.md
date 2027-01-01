@@ -85,7 +85,7 @@ DFM 必须原样保留并展示：
 
 未执行或被跳过的动作也要保留条目和原因，不能只展示成功动作。
 
-`pcb.modify_attribute` 动作须展示属性原/新值与身份字段核对结果，涉及位号时同时展示位号原/新位置与文本框、运动前后碰撞和越界核验结果；`sch.add_rectangle` 须展示从左上角起的 8 字段参数、页面范围、创建前后矩形 ID 集合恰好新增一个的证据、独立 `get()` 回读结果，以及完整内容覆盖/冲突/标题策略/标题栏障碍避让证据；受控 `sch.remove_rectangle` 须展示来源历史文件、记录几何/样式、目标旧框实时读回、删除前后 ID 集合变化、独立回读与强制新会话回读结果。两类动作均须通过强制新会话按 `PrimitiveId` 回读全部声明字段，且 `pcb.modify_attribute` 须确认 `PrimitiveId/ParentPrimitiveId` 未变化。
+`pcb.modify_attribute` 动作须展示属性原/新值与身份字段核对结果，涉及位号时同时展示位号原/新位置与文本框、运动前后碰撞和越界核验结果；`sch.add_rectangle` 须展示从左上角起的 8 字段参数、页面范围、创建前后矩形 ID 集合恰好新增一个的证据、独立 `get()` 回读结果，以及完整内容覆盖/冲突/标题策略/标题栏障碍避让证据；受控 `sch.remove_rectangle` 须展示来源历史文件、记录几何/样式、目标旧框实时读回、删除前后 ID 集合变化、独立回读与强制新会话回读结果。两类动作均须通过强制新会话按 `PrimitiveId` 回读全部声明字段，且 `pcb.modify_attribute` 须确认 `PrimitiveId/ParentPrimitiveId` 未变化。清线重布类动作（`pcb.apply_layout_plan`、`pcb.auto_relayout`、`pcb.move_component`、`pcb.modify_silk` 降级移动）在动作日志/返回值中保留重布线质量证据：`gndViaRestore`（基线 GND 过孔数、已存在/自动补回数、坐标与错误）、`acuteGuard`（基线/当前锐角数、斜角数、样本；`ok=false` 表示锐角超基线被拒并回滚）、回滚时的 `copperRestore`（删除/重建走线与过孔数、`geometryVerified/viaVerified`、逐网长度差异）以及 `postRestoreDrc`；若同会话 `postRestoreDrc` 为批量重建走线的连接性缓存假阳性（仅 `No Connection`），报告须注明最终以强制新会话回读 `afterSnapshot.pcb.drc` 为准，不得把假阳性写成动作失败或把未验证恢复写成成功。
 
 ## 模块布局结论
 
