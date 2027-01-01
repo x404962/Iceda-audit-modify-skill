@@ -1148,6 +1148,24 @@ test('重布线质量保持：自动补回 GND 缝合/散热过孔且约束输�
   }
 });
 
+test('重布线前恢复 GND 过孔（方案一）：四个清线重布分支均在 autoRouting 前恢复并留证', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = 'const LIVE_APPLIER = `';
+  const start = src.indexOf(marker);
+  assert.ok(start > 0, 'LIVE_APPLIER 必须存在');
+  const ends = [src.indexOf('\n`;', start), src.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
+  assert.ok(ends.length > 0, 'LIVE_APPLIER 模板结束标记缺失');
+  const body = src.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
+  assert.ok(!body.includes('`') && !/\$\{/.test(body), '注入脚本内禁止模板反引号与插值');
+  // 必须在 clearRouting 之后、autoRouting 之前恢复基线 GND 缝合/散热过孔，避免布线器把走线布到过孔/钻孔位置。
+  const preRouteCall = /(?:const )?preRouteViaRestore = await __restoreGndStitchingVias\(copperBaseline\.vias\);/g;
+  assert.strictEqual((body.match(preRouteCall) || []).length, 4, '四个清线重布分支（apply_layout_plan/auto_relayout/move_component/modify_silk 降级）都必须在 autoRouting 前恢复基线 GND 过孔');
+  const preRouteBeforeRouting = /(?:const )?preRouteViaRestore = await __restoreGndStitchingVias\(copperBaseline\.vias\);[\s\S]{0,320}?autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)/g;
+  assert.strictEqual((body.match(preRouteBeforeRouting) || []).length, 4, 'GND 过孔恢复必须发生在 autoRouting 之前（四个分支逐一匹配）');
+  assert.ok((body.match(/preRouteViaRestore:/g) || []).length >= 6, '成功/回滚 returnValue 必须输出 preRouteViaRestore 证据（含恢复数量/错误）');
+  assert.ok(body.includes('const gndViaRestore = await __restoreGndStitchingVias(copperBaseline && copperBaseline.vias);'), '后置质量门禁仍须幂等复核 GND 过孔齐全');
+});
+
 test('PCB 布局回读：run.js 对 isolated+rolledBack+干净 DRC 判通过（与 move_component 同口径）', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
   const fnStart = src.indexOf('function readbackPcbRelayout');
