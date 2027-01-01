@@ -3291,6 +3291,40 @@ function __drcNewViolations(baseDrc, curDrc) {
   return added;
 }
 
+// 2027-01-01：走线精简改变铜线几何后，既有铺铜成品（Copper Region(Filled)）仍是旧轮廓；
+// 同会话 checkDetailed 不感知该差异，保存后新会话会报 Track 与 Filled Region 重叠（copperThickness1oz
+// Safe Spacing minDistance=0）。因此删旧/建新走线后、DRC 门禁前必须逐一 rebuildCopperRegion 重建成品铜皮。
+async function __rebuildPcbPours() {
+  let pourObjects = [];
+  try {
+    pourObjects = await __getAll(() => eda.pcb_PrimitivePour.getAll(), 3);
+  } catch (listError) {
+    return { ok: false, pourCount: 0, rebuilt: [], errors: ['铺铜列表读取失败: ' + __errorText(listError)] };
+  }
+  const pours = Array.isArray(pourObjects) ? pourObjects : [];
+  const rebuilt = [];
+  const errors = [];
+  for (const pour of pours) {
+    const id = pour && typeof pour.getState_PrimitiveId === 'function' ? __text(pour.getState_PrimitiveId()) : '';
+    try {
+      if (!pour || typeof pour.rebuildCopperRegion !== 'function') throw new Error('铺铜对象缺少 rebuildCopperRegion');
+      const out = await pour.rebuildCopperRegion();
+      rebuilt.push({
+        primitiveId: id,
+        ok: true,
+        pouredId: out && typeof out.getState_PrimitiveId === 'function' ? __text(out.getState_PrimitiveId()) : id
+      });
+      await __sleep(400);
+    } catch (rebuildError) {
+      const message = __errorText(rebuildError);
+      rebuilt.push({ primitiveId: id, ok: false, error: message });
+      errors.push((id || 'unknown') + ': ' + message);
+    }
+  }
+  if (pours.length) await __sleep(1200);
+  return { ok: errors.length === 0, pourCount: pours.length, rebuilt, errors };
+}
+
 // 2026-12-30：PCB 布局类动作 DRC 门禁失败后的确定性恢复。
 // 实测 4.1.93 的 rollbackCommandGroup 不能可靠撤销 autoRouting（器件坐标回位但新走线残留，
 // 保存后新会话仍报 Track-Pad 间距 DRC）。因此无论命令组回滚返回什么，都：
@@ -3766,16 +3800,23 @@ async function __executeAction(action, precheck) {
       }
       result.before = beforeStates.map((item) => __clean(item, 0));
       let groupId = null;
+      let groupCommitted = false;
+      let groupCommitResult = null;
+      let groupError = null;
       try {
         if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
           const group = await eda.pcb_Document.beginCommandGroup('jlc-routing-beautify');
           groupId = group && group.groupId ? group.groupId : null;
         }
-      } catch (groupError) { groupId = null; }
+      } catch (groupErrorCaught) {
+        groupId = null;
+        groupError = __errorText(groupErrorCaught);
+      }
       let createdIds = [];
       let deleteInfo = null;
       let drc = null;
       let baselineDrc = null;
+      let pourRebuild = null;
       try { baselineDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true }); } catch (baseDrcError) { baselineDrc = null; }
       const baselineDrcTotal = baselineDrc && __finite(baselineDrc.totalCount) !== null ? __finite(baselineDrc.totalCount) : null;
       const preActionObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
@@ -3809,6 +3850,26 @@ async function __executeAction(action, precheck) {
               && __text(st.Net) === routingNet && __finite(st.Layer) === routingLayer;
           })
           .map((st) => __text(st.PrimitiveId));
+        // 先按新走线重建既有铺铜成品，再做官方 DRC 门禁；铺铜重建失败视为门禁失败进入回滚。
+        pourRebuild = await __rebuildPcbPours();
+        if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+          throw new Error('走线精简后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+        }
+        // 2027-01-01 实测：未提交命令组内的 DRC 会把待处理铜皮判为旧填充区（提交后 0 违规），
+        // 因此先提交命令组再跑官方 DRC 增量门禁；提交失败视为门禁失败进入回滚。
+        if (groupId) {
+          try {
+            groupCommitResult = await eda.pcb_Document.commitCommandGroup(groupId);
+            groupCommitted = groupCommitResult !== false;
+          } catch (commitErrorCaught) {
+            groupCommitted = false;
+            groupError = __errorText(commitErrorCaught);
+          }
+          if (!groupCommitted) {
+            throw new Error('走线精简命令组提交失败，无法保证改动持久化: ' + (groupError || 'unknown'));
+          }
+          await __sleep(400);
+        }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : null;
         const newViolations = __drcNewViolations(baselineDrc, drc);
@@ -3820,11 +3881,24 @@ async function __executeAction(action, precheck) {
         if (!drc || newViolations.length > 0) {
           throw new Error('走线精简后新增 DRC 违规 ' + newViolations.length + ' 个（基线违规 ' + (baselineDrcTotal === null ? '未取得' : baselineDrcTotal) + '，当前 ' + (drcTotal === null ? '未取得' : drcTotal) + '；' + newViolations.slice(0, 3).join(' / ') + '；' + detail + '），恢复旧走线');
         }
-        if (groupId) {
-          try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (commitError) { /* 不影响已生效几何 */ }
-        }
       } catch (gateError) {
-        // 显式恢复：删除本轮新建线段（含 EDA 自动分割产生的新段）→ 按基线几何重建旧段 → DRC 复检。
+        // 显式恢复：删除本轮新建线段（含 EDA 自动分割产生的新段）→ 按基线几何重建旧段 → 重建铺铜 → DRC 复检。
+        // 命令组若尚未提交（失败发生在提交前）先关闭，避免未提交组污染后续动作与最终保存。
+        if (groupId && !groupCommitted) {
+          try {
+            const closeRaw = await eda.pcb_Document.commitCommandGroup(groupId);
+            groupCommitted = closeRaw !== false;
+          } catch (closeError) {
+            try { await eda.pcb_Document.rollbackCommandGroup(groupId); } catch (rollbackGroupError) { /* 尽力关闭 */ }
+          }
+        }
+        let rollbackGroupId = null;
+        try {
+          if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
+            const rollbackGroup = await eda.pcb_Document.beginCommandGroup('jlc-routing-beautify-rollback');
+            rollbackGroupId = rollbackGroup && rollbackGroup.groupId ? rollbackGroup.groupId : null;
+          }
+        } catch (rollbackBeginError) { rollbackGroupId = null; }
         const rollbackDeleteIds = new Set(createdIds);
         try {
           const nowObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
@@ -3854,7 +3928,16 @@ async function __executeAction(action, precheck) {
             }
           } catch (restoreError) { /* 尽力恢复，复检 DRC 判定 */ }
         }
-        await __sleep(500);
+        await __sleep(300);
+        const postRestorePourRebuild = await __rebuildPcbPours();
+        let rollbackGroupCommitted = false;
+        if (rollbackGroupId) {
+          try {
+            const rollbackCommitRaw = await eda.pcb_Document.commitCommandGroup(rollbackGroupId);
+            rollbackGroupCommitted = rollbackCommitRaw !== false;
+          } catch (rollbackCommitError) { rollbackGroupCommitted = false; }
+          await __sleep(400);
+        }
         let postDrc = null;
         try {
           postDrc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
@@ -3875,6 +3958,11 @@ async function __executeAction(action, precheck) {
           createdIds: [],
           rolledBack: true,
           restoredLines: recreated,
+          pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
+          postRestorePourRebuild: __clean(postRestorePourRebuild, 0),
+          commandGroup: groupId ? (groupCommitted ? 'committed' : 'unavailable') : 'unavailable',
+          commandGroupError: groupError,
+          rollbackCommandGroup: rollbackGroupId ? (rollbackGroupCommitted ? 'committed' : 'unavailable') : 'unavailable',
           baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
           gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), newViolationCount: __drcNewViolations(baselineDrc, drc).length, violations: __drcViolationBrief(drc) } : null,
           postRestoreDrc: postDrc ? { state: __text(postDrc.state), totalCount: postTotal, newViolationCount: postNew.length, violations: __drcViolationBrief(postDrc) } : null
@@ -3899,9 +3987,12 @@ async function __executeAction(action, precheck) {
         createdIds,
         createdCount: createdIds.length,
         deleteResult: deleteInfo,
+        pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
         baselineDrc: baselineDrc ? { state: __text(baselineDrc.state), totalCount: baselineDrcTotal } : null,
         drc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), newViolationCount: __drcNewViolations(baselineDrc, drc).length, violations: __drcViolationBrief(drc) } : null,
-        commandGroup: groupId ? 'committed' : 'unavailable'
+        commandGroup: groupId ? (groupCommitted ? 'committed' : 'unavailable') : 'unavailable',
+        commandGroupCommit: __clean(groupCommitResult, 0),
+        commandGroupError: groupError
       };
       result.after = result.returnValue;
       result.readbackValid = true;

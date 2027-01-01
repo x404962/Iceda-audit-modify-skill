@@ -293,6 +293,72 @@ async function __attachBBoxes(objects, getBox, label) {
   return out;
 }
 
+// 2027-01-01：CLI 沙箱内没有 Node 侧 common 模块，圆角矩形源解析必须在采集脚本内自包含实现
+// （与 common.roundedRectPathPoints 同口径：['R', leftX, topY, width, height, rotation, radius]，
+// x=左边界、y=上边界 maxY、height 向下；非 0 旋转按矩形中心旋转近似，仅用于包围盒/内容分析）。
+function __roundedRectPathPoints(source) {
+  if (!Array.isArray(source) || source.length < 7) return null;
+  const head = source[0] === null || source[0] === undefined ? '' : String(source[0]).trim().toUpperCase();
+  if (head !== 'R') return null;
+  const num = (value) => {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  const left = num(source[1]);
+  const top = num(source[2]);
+  const width = num(source[3]);
+  const height = num(source[4]);
+  const rotationRaw = num(source[5]);
+  const radiusRaw = num(source[6]);
+  if ([left, top, width, height].some((v) => v === null) || !(width > 0) || !(height > 0)) return null;
+  const minX = left;
+  const maxX = left + width;
+  const minY = top - height;
+  const maxY = top;
+  const radius = Math.max(0, Math.min(radiusRaw === null ? 0 : radiusRaw, width / 2, height / 2));
+  const snap = (value) => (Math.abs(value) < 1e-9 ? 0 : value);
+  let points = [];
+  if (radius <= 0) {
+    points = [[minX, minY], [maxX, minY], [maxX, maxY], [minX, maxY], [minX, minY]];
+  } else {
+    const corners = [
+      { cx: maxX - radius, cy: minY + radius, start: -90, end: 0 },
+      { cx: maxX - radius, cy: maxY - radius, start: 0, end: 90 },
+      { cx: minX + radius, cy: maxY - radius, start: 90, end: 180 },
+      { cx: minX + radius, cy: minY + radius, start: 180, end: 270 }
+    ];
+    const steps = 8;
+    for (const corner of corners) {
+      for (let i = 0; i <= steps; i += 1) {
+        const angle = (corner.start + (corner.end - corner.start) * (i / steps)) * Math.PI / 180;
+        points.push([
+          snap(corner.cx + Math.cos(angle) * radius),
+          snap(corner.cy + Math.sin(angle) * radius)
+        ]);
+      }
+    }
+    points.push(points[0].slice());
+  }
+  const rotation = rotationRaw === null ? 0 : rotationRaw;
+  if (Math.abs(rotation) > 1e-9) {
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const radians = rotation * Math.PI / 180;
+    const cos = Math.cos(radians);
+    const sin = Math.sin(radians);
+    points = points.map(([px, py]) => {
+      const dx = px - centerX;
+      const dy = py - centerY;
+      return [
+        snap(centerX + dx * cos - dy * sin),
+        snap(centerY + dx * sin + dy * cos)
+      ];
+    });
+  }
+  return points;
+}
+
 function __lineFallbackBox(row) {
   if (!row) return null;
   const x1 = Number(row.StartX);
@@ -319,7 +385,7 @@ function __polylineFallbackBox(row) {
     : Array.isArray(polygon) ? polygon : [];
   // 2027-01-01：API 缺 BBox 时的兜底：识别圆角矩形源 ['R', leftX, topY, width, height, rotation, radius]，
   // 避免把 width/height/radius 当坐标点导致板框 BBox 失真。
-  const roundedPoints = common.roundedRectPathPoints(source);
+  const roundedPoints = __roundedRectPathPoints(source);
   if (roundedPoints && roundedPoints.length) {
     const roundedBox = __bboxOfPoints(roundedPoints, 0);
     if (roundedBox) {
@@ -395,7 +461,7 @@ function __parsePolyPath(path, strokeWidth) {
   const source = Array.isArray(path) ? path.slice() : [];
   const width = Math.max(0, __number(strokeWidth) || 0);
   // 2027-01-01：圆角矩形源 ['R', leftX, topY, width, height, rotation, radius] 直接离散为闭合路径。
-  const roundedPoints = common.roundedRectPathPoints(source);
+  const roundedPoints = __roundedRectPathPoints(source);
   if (roundedPoints && roundedPoints.length >= 4) {
     const roundedBBox = __bboxOfPoints(roundedPoints, width);
     const roundedCenterline = __bboxOfPoints(roundedPoints, 0);

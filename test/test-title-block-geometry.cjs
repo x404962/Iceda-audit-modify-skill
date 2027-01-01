@@ -2135,6 +2135,17 @@ test('布线精简：审计规则 pcb_routing_clean 自动给出几何指标/候
   assert.ok(applySrc.includes("eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 })"), 'autoRouting 必须显式 45° 选项');
   const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
   assert.ok(applySrc.includes('__drcNewViolations') && applySrc.includes('__drcViolationSignatures'), '走线精简必须使用基线 DRC 增量门禁而非假设基线为 0');
+  // 2027-01-01 回归：既有铺铜成品不会跟随新走线自动更新，必须在 DRC 门禁前与回滚后重建，否则新会话报 Track/Filled Region 重叠
+  assert.ok(/async function __rebuildPcbPours[\s\S]{0,900}rebuildCopperRegion/.test(applySrc), '必须实现 __rebuildPcbPours 铺铜成品重建助手');
+  const beautifyIdx = applySrc.lastIndexOf("action.type === 'pcb.beautify_routing'");
+  const copperIdx = applySrc.indexOf("action.type === 'pcb.add_copper_pour'", beautifyIdx);
+  const beautifyBranch = applySrc.slice(beautifyIdx, copperIdx > beautifyIdx ? copperIdx : beautifyIdx + 8000);
+  assert.ok(beautifyBranch.includes('__rebuildPcbPours') && beautifyBranch.includes('postRestorePourRebuild'), '走线精简必须在 DRC 门禁前与回滚重建旧线后重建既有铺铜成品');
+  // 2027-01-01 回归：未提交命令组内 DRC 会误判铺铜（提交后为 0），且失败路径遗留未提交组会丢弃后续动作保存
+  const commitIdx = beautifyBranch.indexOf('commitCommandGroup(groupId)');
+  const gateIdx = beautifyBranch.indexOf('drc = await eda.pcb_Drc.checkDetailed');
+  assert.ok(commitIdx > 0 && gateIdx > commitIdx, '走线精简必须先提交命令组再执行最终 DRC 门禁');
+  assert.ok(beautifyBranch.includes('beginCommandGroup(\'jlc-routing-beautify-rollback\')') && beautifyBranch.includes('rollbackCommandGroup'), '失败回滚必须关闭原命令组并在独立命令组内提交恢复改动');
   assert.ok(runSrc.includes('drcNewViolations') && runSrc.includes('after.drc.newViolations'), '回读必须按相对基线新增违规校验');
   assert.ok(runSrc.includes('function readbackPcbBeautifyRouting'), 'run.js 必须有走线精简回读器');
   assert.ok(runSrc.includes("action.type === 'pcb.beautify_routing'"), 'readback 必须分派走线精简');
@@ -2418,6 +2429,12 @@ test('复核要点 N1/N2/N3：报告状态映射、默认优先级、旋转焊�
   const snapshotSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'snapshot.js'), 'utf8');
   assert.ok(/function __polylineFallbackBox[\s\S]{0,900}roundedRectPathPoints/.test(snapshotSrc), 'snapshot.__polylineFallbackBox 必须识别 R 圆角矩形源');
   assert.ok(/function __parsePolyPath[\s\S]{0,700}roundedRectPathPoints/.test(snapshotSrc), 'snapshot.__parsePolyPath 必须识别 R 圆角矩形源');
+  // 采集脚本由 CLI 沙箱执行，不能引用 Node 侧 common（2027-01-01 实测 "common is not defined" 回归）
+  assert.ok(snapshotSrc.includes('function __roundedRectPathPoints'), '沙箱采集脚本必须自包含 __roundedRectPathPoints');
+  const fallbackBody = (snapshotSrc.match(/function __polylineFallbackBox[\s\S]*?\n}\n/) || [''])[0];
+  assert.ok(fallbackBody && !/\bcommon\./.test(fallbackBody), '沙箱采集 __polylineFallbackBox 不得引用 common');
+  const polyPathBody = (snapshotSrc.match(/function __parsePolyPath[\s\S]*?\n}\n/) || [''])[0];
+  assert.ok(polyPathBody && !/\bcommon\./.test(polyPathBody), '沙箱采集 __parsePolyPath 不得引用 common');
 
   // N3f 源码守卫：audit 不再维护重复散热候选筛选循环
   const auditSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'audit.js'), 'utf8');
