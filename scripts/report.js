@@ -822,13 +822,13 @@ function renderRoutingOptimizeSection(d, push) {
     .filter((action) => action && action.type === 'pcb.apply_layout_plan');
   push('## 布线整洁度、45° 精简与路由感知布局', '');
   push(`- 规则 \`pcb_routing_clean\` 状态：修改前 ${code(beforeRule ? beforeRule.status : '未取得')} → 修改后 ${code(afterRule ? afterRule.status : '未取得')}（无修改轮次时以巡检/基线状态为准：${code(rule ? rule.status : '未取得')}）。`);
-  const fmtT = (m) => `走线 ${show(m.copperLineCount !== undefined ? m.copperLineCount : m.lineCount)} 段/总长 ${show(m.totalLength)}mil/几何弯折 ${show(m.bendCounts && m.bendCounts.bends)} 个（45° ${show(m.bendCounts && m.bendCounts.diagonal45)}、直角 ${show(m.bendCounts && m.bendCounts.right)}、锐角 ${show(m.bendCounts && m.bendCounts.acute)}、斜角 ${show(m.bendCounts && m.bendCounts.oblique)}）/不必要弯折 ${show(m.unnecessaryBendCount)}/非45°线段 ${show(m.nonOctilinearSegmentCount)}/微短段 ${show(m.microSegmentCount)}/八方向绕行比 ${show(m.octilinearDetourRatio)}/异网走线穿越器件本体 ${show(m.traceComponentInterferenceCount)} 段（${show(m.traceComponentInterferenceComponentCount)} 个器件）`;
+  const fmtT = (m) => `走线 ${show(m.copperLineCount !== undefined ? m.copperLineCount : m.lineCount)} 段/总长 ${show(m.totalLength)}mil/几何弯折 ${show(m.bendCounts && m.bendCounts.bends)} 个（45° ${show(m.bendCounts && m.bendCounts.diagonal45)}、直角 ${show(m.bendCounts && m.bendCounts.right)}、锐角 ${show(m.bendCounts && m.bendCounts.acute)}、斜角 ${show(m.bendCounts && m.bendCounts.oblique)}）/不必要弯折 ${show(m.unnecessaryBendCount)}/非45°线段 ${show(m.nonOctilinearSegmentCount)}/微短段 ${show(m.microSegmentCount)}/八方向绕行比 ${show(m.octilinearDetourRatio)}/同侧铜层异网走线穿越器件本体 ${show(m.traceComponentInterferenceCount)} 段（${show(m.traceComponentInterferenceComponentCount)} 个器件）`;
   if (beforeRule) push(`- 修改前基线：${fmtT(bm)}。`);
   if (afterRule && afterRule !== beforeRule) push(`- 修改后复检：${fmtT(am)}。`);
   if (rb) {
     const s = rb.summary || {};
-    push(`- 本次计划（\`--pcb-routing-optimize ${show(rb.mode)}\`）：检测到 ${show(s.candidateCount)} 处可安全精简候选，本轮计划动作 ${show(s.plannedCount)} 个（每轮上限），顺延 ${show(s.deferredCount)} 个；全量候选预估缩短 ${show(s.totalGainMil)} mil（${show(s.totalOldLength)}→${show(s.totalNewLength)} mil）、减少 ${show((s.totalOldBends || 0) - (s.totalNewBends || 0))} 个弯折（${show(s.totalOldBends)}→${show(s.totalNewBends)}）。`);
-    push(`- 安全口径：仅重写同网同层、两端锚点（焊盘/过孔/分支/端点）之间的无分支子链；候选用最短八方向（45°/90°）路径，且长度不增加、弯折不增加、与原走廊/障碍保持间距；执行端按“删旧段→建新段→官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）→失败恢复旧段并复检”事务处理，回读按新会话几何覆盖与相对基线无新增违规校验。启用命令：${code(rb.enableCommand || 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto')}。`);
+    push(`- 本次计划（\`--pcb-routing-optimize ${show(rb.mode)}\`）：检测到 ${show(s.candidateCount)} 处可安全精简候选，本轮计划动作 ${show(s.plannedCount)} 个（每轮上限），顺延 ${show(s.deferredCount)} 个；全量候选净长度变化 ${show(s.totalGainMil)} mil（${show(s.totalOldLength)}→${show(s.totalNewLength)} mil）、弯折变化 ${show((s.totalNewBends || 0) - (s.totalOldBends || 0))} 个（${show(s.totalOldBends)}→${show(s.totalNewBends)}）；其中锐角拐角修复 ${show(s.acuteRepairCount || 0)} 处（长度上限 +40mil/处，合计增加 ${show(s.totalAcuteRepairExtraMil || 0)} mil）。`);
+    push(`- 安全口径：常规精简仅重写同网同层、两端锚点（焊盘/过孔/分支/端点）之间的无分支子链，路径保持最短八方向（45°/90°）、长度不增、弯折不增、不新增微短段、与原走廊/障碍保持间距；锐角修复针对共享端点 <75° 的接入角，允许有界长度增量（≤40mil/处且 ≤1.5 倍）、弯折夹角至多 +1，且新射线与其余分支夹角须为 90°/135°/180°、其它锚点不新增锐角/斜角；执行端按“删旧段→建新段→重建既有铺铜成品→提交命令组→官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）→失败恢复旧段并重建铺铜复检”事务处理，回读按新会话几何覆盖与相对基线无新增违规校验。启用命令：${code(rb.enableCommand || 'node scripts/run.js <工程.eprj3> --mode modify --pcb-routing-optimize auto')}。`);
     if (rb.suppressedByReroute) {
       push('- 同一计划包含会清线重布的器件移动/布局动作：本轮先执行重布，布线精简候选顺延到下一轮基于新快照继续。');
     }
@@ -837,7 +837,7 @@ function renderRoutingOptimizeSection(d, push) {
     }
     const cands = Array.isArray(rb.candidates) ? rb.candidates : [];
     if (cands.length) {
-      push('', '| 网络 | 层 | 锚点起止(mil) | 旧长→新长(mil) | 旧弯→新弯 | 缩短(mil) | 改写原因 |');
+      push('', '| 网络 | 层 | 锚点起止(mil) | 旧长→新长(mil) | 旧弯→新弯 | 长度变化(mil) | 改写原因 |');
       push('| --- | ---: | --- | --- | --- | ---: | --- |');
       for (const item of cands.slice(0, 80)) {
         push(`| ${inline(item.net)} | ${item.layer} | (${item.from && item.from.x},${item.from && item.from.y})→(${item.to && item.to.x},${item.to && item.to.y}) | ${item.oldLength}→${item.newLength} | ${item.oldBends}→${item.newBends} | ${item.gainMil} | ${inline((item.reasons || []).join('+'))} |`);
@@ -862,8 +862,8 @@ function renderRoutingOptimizeSection(d, push) {
   if (layout) {
     const mode = layout.mode || (d.plan && d.plan.routingBeautify && d.plan.routingBeautify.mode) || 'advise';
     push('', `### 路由感知器件布局建议（pcb-layout-advice/v1）`, '');
-    push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
-    push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
+    push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
+    push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；同侧铜层异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
     push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端 clearRouting→批量移动→autoRouting(显式 45°)→DRC=0 硬门禁，失败自动回滚）。`);
     if (layoutActions.length) {
       push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);

@@ -2621,9 +2621,11 @@ function auditSnapshot(snapshot, options) {
   const routingBeautify = routingAnalysis.beautify;
   const routingInterference = routingAnalysis.interference;
   const routingIssueCount = routingBeautify.candidateCount;
+  // 仅当存在“可安全处理候选 / 非 45°/90° 线段 / 同侧穿越干扰”时告警；
+  // 被障碍约束而无法安全优化的绕行与微短段保留为指标证据，不再形成永久不可操作告警。
   const routingStatus = routingAnalysis.lineCount === 0
     ? 'not_applicable'
-    : (routingIssueCount > 0 || routingAnalysis.unnecessaryBendCount > 0 || routingInterference.crossingLineCount > 0)
+    : (routingIssueCount > 0 || routingAnalysis.nonOctilinearSegmentCount > 0 || routingInterference.crossingLineCount > 0)
       ? 'warning'
       : 'pass';
   rules.push(makeRule({
@@ -2650,7 +2652,7 @@ function auditSnapshot(snapshot, options) {
         lowerBound: routingAnalysis.lowerBound,
         detourSamples: routingAnalysis.detourSamples
       }),
-      evidence('pcb.lines+components.pads', `安全可精简候选 ${routingBeautify.candidateCount} 处：预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折（旧总长 ${routingBeautify.totalOldLength}→新 ${routingBeautify.totalNewLength} mil）；异网走线穿越器件焊盘包围盒 ${routingInterference.crossingLineCount} 段、涉及 ${routingInterference.affectedComponentCount} 个器件。`, {
+      evidence('pcb.lines+components.pads', `安全可处理候选 ${routingBeautify.candidateCount} 处：净长度变化 ${routingBeautify.totalGainMil} mil（旧总长 ${routingBeautify.totalOldLength}→新 ${routingBeautify.totalNewLength} mil）、弯折变化 ${routingBeautify.totalNewBends - routingBeautify.totalOldBends}；其中锐角拐角修复 ${routingBeautify.acuteRepairCount || 0} 处（合计增加 ${routingBeautify.totalAcuteRepairExtraMil || 0} mil）；同侧铜层异网走线穿越器件焊盘包围盒 ${routingInterference.crossingLineCount} 段、涉及 ${routingInterference.affectedComponentCount} 个器件。`, {
         beautify: routingBeautify,
         traceComponentInterference: routingInterference,
         policy: '45-degree-shortest-safe-redraw-with-drc-gate',
@@ -2661,7 +2663,7 @@ function auditSnapshot(snapshot, options) {
       ? '当前 PCB 无铜层走线，本项不适用。'
       : routingStatus === 'pass'
         ? '未发现可安全精简的多余弯折/绕行，也未发现异网走线穿越器件本体；走线保持 45°/90° 与较短路径。'
-        : `发现 ${routingAnalysis.unnecessaryBendCount} 个不必要弯折、${routingAnalysis.microSegmentCount} 个微短段，其中 ${routingIssueCount} 处可在官方 DRC 增量门禁（动作前实时 DRC 为基线、基线为 0 时等价 DRC=0）下安全精简（预估缩短 ${routingBeautify.totalGainMil} mil、减少 ${Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends)} 个弯折）；另有 ${routingInterference.affectedComponentCount} 个器件本体被异网走线穿越（${routingInterference.crossingLineCount} 段），可通过 --pcb-layout-optimize on 的路由感知布局建议调整器件位置后整板重布。默认 --pcb-routing-optimize advise 仅输出候选与建议（不删改走线）；显式 --pcb-routing-optimize auto 才生成 pcb.beautify_routing 精简动作（删旧段+建 45°/90° 新段、DRC 增量门禁+失败回滚）；禁用用 off。`,
+        : `发现 ${routingAnalysis.unnecessaryBendCount} 个障碍约束绕行/不必要弯折、${routingAnalysis.microSegmentCount} 个微短段、${routingAnalysis.nonOctilinearSegmentCount} 段非 45°/90° 线段；其中 ${routingIssueCount} 处可在官方 DRC 增量门禁（动作前实时 DRC 为基线、基线为 0 时等价 DRC=0）下安全处理（常规精简净长度变化 ${routingBeautify.totalGainMil} mil；锐角修复 ${routingBeautify.acuteRepairCount || 0} 处，长度增量上限 40mil/处）；另有同侧铜层异网走线穿越 ${routingInterference.affectedComponentCount} 个器件本体（${routingInterference.crossingLineCount} 段），可参考 --pcb-layout-optimize 的路由感知布局建议（默认 advise）。默认 --pcb-routing-optimize advise 仅输出候选与建议（不删改走线）；显式 --pcb-routing-optimize auto 才生成 pcb.beautify_routing 动作（删旧段+建 45°/90° 新段、重建铺铜、DRC 增量门禁+失败回滚）；禁用用 off。`,
     metrics: {
       lineCount: routingAnalysis.lineCount,
       copperLineCount: routingAnalysis.lineCount,
@@ -2675,6 +2677,8 @@ function auditSnapshot(snapshot, options) {
       beautifyCandidateCount: routingBeautify.candidateCount,
       beautifyGainMil: routingBeautify.totalGainMil,
       beautifyBendGain: Math.max(0, routingBeautify.totalOldBends - routingBeautify.totalNewBends),
+      beautifyAcuteRepairCount: routingBeautify.acuteRepairCount || 0,
+      beautifyAcuteRepairExtraMil: routingBeautify.totalAcuteRepairExtraMil || 0,
       traceComponentInterferenceCount: routingInterference.crossingLineCount,
       traceComponentInterferenceComponentCount: routingInterference.affectedComponentCount
     }

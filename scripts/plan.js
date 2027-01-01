@@ -87,7 +87,7 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   ]),
   // 2027-01-01：走线精简（删旧有向线段集合 + 建 45°/90° 新折线；锚点/长度/弯折校验由 validatePlan 执行）。
   'pcb.beautify_routing': new Set([
-    'net', 'layer', 'lineWidth', 'removeLineIds', 'createLines', 'anchors', 'controlled'
+    'net', 'layer', 'lineWidth', 'removeLineIds', 'createLines', 'anchors', 'controlled', 'junctionRepair'
   ]),
   // 2027-01-01：板框适配（收缩+圆角+既有铺铜按新轮廓重建；事务内 DRC=0 硬门禁+失败恢复）。
   'pcb.modify_board_outline': new Set([
@@ -5329,7 +5329,7 @@ function buildPcbRelayoutAction(context) {
 
 // ===== 2027-01-01：走线整洁度自动精简 & 路由感知布局建议 =====
 function routingCandidateBrief(item) {
-  return {
+  const brief = {
     net: item.net,
     layer: item.layer,
     from: item.from,
@@ -5342,6 +5342,10 @@ function routingCandidateBrief(item) {
     bendGain: item.metrics.bendGain,
     reasons: item.reasons.slice()
   };
+  if (item.repairKind) brief.repairKind = item.repairKind;
+  if (item.metrics.lengthDeltaMil !== undefined) brief.lengthDeltaMil = item.metrics.lengthDeltaMil;
+  if (item.acuteRepair) brief.acuteRepair = item.acuteRepair;
+  return brief;
 }
 
 function buildRoutingBeautifyActions(context) {
@@ -5365,7 +5369,9 @@ function buildRoutingBeautifyActions(context) {
           totalNewLength: 0,
           totalOldBends: 0,
           totalNewBends: 0,
-          bendGain: 0
+          bendGain: 0,
+          acuteRepairCount: 0,
+          totalAcuteRepairExtraMil: 0
         },
         skippedReasons: { disabled: 1 },
         candidates: []
@@ -5411,6 +5417,29 @@ function buildRoutingBeautifyActions(context) {
     result.planned.forEach((item) => {
       const first = item.anchors && item.anchors.start ? item.anchors.start : item.fromPolyline[0];
       const last = item.anchors && item.anchors.end ? item.anchors.end : item.fromPolyline[item.fromPolyline.length - 1];
+      const isAcuteRepair = item.repairKind === 'acute-junction';
+      const params = {
+        net: item.net,
+        layer: item.layer,
+        lineWidth: item.lineWidth,
+        removeLineIds: item.removeLineIds.slice(),
+        createLines: item.createLines.map((line) => ({
+          startX: line.startX,
+          startY: line.startY,
+          endX: line.endX,
+          endY: line.endY
+        })),
+        anchors: {
+          start: { x: first.x, y: first.y },
+          end: { x: last.x, y: last.y }
+        },
+        controlled: true
+      };
+      if (isAcuteRepair) params.junctionRepair = true;
+      const deltaMil = item.metrics.lengthDeltaMil !== undefined
+        ? item.metrics.lengthDeltaMil
+        : Number((item.metrics.newLength - item.metrics.oldLength).toFixed(2));
+      const deltaText = `${deltaMil >= 0 ? '+' : ''}${deltaMil}mil`;
       actions.push({
         type: 'pcb.beautify_routing',
         controlled: true,
@@ -5422,34 +5451,20 @@ function buildRoutingBeautifyActions(context) {
           from: item.from,
           to: item.to
         },
-        params: {
-          net: item.net,
-          layer: item.layer,
-          lineWidth: item.lineWidth,
-          removeLineIds: item.removeLineIds.slice(),
-          createLines: item.createLines.map((line) => ({
-            startX: line.startX,
-            startY: line.startY,
-            endX: line.endX,
-            endY: line.endY
-          })),
-          anchors: {
-            start: { x: first.x, y: first.y },
-            end: { x: last.x, y: last.y }
-          },
-          controlled: true
-        },
+        params,
         placement: {
           unit: 'mil',
-          strategy: 'replace-anchor-subchain-octilinear',
+          strategy: isAcuteRepair ? 'repair-acute-junction-octilinear' : 'replace-anchor-subchain-octilinear',
           before: item.fromPolyline,
           after: item.toPolyline,
           metrics: item.metrics,
           reasons: item.reasons.slice()
         },
-        reason: `走线精简：${item.net} L${item.layer} 锚点间 ${item.metrics.oldSegments} 段/${item.metrics.oldLength}mil/${item.metrics.oldBends} 弯 → ${item.metrics.newSegments} 段/${item.metrics.newLength}mil/${item.metrics.newBends} 弯（${item.reasons.join('+')}）；所有新线段保持 45°/90°，仅重写同网同层锚点间子链，官方 DRC=0 硬门禁，失败自动回滚。`,
+        reason: isAcuteRepair
+          ? `锐角拐角修复：${item.net} L${item.layer} 共享端点${item.acuteRepair ? ` (${item.acuteRepair.x},${item.acuteRepair.y})` : ''} 两走线夹角 ${item.acuteRepair ? item.acuteRepair.oldAcuteAngles.join('/') : '锐角'}°，重写紧邻分支 ${item.metrics.oldSegments} 段/${item.metrics.oldLength}mil → ${item.metrics.newSegments} 段/${item.metrics.newLength}mil（长度变化 ${deltaText}，≤+${routingOpt.ACUTE_REPAIR_MAX_EXTRA_MIL}mil 上限）；保持 45°/90°、锚点不变、其它锚点不新增锐角/斜角，官方 DRC 增量门禁，失败自动回滚。`
+          : `走线精简：${item.net} L${item.layer} 锚点间 ${item.metrics.oldSegments} 段/${item.metrics.oldLength}mil/${item.metrics.oldBends} 弯 → ${item.metrics.newSegments} 段/${item.metrics.newLength}mil/${item.metrics.newBends} 弯（${item.reasons.join('+')}）；所有新线段保持 45°/90°，仅重写同网同层锚点间子链，官方 DRC=0 硬门禁，失败自动回滚。`,
         sourceRuleIds: ['pcb_routing_clean', 'pcb_corner_45deg'],
-        expectedChange: `删除 ${item.removeLineIds.length} 段旧走线并创建 ${item.createLines.length} 段 45°/90° 新走线，长度 ${item.metrics.oldLength}→${item.metrics.newLength}mil，弯折 ${item.metrics.oldBends}→${item.metrics.newBends}。`
+        expectedChange: `删除 ${item.removeLineIds.length} 段旧走线并创建 ${item.createLines.length} 段 45°/90° 新走线，长度 ${item.metrics.oldLength}→${item.metrics.newLength}mil（${deltaText}），弯折 ${item.metrics.oldBends}→${item.metrics.newBends}。`
       });
     });
     if (result.deferred.length) {
@@ -5464,9 +5479,12 @@ function buildRoutingBeautifyActions(context) {
       });
     }
   } else if (result.candidates.length) {
+    const acuteText = result.summary.acuteRepairCount
+      ? `，含 ${result.summary.acuteRepairCount} 处锐角拐角修复（合计增加 ${result.summary.totalAcuteRepairExtraMil} mil）`
+      : '';
     skipped.push({
       target: 'pcb.beautify_routing',
-      reason: `检测到 ${result.candidates.length} 处可安全精简的走线（预估缩短 ${result.summary.totalGainMil} mil、减少 ${result.summary.totalOldBends - result.summary.totalNewBends} 个弯折），当前 --pcb-routing-optimize ${mode} 仅输出建议；启用自动精简：--pcb-routing-optimize auto。`,
+      reason: `检测到 ${result.candidates.length} 处可安全处理的走线（净变化 ${result.summary.totalGainMil} mil、弯折变化 ${result.summary.totalOldBends - result.summary.totalNewBends}${acuteText}），当前 --pcb-routing-optimize ${mode} 仅输出建议；启用自动精简：--pcb-routing-optimize auto。`,
       evidence: {
         kind: 'routing-beautify-advice',
         summary: result.summary,
@@ -7669,6 +7687,7 @@ function validatePlan(plan, snapshot) {
       }
     } else if (action.type === 'pcb.beautify_routing') {
       if (params.controlled !== true) errors.push(`${prefix} pcb.beautify_routing 必须 controlled=true`);
+      requireBooleanIfPresent(errors, `${prefix}.params`, params, 'junctionRepair');
       if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框`);
       const net = common.text(params.net);
       if (!net) errors.push(`${prefix}.params.net 必须为非空 string`);
@@ -7763,11 +7782,29 @@ function validatePlan(plan, snapshot) {
             }
             const oldLen = oldTopo.metrics.length;
             const newLen = newTopo.metrics.length;
-            if (newLen > oldLen + 0.1) {
-              errors.push(`${prefix} 新折线长度 ${newLen.toFixed(2)} 超过旧链 ${oldLen.toFixed(2)}，禁止以精简为名增长走线`);
-            }
-            if (!(newLen < oldLen - 0.01 || newTopo.metrics.bends < oldTopo.metrics.bends || !oldTopo.metrics.octilinear)) {
-              errors.push(`${prefix} 新折线未在长度或弯折数上优于旧链，拒绝无效重写`);
+            if (params.junctionRepair === true) {
+              // 锐角修复允许有界长度增量（≤ ACUTE_REPAIR_MAX_EXTRA_MIL），但必须以基线快照实证
+              // “锐角数减少、不新增斜角、弯折夹角至多 +1”，否则拒绝。
+              if (newLen > oldLen + routingOpt.ACUTE_REPAIR_MAX_EXTRA_MIL + 0.1) {
+                errors.push(`${prefix} 锐角修复长度增量 ${(newLen - oldLen).toFixed(2)}mil 超过上限 ${routingOpt.ACUTE_REPAIR_MAX_EXTRA_MIL}mil`);
+              }
+              const assessment = routingOpt.assessJunctionRepair(snapshot.pcb, {
+                net,
+                layer: params.layer,
+                lineWidth: params.lineWidth,
+                removeLineIds: removeIds,
+                createLines
+              });
+              if (!assessment.ok) {
+                errors.push(`${prefix} 锐角修复未通过基线夹角校验：${assessment.issues.join('；')}`);
+              }
+            } else {
+              if (newLen > oldLen + 0.1) {
+                errors.push(`${prefix} 新折线长度 ${newLen.toFixed(2)} 超过旧链 ${oldLen.toFixed(2)}，禁止以精简为名增长走线`);
+              }
+              if (!(newLen < oldLen - 0.01 || newTopo.metrics.bends < oldTopo.metrics.bends || !oldTopo.metrics.octilinear)) {
+                errors.push(`${prefix} 新折线未在长度或弯折数上优于旧链，拒绝无效重写`);
+              }
             }
           }
         }

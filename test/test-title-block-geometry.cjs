@@ -2243,6 +2243,73 @@ test('路由感知布局：非固定器件网格平移缩短 HPWL，固定连接
   assert.ok(routed.skipped.some((s) => s.evidence && s.evidence.kind === 'routing-beautify-deferred-reroute') || routed.routingBeautify.suppressedByReroute === true);
 });
 
+test('走线遗留治理：同侧层干扰过滤、微短段护栏与共享焊盘锐角有界修复通过 validatePlan', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const planLib = require('../scripts/plan.js');
+  const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
+  // 1) 干扰必须同侧铜层：顶层器件下穿过底层走线属正常双面板布线
+  const compPcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 700, maxY: 500 },
+    components: [{ PrimitiveId: 'C_U1', Designator: 'U1', X: 150, Y: 100, Layer: 1, Footprint: { Name: 'SOIC-8' }, Pads: [] }],
+    componentPins: { C_U1: [{ ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'pad-u1' }] },
+    pads: [{ PrimitiveId: 'pad-u1', Net: 'VCC', Layer: 1, X: 150, Y: 100, Pad: ['RECT', 30, 30], Rotation: 0 }],
+    vias: [],
+    lines: [{ PrimitiveId: 'lb', Net: 'BAT', Layer: 2, StartX: 140, StartY: 90, EndX: 165, EndY: 100, LineWidth: 10 }]
+  };
+  const bottomOnly = routingOpt.analyzeTraceComponentInterference(compPcb);
+  assert.strictEqual(bottomOnly.crossingLineCount, 0, '底层走线从顶层器件下方穿过不得计为同侧穿越干扰: ' + JSON.stringify(bottomOnly));
+  const autoLayout = planLib.buildPcbLayoutOptimize({ pcb: compPcb, layoutOptimizeMode: 'auto' });
+  assert.strictEqual(autoLayout.action, null, '仅底层走线穿过顶层器件时布局 auto 不得生成自动移动');
+  const sameSidePcb = JSON.parse(JSON.stringify(compPcb));
+  sameSidePcb.lines.push({ PrimitiveId: 'lt', Net: 'BAT', Layer: 1, StartX: 140, StartY: 90, EndX: 165, EndY: 100, LineWidth: 10 });
+  const sameSide = routingOpt.analyzeTraceComponentInterference(sameSidePcb);
+  assert.strictEqual(sameSide.crossingLineCount, 1, '同层异网走线穿过器件本体仍应计为干扰');
+  assert.strictEqual(sameSide.samples[0].bodyLayer, 1, '干扰样本应标记器件所在层');
+
+  // 2) 微短段护栏：精简候选不得让 <2mil 微短段数量增加
+  assert.ok(/m\.microSegments <= oldMetrics\.microSegments/.test(routingSrc), '精简候选必须拒绝新增微短段');
+
+  // 3) 共享焊盘锐角修复：水平分支 + 45° 分支在焊盘形成 45° 锐角，允许 ≤40mil 有界长度增量重写为直角
+  const acutePcb = {
+    boardBounds: { minX: -100, minY: -100, maxX: 500, maxY: 300 },
+    components: [], vias: [],
+    pads: [
+      { PrimitiveId: 'pad-j', Net: 'GND', Layer: 1, X: 100, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-r', Net: 'GND', Layer: 1, X: 300, Y: 100, Pad: ['RECT', 10, 10], Rotation: 0 },
+      { PrimitiveId: 'pad-u', Net: 'GND', Layer: 1, X: 200, Y: 50, Pad: ['RECT', 10, 10], Rotation: 0 }
+    ],
+    lines: [
+      { PrimitiveId: 'lsib', Net: 'GND', Layer: 1, StartX: 100, StartY: 100, EndX: 300, EndY: 100, LineWidth: 10 },
+      { PrimitiveId: 'lup', Net: 'GND', Layer: 1, StartX: 200, StartY: 50, EndX: 150, EndY: 50, LineWidth: 10 },
+      { PrimitiveId: 'ldiag', Net: 'GND', Layer: 1, StartX: 150, StartY: 50, EndX: 100, EndY: 100, LineWidth: 10 }
+    ]
+  };
+  const beforeStats = routingOpt.junctionStats(acutePcb.lines.map((l) => ({
+    id: l.PrimitiveId, net: l.Net, layer: l.Layer, x1: l.StartX, y1: l.StartY, x2: l.EndX, y2: l.EndY
+  })));
+  assert.strictEqual(beforeStats.counts.acute, 1, '合成板应识别 1 个共享焊盘锐角');
+  const acutePlan = routingOpt.planRoutingBeautify(acutePcb, { mode: 'auto', maxRewrites: 8 });
+  const repair = acutePlan.candidates.find((c) => c.repairKind === 'acute-junction');
+  assert.ok(repair, '应生成锐角修复候选: ' + JSON.stringify(acutePlan.summary));
+  assert.ok(repair.metrics.lengthDeltaMil > 0 && repair.metrics.lengthDeltaMil <= routingOpt.ACUTE_REPAIR_MAX_EXTRA_MIL, '锐角修复长度增量必须有界');
+  assert.ok(repair.createLines.every((s) => routingOpt.isOctilinearSegment(s.startX, s.startY, s.endX, s.endY, 0.05)), '锐角修复新线段仍须 45°/90°');
+  const assessment = routingOpt.assessJunctionRepair(acutePcb, {
+    net: repair.net, layer: repair.layer, lineWidth: repair.lineWidth,
+    removeLineIds: repair.removeLineIds, createLines: repair.createLines
+  });
+  assert.ok(assessment.ok && assessment.after.acute === 0, '锐角修复后共享端点不得残留锐角: ' + JSON.stringify(assessment));
+  const snapshot = { schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-acute-test' } }, schematic: {}, pcb: acutePcb };
+  const built = planLib.buildRoutingBeautifyActions({ snapshot, pcb: acutePcb, routingOptimizeMode: 'auto', maxRoutingRewrites: 8 });
+  assert.ok(built.actions.some((a) => a.params.junctionRepair === true), '锐角修复动作必须显式携带 junctionRepair=true');
+  built.actions.forEach((a, i) => { a.id = `ACT-${String(i + 1).padStart(3, '0')}`; });
+  const plan = { schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-acute-test' }, actions: built.actions };
+  assert.deepStrictEqual(planLib.validatePlan(plan, snapshot), [], '锐角修复动作应通过 validatePlan');
+  const noFlag = JSON.parse(JSON.stringify(plan));
+  const repairAction = noFlag.actions.find((a) => a.params.junctionRepair === true);
+  delete repairAction.params.junctionRepair;
+  assert.ok(planLib.validatePlan(noFlag, snapshot).length > 0, '去掉 junctionRepair 标记后不得按锐角修复放行长度增量');
+});
+
 test('板框适配与散热过孔：保留布局收缩+圆角+铺铜重建动作通过 validatePlan；散热焊盘生成 GND 过孔阵列并受校验保护', () => {
   const planLib = require('../scripts/plan.js');
   const fs = require('fs');

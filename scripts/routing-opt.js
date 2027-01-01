@@ -13,10 +13,17 @@ const LAYOUT_ADVICE_SCHEMA = 'jlc-eda-live/pcb-layout-advice/v1';
 const COPPER_LAYERS = new Set([1, 2]);
 const BEND_PENALTY_MIL = 20;
 const MIN_SEGMENT_MIL = 0.2;
+const MICRO_SEGMENT_MIL = 2;
 const DEFAULT_CLEARANCE_MIL = 6.5;
 const DEFAULT_EDGE_MARGIN_MIL = 12;
 const DEFAULT_MAX_DISPLACEMENT_MIL = 200;
 const DEFAULT_GRID_MIL = 10;
+// 锐角修复（共享端点处两条走线夹角 < 75°）：允许为消除锐角增加的有界长度代价与弯折增量。
+// 仅在锚点不变、全部 45°/90°、不碰障碍、长度增量 ≤ 上限且官方 DRC 无新增违规时执行。
+const ACUTE_ANGLE_LIMIT_DEG = 75;
+const ACUTE_REPAIR_MAX_EXTRA_MIL = 40;
+const ACUTE_REPAIR_MAX_RATIO = 1.5;
+const ACUTE_REPAIR_MAX_ADDED_BENDS = 1;
 
 function round(value, digits) {
   const n = Number(value);
@@ -210,6 +217,147 @@ function pointKey(x, y) {
   return `${Number(x).toFixed(2)},${Number(y).toFixed(2)}`;
 }
 
+// 共享端点处两条走线射线的夹角（与 audit.js pcb_corner_45deg 同口径：180=直续、135=标准45°折角、
+// 90=直角、<75=锐角、其余为不典型斜角）。
+function junctionAngleDegrees(ax, ay, bx, by, cx, cy) {
+  const ux = ax - bx;
+  const uy = ay - by;
+  const vx = cx - bx;
+  const vy = cy - by;
+  const lu = Math.hypot(ux, uy);
+  const lv = Math.hypot(vx, vy);
+  if (lu < 1e-9 || lv < 1e-9) return null;
+  const dot = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv)));
+  return Math.acos(dot) * 180 / Math.PI;
+}
+
+function junctionAngleClass(angle) {
+  if (angle === null || angle === undefined || !Number.isFinite(angle)) return 'unknown';
+  if (Math.abs(angle - 180) <= 10) return 'straight';
+  if (Math.abs(angle - 135) <= 12) return 'diagonal45';
+  if (Math.abs(angle - 90) <= 10) return 'right';
+  if (angle < ACUTE_ANGLE_LIMIT_DEG) return 'acute';
+  return 'oblique';
+}
+
+// 按 net|layer|端点坐标 聚合走线端点射线，用于统计共享端点夹角（不依赖器件/焊盘）。
+function collectJunctionNodes(lines) {
+  const nodes = new Map();
+  for (const raw of lines || []) {
+    const line = raw;
+    if (!line || !COPPER_LAYERS.has(Number(line.layer))) continue;
+    const net = text(line.net !== undefined ? line.net : line.Net);
+    if (!net) continue;
+    const layer = Number(line.layer);
+    const x1 = num(line.x1 !== undefined ? line.x1 : line.StartX);
+    const y1 = num(line.y1 !== undefined ? line.y1 : line.StartY);
+    const x2 = num(line.x2 !== undefined ? line.x2 : line.EndX);
+    const y2 = num(line.y2 !== undefined ? line.y2 : line.EndY);
+    if ([x1, y1, x2, y2].some((v) => v === null)) continue;
+    const id = text(line.id !== undefined ? line.id : (line.PrimitiveId !== undefined ? line.PrimitiveId : line.primitiveId));
+    const add = (x, y, ox, oy) => {
+      const key = `${net}|${layer}|${pointKey(x, y)}`;
+      if (!nodes.has(key)) nodes.set(key, { key, net, layer, x, y, rays: [] });
+      nodes.get(key).rays.push({ lineId: id, otherX: ox, otherY: oy });
+    };
+    add(x1, y1, x2, y2);
+    add(x2, y2, x1, y1);
+  }
+  return nodes;
+}
+
+function junctionStats(lines) {
+  const nodes = collectJunctionNodes(lines);
+  const counts = { bends: 0, acute: 0, right: 0, diagonal45: 0, straight: 0, oblique: 0 };
+  const acuteSamples = [];
+  for (const node of nodes.values()) {
+    if (node.rays.length < 2) continue;
+    for (let i = 0; i < node.rays.length; i += 1) {
+      for (let j = i + 1; j < node.rays.length; j += 1) {
+        const a = node.rays[i];
+        const b = node.rays[j];
+        const angle = junctionAngleDegrees(a.otherX, a.otherY, node.x, node.y, b.otherX, b.otherY);
+        const kind = junctionAngleClass(angle);
+        if (kind === 'unknown') continue;
+        counts.bends += 1;
+        counts[kind] += 1;
+        if (kind === 'acute' && acuteSamples.length < 12) {
+          acuteSamples.push({
+            net: node.net, layer: node.layer, x: round(node.x, 2), y: round(node.y, 2),
+            angle: round(angle, 1), primitiveIds: [a.lineId, b.lineId]
+          });
+        }
+      }
+    }
+  }
+  return { counts, acuteSamples };
+}
+
+// 候选新射线在某个共享节点与“未被替换的兄弟射线”形成的锐角/斜角数量（越少越好）。
+function junctionBadCount(node, excludeLineIds, anchor, neighbor) {
+  if (!node || !neighbor) return 0;
+  let bad = 0;
+  for (const ray of node.rays) {
+    if (excludeLineIds && excludeLineIds.has(ray.lineId)) continue;
+    const angle = junctionAngleDegrees(neighbor.x, neighbor.y, anchor.x, anchor.y, ray.otherX, ray.otherY);
+    const kind = junctionAngleClass(angle);
+    if (kind === 'acute' || kind === 'oblique') bad += 1;
+  }
+  return bad;
+}
+
+// validatePlan 用：以基线快照替换候选删/建线段，校验锐角修复是否真的减少锐角且不新增斜角、弯折不暴增。
+function assessJunctionRepair(pcb, params) {
+  const p = params || {};
+  const net = text(p.net);
+  const layer = num(p.layer);
+  const removeIds = new Set((Array.isArray(p.removeLineIds) ? p.removeLineIds : []).map(text).filter(Boolean));
+  const createLines = Array.isArray(p.createLines) ? p.createLines : [];
+  if (!net || !COPPER_LAYERS.has(layer) || !removeIds.size || !createLines.length) {
+    return { ok: false, issues: ['锐角修复参数不完整（net/layer/removeLineIds/createLines）'] };
+  }
+  const baseLines = [];
+  for (const raw of (pcb && pcb.lines) || []) {
+    const line = normalizeLine(raw);
+    if (line) baseLines.push(line);
+  }
+  const before = junctionStats(baseLines);
+  const afterLines = baseLines.filter((line) => !removeIds.has(line.id));
+  const width = num(p.lineWidth);
+  createLines.forEach((seg, idx) => {
+    const x1 = num(seg && seg.startX);
+    const y1 = num(seg && seg.startY);
+    const x2 = num(seg && seg.endX);
+    const y2 = num(seg && seg.endY);
+    if ([x1, y1, x2, y2].some((v) => v === null)) return;
+    afterLines.push({
+      id: `__junction_created_${idx}`,
+      net, layer, x1, y1, x2, y2,
+      width: width === null ? 10 : Math.abs(width),
+      locked: false
+    });
+  });
+  const after = junctionStats(afterLines);
+  const issues = [];
+  if (!(after.counts.acute < before.counts.acute)) {
+    issues.push(`锐角数未减少（${before.counts.acute}→${after.counts.acute}）`);
+  }
+  if (after.counts.oblique > before.counts.oblique) {
+    issues.push(`新增非典型斜角（${before.counts.oblique}→${after.counts.oblique}）`);
+  }
+  if (after.counts.bends > before.counts.bends + ACUTE_REPAIR_MAX_ADDED_BENDS) {
+    issues.push(`弯折夹角总数增加超过上限（${before.counts.bends}→${after.counts.bends}）`);
+  }
+  return {
+    ok: issues.length === 0,
+    issues,
+    before: before.counts,
+    after: after.counts,
+    beforeAcuteSamples: before.acuteSamples,
+    afterAcuteSamples: after.acuteSamples
+  };
+}
+
 function isOctilinearSegment(x1, y1, x2, y2, tolerance) {
   const tol = tolerance === undefined ? 0.05 : tolerance;
   const dx = Math.abs(x2 - x1);
@@ -264,7 +412,7 @@ function polylineMetrics(points) {
     const len = Math.hypot(dx, dy);
     if (len < 1e-6) continue;
     length += len;
-    if (len < 2) microSegments += 1;
+    if (len < MICRO_SEGMENT_MIL) microSegments += 1;
     if (!isOctilinearSegment(a.x, a.y, b.x, b.y)) octilinear = false;
     const dir = { dx: dx / len, dy: dy / len };
     if (previousDir) {
@@ -742,18 +890,25 @@ function analyzeRouting(pcb, options) {
       totalNewLength: candidateEstimate.summary.totalNewLength,
       totalOldBends: candidateEstimate.summary.totalOldBends,
       totalNewBends: candidateEstimate.summary.totalNewBends,
-      candidates: candidateEstimate.candidates.slice(0, 40).map((item) => ({
-        net: item.net,
-        layer: item.layer,
-        from: item.from,
-        to: item.to,
-        oldLength: item.metrics.oldLength,
-        newLength: item.metrics.newLength,
-        oldBends: item.metrics.oldBends,
-        newBends: item.metrics.newBends,
-        gainMil: item.metrics.gainMil,
-        reasons: item.reasons
-      }))
+      acuteRepairCount: candidateEstimate.summary.acuteRepairCount || 0,
+      totalAcuteRepairExtraMil: candidateEstimate.summary.totalAcuteRepairExtraMil || 0,
+      candidates: candidateEstimate.candidates.slice(0, 40).map((item) => {
+        const brief = {
+          net: item.net,
+          layer: item.layer,
+          from: item.from,
+          to: item.to,
+          oldLength: item.metrics.oldLength,
+          newLength: item.metrics.newLength,
+          oldBends: item.metrics.oldBends,
+          newBends: item.metrics.newBends,
+          gainMil: item.metrics.gainMil,
+          reasons: item.reasons
+        };
+        if (item.repairKind) brief.repairKind = item.repairKind;
+        if (item.metrics.lengthDeltaMil !== undefined) brief.lengthDeltaMil = item.metrics.lengthDeltaMil;
+        return brief;
+      })
     },
     bounds,
     graph
@@ -782,9 +937,11 @@ function analyzeTraceComponentInterference(pcb, graph) {
       maxX: Math.max(...boxes.map((b) => b.maxX)),
       maxY: Math.max(...boxes.map((b) => b.maxY))
     };
+    const componentLayer = num(component && component.Layer);
     bodyByComponent.set(id, {
       id,
       designator: text(component.Designator),
+      layer: COPPER_LAYERS.has(componentLayer) ? componentLayer : null,
       box,
       padNets: new Set(pads.map((p) => text(p && p.Net)).filter(Boolean))
     });
@@ -798,9 +955,11 @@ function analyzeTraceComponentInterference(pcb, graph) {
       const line = normalizeLine(raw);
       if (!line || !COPPER_LAYERS.has(line.layer)) continue;
       if (info.padNets.has(line.net)) continue;
+      // 2027-01-01：只统计与器件同侧的铜层走线（顶层器件 + 顶层走线，或底层器件 + 底层走线）；
+      // 底层走线从顶层器件本体下穿过属于正常双面板布线，不是“穿越器件干扰”。
+      if (info.layer !== null && line.layer !== info.layer) continue;
       const seg = { x1: line.x1, y1: line.y1, x2: line.x2, y2: line.y2 };
       if (!segIntersectsBox(seg, info.box)) continue;
-      const attached = Math.hypot(line.x1 - info.box.minX, line.y1 - info.box.minY) < 0.01;
       crossings.push({ lineId: line.id, net: line.net, layer: line.layer });
     }
     if (crossings.length) {
@@ -809,6 +968,7 @@ function analyzeTraceComponentInterference(pcb, graph) {
       rows.push({
         primitiveId: id,
         designator: info.designator,
+        bodyLayer: info.layer,
         body: {
           minX: round(info.box.minX, 2), minY: round(info.box.minY, 2),
           maxX: round(info.box.maxX, 2), maxY: round(info.box.maxY, 2)
@@ -845,6 +1005,13 @@ function planRoutingBeautify(pcb, options) {
     skippedReasons[reason] = (skippedReasons[reason] || 0) + 1;
   };
   const maxWindow = Number.isFinite(o.window) ? Math.max(2, Math.floor(o.window)) : 6;
+  // 共享端点夹角基线：常规精简与锐角修复都必须避免在焊盘/分支节点新造锐角或斜角。
+  const baselineLines = [];
+  for (const raw of (pcb && pcb.lines) || []) {
+    const line = normalizeLine(raw);
+    if (line) baselineLines.push(line);
+  }
+  const junctionNodes = collectJunctionNodes(baselineLines);
   for (const group of graph.groups) {
     for (const sub of group.subchains) {
       if (sub.locked) { noteSkip('locked'); continue; }
@@ -876,13 +1043,36 @@ function planRoutingBeautify(pcb, options) {
             const allowNormalize = !oldMetrics.octilinear && m.octilinear && m.length <= oldMetrics.length * 1.08 + 0.5;
             const lengthOk = m.length <= oldMetrics.length + 0.05 || allowNormalize;
             const bendsOk = m.bends <= oldMetrics.bends;
-            if (!lengthOk || !bendsOk) continue;
+            // 禁止精简过程新增微短段（<MICRO_SEGMENT_MIL），避免“总长变短但碎段变多”。
+            const microOk = m.microSegments <= oldMetrics.microSegments;
+            if (!lengthOk || !bendsOk || !microOk) continue;
             const score = m.length + BEND_PENALTY_MIL * m.bends;
             const improvement = (m.length <= oldMetrics.length - 0.5)
               || (m.bends < oldMetrics.bends && m.length <= oldMetrics.length + 0.05)
               || allowNormalize;
             const scoreOk = score <= oldScore - 0.05 || allowNormalize;
             if (!improvement || !scoreOk) continue;
+            // 2027-01-01：常规精简不得在切片两端共享节点新造锐角/斜角（否则会把刚修好的锐角改回去或制造新锐角）。
+            const sliceLineSet = new Set(sliceLineIds);
+            let junctionOk = true;
+            const junctionAnchors = [
+              { anchor: endPoints.start, oldNeighbor: slicePts[1], newNeighbor: cand.points[1] },
+              {
+                anchor: endPoints.end,
+                oldNeighbor: slicePts[slicePts.length - 2],
+                newNeighbor: cand.points[cand.points.length - 2]
+              }
+            ];
+            for (const item of junctionAnchors) {
+              if (!item.newNeighbor) continue;
+              const key = `${sub.net}|${sub.layer}|${pointKey(item.anchor.x, item.anchor.y)}`;
+              const node = junctionNodes.get(key);
+              if (!node) continue;
+              const oldBad = junctionBadCount(node, sliceLineSet, item.anchor, item.oldNeighbor);
+              const newBad = junctionBadCount(node, sliceLineSet, item.anchor, item.newNeighbor);
+              if (newBad > oldBad) { junctionOk = false; break; }
+            }
+            if (!junctionOk) continue;
             const collision = polylineCollisionFree(cand.points, bounds, obstacles, {
               width: sub.width,
               clearanceMil,
@@ -891,7 +1081,8 @@ function planRoutingBeautify(pcb, options) {
             });
             if (!collision.ok) continue;
             if (!sliceBest || score < sliceBestScore
-              || (Math.abs(score - sliceBestScore) < 1e-6 && m.length < sliceBest.metrics.length)) {
+              || (Math.abs(score - sliceBestScore) < 1e-6 && (m.microSegments < sliceBest.metrics.microSegments
+                || (m.microSegments === sliceBest.metrics.microSegments && m.length < sliceBest.metrics.length)))) {
               sliceBest = cand;
               sliceBestScore = score;
             }
@@ -962,6 +1153,196 @@ function planRoutingBeautify(pcb, options) {
       }
     }
   }
+  // 2027-01-01：锐角拐角修复（共享端点处两条同网同层走线夹角 <75°）。
+  // 常规精简严格“长度不增”；但锚点/焊盘处的锐角来自两条各自最短的子链接入方向，
+  // 不牺牲少量长度无法改变接入角。因此对锐角节点单独做有界修复：
+  //   仅重写紧邻该节点的一条分支切片，新射线与其余分支夹角须为 90°/135°/180°，
+  //   其它锚点不得新增锐角/斜角；长度增量 ≤ ACUTE_REPAIR_MAX_EXTRA_MIL（且 ≤ 原切片 1.5 倍）、
+  //   弯折夹角至多 +1、不新增微短段、障碍预检通过；最终仍由执行端官方 DRC 增量门禁裁决。
+  const claimedLineIds = new Set();
+  for (const item of candidates) {
+    for (const id of item.removeLineIds) claimedLineIds.add(id);
+  }
+  const incidentByNode = new Map();
+  for (const group of graph.groups) {
+    for (const sub of group.subchains) {
+      const ends = [
+        { end: 'start', p: sub.points[0] },
+        { end: 'end', p: sub.points[sub.points.length - 1] }
+      ];
+      for (const item of ends) {
+        if (!item.p) continue;
+        const key = `${sub.net}|${sub.layer}|${pointKey(item.p.x, item.p.y)}`;
+        if (!incidentByNode.has(key)) incidentByNode.set(key, []);
+        incidentByNode.get(key).push({ sub, end: item.end });
+      }
+    }
+  }
+  const junctionKeyOrder = [...junctionNodes.keys()].sort();
+  for (const nodeKey of junctionKeyOrder) {
+    const node = junctionNodes.get(nodeKey);
+    if (!node || node.rays.length < 2) continue;
+    const acutePairs = [];
+    for (let i = 0; i < node.rays.length; i += 1) {
+      for (let j = i + 1; j < node.rays.length; j += 1) {
+        const a = node.rays[i];
+        const b = node.rays[j];
+        const angle = junctionAngleDegrees(a.otherX, a.otherY, node.x, node.y, b.otherX, b.otherY);
+        if (junctionAngleClass(angle) === 'acute') acutePairs.push({ a, b, angle });
+      }
+    }
+    if (!acutePairs.length) continue;
+    const nodeLineIds = node.rays.map((r) => r.lineId);
+    if (nodeLineIds.some((id) => claimedLineIds.has(id))) {
+      noteSkip('acute-repair-claimed');
+      continue;
+    }
+    const incidents = (incidentByNode.get(nodeKey) || []).filter((it) => it.sub && !it.sub.locked && it.sub.uniformWidth);
+    if (!incidents.length) {
+      noteSkip('acute-no-repairable-branch');
+      continue;
+    }
+    let best = null;
+    for (const incident of incidents) {
+      const sub = incident.sub;
+      if (sub.lineIds.some((id) => claimedLineIds.has(id))) continue;
+      const lineCount = sub.lineIds.length;
+      const maxK = Math.min(maxWindow, lineCount);
+      for (let k = 1; k <= maxK; k += 1) {
+        let slicePts;
+        let sliceIds;
+        if (incident.end === 'end') {
+          sliceIds = sub.lineIds.slice(lineCount - k);
+          slicePts = sub.points.slice(sub.points.length - k - 1);
+        } else {
+          sliceIds = sub.lineIds.slice(0, k);
+          slicePts = sub.points.slice(0, k + 1);
+        }
+        if (slicePts.length < 2 || sliceIds.some((id) => claimedLineIds.has(id))) continue;
+        const oldM = polylineMetrics(slicePts);
+        const sliceStart = slicePts[0];
+        const sliceEnd = slicePts[slicePts.length - 1];
+        if (Math.hypot(sliceEnd.x - sliceStart.x, sliceEnd.y - sliceStart.y) < MIN_SEGMENT_MIL) continue;
+        const rawCandidates = octilinearCandidates(sliceStart, sliceEnd).concat(corridorCandidates({ points: slicePts }));
+        if (!rawCandidates.length) continue;
+        const obstacles = buildObstacles(pcb, sub.layer, new Set(sliceIds), sub.net);
+        for (const cand of rawCandidates) {
+          const m = cand.metrics;
+          const delta = m.length - oldM.length;
+          if (delta > ACUTE_REPAIR_MAX_EXTRA_MIL + 0.05) continue;
+          if (m.length > oldM.length * ACUTE_REPAIR_MAX_RATIO + 0.5) continue;
+          if (m.bends > oldM.bends + ACUTE_REPAIR_MAX_ADDED_BENDS) continue;
+          if (m.microSegments > oldM.microSegments) continue;
+          const nodeAnchor = incident.end === 'end' ? sliceEnd : sliceStart;
+          const nodeNeighbor = incident.end === 'end' ? cand.points[cand.points.length - 2] : cand.points[1];
+          if (!nodeNeighbor) continue;
+          // 目标节点：新射线与所有未被替换的兄弟射线夹角必须为允许类别（直角/135°/直续）
+          const siblings = node.rays.filter((r) => !sliceIds.includes(r.lineId));
+          if (!siblings.length) continue;
+          let nodeOk = true;
+          for (const ray of siblings) {
+            const angle = junctionAngleDegrees(nodeNeighbor.x, nodeNeighbor.y, nodeAnchor.x, nodeAnchor.y, ray.otherX, ray.otherY);
+            const kind = junctionAngleClass(angle);
+            if (kind !== 'straight' && kind !== 'diagonal45' && kind !== 'right') { nodeOk = false; break; }
+          }
+          if (!nodeOk) continue;
+          // 另一锚点：不得比旧射线新增锐角/斜角
+          const otherAnchor = incident.end === 'end' ? sliceStart : sliceEnd;
+          const otherKey = `${sub.net}|${sub.layer}|${pointKey(otherAnchor.x, otherAnchor.y)}`;
+          const otherNode = junctionNodes.get(otherKey);
+          if (otherNode) {
+            const otherSiblings = otherNode.rays.filter((r) => !sliceIds.includes(r.lineId));
+            if (otherSiblings.length) {
+              const oldNeighbor = incident.end === 'end' ? slicePts[1] : slicePts[slicePts.length - 2];
+              const newNeighbor = incident.end === 'end' ? cand.points[1] : cand.points[cand.points.length - 2];
+              const badCount = (neighbor) => {
+                if (!neighbor) return 0;
+                let bad = 0;
+                for (const ray of otherSiblings) {
+                  const angle = junctionAngleDegrees(neighbor.x, neighbor.y, otherAnchor.x, otherAnchor.y, ray.otherX, ray.otherY);
+                  const kind = junctionAngleClass(angle);
+                  if (kind === 'acute' || kind === 'oblique') bad += 1;
+                }
+                return bad;
+              };
+              if (badCount(newNeighbor) > badCount(oldNeighbor)) continue;
+            }
+          }
+          const collision = polylineCollisionFree(cand.points, bounds, obstacles, {
+            width: sub.width,
+            clearanceMil,
+            edgeMarginMil,
+            net: sub.net
+          });
+          if (!collision.ok) continue;
+          const better = !best
+            || delta < best.delta - 1e-6
+            || (Math.abs(delta - best.delta) <= 1e-6 && (m.bends < best.cand.metrics.bends
+              || (m.bends === best.cand.metrics.bends && m.microSegments < best.cand.metrics.microSegments)));
+          if (better) {
+            best = { incident, k, slicePts, sliceIds, oldM, cand, delta, sub };
+          }
+        }
+      }
+    }
+    if (!best) {
+      noteSkip('acute-no-safe-repair');
+      continue;
+    }
+    const m = best.cand.metrics;
+    const oldM = best.oldM;
+    const slicePts = best.slicePts;
+    const sliceIds = best.sliceIds;
+    const reasons = ['remove-acute-angle'];
+    if (m.length < oldM.length - 0.5) reasons.push('shorter');
+    if (m.bends < oldM.bends) reasons.push('fewer-bends');
+    const mergedReasons = reasons; // 保持 remove-acute-angle 在首位
+    candidates.push({
+      schema: ROUTING_BEAUTIFY_SCHEMA,
+      key: `${best.sub.net}|${best.sub.layer}|${sliceIds[0]}|acute`,
+      net: best.sub.net,
+      layer: best.sub.layer,
+      lineWidth: best.sub.width,
+      repairKind: 'acute-junction',
+      removeLineIds: sliceIds.slice(),
+      createLines: best.cand.points.slice(0, -1).map((p, idx) => {
+        const q = best.cand.points[idx + 1];
+        return {
+          startX: p.x,
+          startY: p.y,
+          endX: q.x,
+          endY: q.y
+        };
+      }),
+      anchors: {
+        start: { x: slicePts[0].x, y: slicePts[0].y },
+        end: { x: slicePts[slicePts.length - 1].x, y: slicePts[slicePts.length - 1].y }
+      },
+      from: { x: round(slicePts[0].x, 2), y: round(slicePts[0].y, 2) },
+      to: { x: round(slicePts[slicePts.length - 1].x, 2), y: round(slicePts[slicePts.length - 1].y, 2) },
+      fromPolyline: slicePts.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })),
+      toPolyline: best.cand.points.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })),
+      acuteRepair: {
+        x: round(node.x, 2),
+        y: round(node.y, 2),
+        oldAcuteAngles: acutePairs.map((pair) => round(pair.angle, 1))
+      },
+      metrics: {
+        oldLength: round(oldM.length, 2),
+        newLength: round(m.length, 2),
+        oldBends: oldM.bends,
+        newBends: m.bends,
+        oldSegments: sliceIds.length,
+        newSegments: m.segmentCount,
+        gainMil: round(oldM.length - m.length, 2),
+        lengthDeltaMil: round(m.length - oldM.length, 2),
+        bendGain: oldM.bends - m.bends,
+        scoreGain: round((oldM.length + BEND_PENALTY_MIL * oldM.bends) - (m.length + BEND_PENALTY_MIL * m.bends), 2)
+      },
+      reasons: mergedReasons
+    });
+    for (const id of sliceIds) claimedLineIds.add(id);
+  }
   candidates.sort((a, b) => (
     b.metrics.gainMil - a.metrics.gainMil
     || b.metrics.bendGain - a.metrics.bendGain
@@ -976,6 +1357,8 @@ function planRoutingBeautify(pcb, options) {
   const totalNewLength = candidates.reduce((sum, c) => sum + c.metrics.newLength, 0);
   const totalOldBends = candidates.reduce((sum, c) => sum + c.metrics.oldBends, 0);
   const totalNewBends = candidates.reduce((sum, c) => sum + c.metrics.newBends, 0);
+  const acuteRepairs = candidates.filter((c) => c.repairKind === 'acute-junction');
+  const totalAcuteRepairExtraMil = acuteRepairs.reduce((sum, c) => sum + Math.max(0, Number(c.metrics.lengthDeltaMil) || 0), 0);
   return {
     schema: ROUTING_BEAUTIFY_SCHEMA,
     mode,
@@ -994,7 +1377,9 @@ function planRoutingBeautify(pcb, options) {
       totalNewLength: round(totalNewLength, 1),
       totalOldBends,
       totalNewBends,
-      bendGain: totalOldBends - totalNewBends
+      bendGain: totalOldBends - totalNewBends,
+      acuteRepairCount: acuteRepairs.length,
+      totalAcuteRepairExtraMil: round(totalAcuteRepairExtraMil, 1)
     }
   };
 }
@@ -1271,6 +1656,12 @@ module.exports = {
   DEFAULT_CLEARANCE_MIL,
   DEFAULT_EDGE_MARGIN_MIL,
   DEFAULT_MAX_DISPLACEMENT_MIL,
+  MICRO_SEGMENT_MIL,
+  ACUTE_REPAIR_MAX_EXTRA_MIL,
+  ACUTE_REPAIR_MAX_RATIO,
+  ACUTE_REPAIR_MAX_ADDED_BENDS,
+  junctionStats,
+  assessJunctionRepair,
   normalizeRoutingOptimizeMode,
   normalizeLayoutOptimizeMode,
   analyzeRouting,
