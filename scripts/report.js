@@ -892,9 +892,17 @@ function renderRoutingOptimizeSection(d, push) {
     push('', `### 路由感知器件布局建议（pcb-layout-advice/v1）`, '');
     push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
     push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；同侧铜层异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
-    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端 clearRouting→批量移动→autoRouting(显式 45°)→DRC=0 硬门禁，失败自动回滚）。`);
+    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
     if (layoutActions.length) {
       push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);
+      const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
+      for (const action of layoutActions) {
+        const allowance = Number(action.params && action.params.acuteAllowance);
+        if (Number.isFinite(allowance) && allowance > 0) {
+          const guard = appliedById.get(action.id) && appliedById.get(action.id).returnValue && appliedById.get(action.id).returnValue.acuteGuard;
+          push(`- 锐角门禁放宽（用户显式授权）：${code(action.id || '动作')} \`acuteAllowance=${allowance}\`${guard ? `；实际基线锐角 ${show(guard.baselineAcuteCount)} 个 → 重布锐角 ${show(guard.acuteCount)} 个（允许上限 ${show(guard.allowedAcuteCount)} 个），门禁结果=${code(guard.ok === true ? '通过' : '未通过')}` : '；门禁证据未取得'}。默认口径仍为允许新增 0 个。`);
+        }
+      }
     }
     const suggestions = Array.isArray(layout.suggestions) ? layout.suggestions : [];
     if (suggestions.length) {

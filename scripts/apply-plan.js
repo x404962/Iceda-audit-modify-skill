@@ -3504,17 +3504,23 @@ async function __routingAcuteStats() {
   return stats;
 }
 
-// 重布后的统一质量门禁：先补回基线 GND 过孔，再校验锐角不超基线（采集失败同样视为不通过）。
-async function __enforceRerouteQualityGate(copperBaseline) {
+// 重布后的统一质量门禁：先补回基线 GND 过孔，再校验锐角不超基线+显式授权放宽量（采集失败同样视为不通过）。
+// acuteAllowance 默认 0（不允许新增锐角）；仅当计划参数显式携带用户授权的非负整数时放宽（上限 20），并在 guard 证据中留痕。
+async function __enforceRerouteQualityGate(copperBaseline, acuteAllowanceValue) {
   const gndViaRestore = await __restoreGndStitchingVias(copperBaseline && copperBaseline.vias);
   const acute = await __routingAcuteStats();
   const baseParsed = copperBaseline && __finite(copperBaseline.baselineAcuteCount);
   const baselineAcuteCount = baseParsed === null ? 0 : baseParsed;
+  const allowanceParsed = __finite(acuteAllowanceValue);
+  const acuteAllowance = allowanceParsed === null ? 0 : Math.max(0, Math.min(20, Math.floor(allowanceParsed)));
+  const allowedAcuteCount = baselineAcuteCount + acuteAllowance;
   return {
     gndViaRestore: gndViaRestore,
     guard: {
-      ok: acute.ok === true && acute.acuteCount <= baselineAcuteCount,
+      ok: acute.ok === true && acute.acuteCount <= allowedAcuteCount,
       baselineAcuteCount: baselineAcuteCount,
+      acuteAllowance: acuteAllowance,
+      allowedAcuteCount: allowedAcuteCount,
       acuteCount: acute.acuteCount,
       obliqueCount: acute.obliqueCount,
       bendCount: acute.bendCount,
@@ -3959,9 +3965,9 @@ async function __executeAction(action, precheck) {
           await __sleep(3000);
         } catch (e) { routingBefore = { error: e.message }; }
         // 3.2 2027-01-01：重布后补回基线 GND 缝合/散热过孔，并约束输出不新增锐角拐角（与 pcb_corner_45deg 同口径）。
-        const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline);
+        const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
         if (!rerouteQuality.guard.ok) {
-          throw new Error('重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个），拒绝落盘: ' + p.primitiveId);
+          throw new Error('重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + p.primitiveId);
         }
         // 3.5 2027-01-01：器件位移+重布线后既有铺铜成品不会自动跟随（新走线/焊盘与旧填充区重叠），
         // 必须先重建铺铜成品再做 DRC 门禁，否则保存后新会话报 copperThickness1oz Safe Spacing。
@@ -4058,9 +4064,9 @@ async function __executeAction(action, precheck) {
             await __sleep(3000);
           } catch (e) { routingBefore = { error: e.message }; }
           // 2027-01-01：重布后补回基线 GND 缝合/散热过孔，并约束输出不新增锐角拐角。
-          const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline);
+          const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
           if (!rerouteQuality.guard.ok) {
-            throw new Error('降级重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个），拒绝落盘: ' + compId);
+            throw new Error('降级重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + compId);
           }
           // 2027-01-01：与 move_component 同口径，重布线后先重建既有铺铜成品再做 DRC 门禁。
           const pourRebuild = await __rebuildPcbPours();
@@ -5089,9 +5095,9 @@ async function __executeAction(action, precheck) {
           await __sleep(4000);
         }
         // 2027-01-01：重布后补回基线 GND 缝合/散热过孔，并约束输出不新增锐角拐角。
-        rerouteQuality = await __enforceRerouteQualityGate(copperBaseline);
+        rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
         if (!rerouteQuality.guard.ok) {
-          throw new Error('全局重布局重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个），拒绝落盘并恢复基线布局');
+          throw new Error('全局重布局重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘并恢复基线布局');
         }
         // 2027-01-01：重布局/重布线改变焊盘与走线几何，既有铺铜成品需重建后再做 DRC 门禁。
         pourRebuild = await __rebuildPcbPours();
@@ -5190,9 +5196,9 @@ async function __executeAction(action, precheck) {
           routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(4000);
           // 2027-01-01：重布后补回基线 GND 缝合/散热过孔，并约束输出不新增锐角拐角。
-          rerouteQuality = await __enforceRerouteQualityGate(copperBaseline);
+          rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
           if (!rerouteQuality.guard.ok) {
-            throw new Error('布局计划重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个），拒绝落盘并恢复基线布线');
+            throw new Error('布局计划重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘并恢复基线布线');
           }
         }
         // 2027-01-01：布局位移+重布线改变焊盘与走线几何，先重建既有铺铜成品再做门禁。

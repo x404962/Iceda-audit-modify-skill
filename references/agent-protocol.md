@@ -134,6 +134,7 @@ Guardrails for loops: honor `--silk-moves-per-run`/`--routing-rewrites-per-run`/
 | `--pcb-copper-pour on` | `advise` | **yes** |
 | `--pcb-routing-optimize auto` | `advise` | **yes** |
 | `--pcb-layout-optimize auto\|on` | `advise` | **yes** |
+| `--routing-acute-allowance N` (N>0) | `0` | **yes** (放宽重布锐角门禁为基线+N；仅在用户明确要求放宽锐角限制时使用，写入动作参数/回读证据，DRC=0 与回滚不放宽) |
 | `--pcb-board-fit auto` | `advise` | **yes** |
 | `--pcb-thermal-via auto` | `advise` | **yes** |
 | `--pcb-relayout native` | `auto` (提示) | **yes** |

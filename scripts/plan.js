@@ -74,10 +74,10 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   ]),
   // 2026-12-30：PCB 全局重布局兜底动作参数。
   'pcb.auto_relayout': new Set([
-    'engine', 'reroute', 'drcGate', 'maxDrcViolations', 'controlled'
+    'engine', 'reroute', 'drcGate', 'maxDrcViolations', 'acuteAllowance', 'controlled'
   ]),
   'pcb.apply_layout_plan': new Set([
-    'moves', 'fixedDesignators', 'reroute', 'drcGate', 'maxDrcViolations', 'controlled'
+    'moves', 'fixedDesignators', 'reroute', 'drcGate', 'maxDrcViolations', 'acuteAllowance', 'controlled'
   ]),
   // 2026-12-30：铺铜定义（单层单网络；polygonSource 为板框多边形源数组，缺省时执行端实时取板框/内缩矩形）。
   'pcb.add_copper_pour': new Set([
@@ -137,12 +137,12 @@ const ALLOWED_PARAM_FIELDS = Object.freeze({
   'pcb.move_component': new Set([
     'primitiveId', 'layer', 'x', 'y', 'rotation',
     'baselineX', 'baselineY', 'coordinateUnit', 'maxOffsetMm', 'maxOffsetUnits',
-    'maxRotationDelta', 'keepoutProtection', 'controlled'
+    'maxRotationDelta', 'keepoutProtection', 'acuteAllowance', 'controlled'
   ]),
   'pcb.modify_silk': new Set([
     'primitiveId', 'silkPrimitiveId', 'componentId', 'layer',
     'x', 'y', 'rotation', 'action', 'clipBox',
-    'baselineBox', 'controlled'
+    'baselineBox', 'acuteAllowance', 'controlled'
   ]),
   'pcb.swap_footprint': new Set([
     'primitiveId', 'targetFootprintName', 'targetFootprintId',
@@ -187,6 +187,14 @@ const DEFAULT_COPPER_POUR_NET = 'GND';
 const DEFAULT_COPPER_POUR_LAYERS = Object.freeze([1, 2]);
 const DEFAULT_COPPER_POUR_INSET_MIL = 20;
 const COPPER_POUR_ADVICE_SCHEMA = 'jlc-eda-live/copper-pour-advice/v1';
+// 2027-01-01：重布线锐角门禁默认不允许新增（0）；仅在用户显式授权时可通过 --routing-acute-allowance 放宽，范围 0..20。
+const MAX_ROUTING_ACUTE_ALLOWANCE = 20;
+
+function normalizeRoutingAcuteAllowance(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_ROUTING_ACUTE_ALLOWANCE, Math.floor(n));
+}
 
 function normalizeCopperPourMode(value) {
   const raw = common.text(value).toLowerCase();
@@ -5260,6 +5268,7 @@ function buildPcbRelayoutAction(context) {
   const layoutPlan = context && context.pcbLayoutPlan;
   const pcb = context && context.pcb;
   const snapshot = context && context.snapshot;
+  const acuteAllowance = normalizeRoutingAcuteAllowance(context && context.routingAcuteAllowance);
   if (mode === 'off' && !layoutPlan) return { action: null, skipped: [] };
   const base = {
     controlled: true,
@@ -5287,6 +5296,7 @@ function buildPcbRelayoutAction(context) {
           reroute: layoutPlan.reroute !== false,
           drcGate: true,
           maxDrcViolations: 0,
+          ...(acuteAllowance > 0 ? { acuteAllowance } : {}),
           controlled: true
         },
         reason: '局部逃逸无法消除全部丝印/布局残余时，由调用技能的大模型基于实时布局清单提交整板布局坐标；技能侧校验板框/ID/位移后批量执行 clearRouting→批量移动→autoRouting→DRC 硬门禁，DRC 非零自动回滚。',
@@ -5299,7 +5309,14 @@ function buildPcbRelayoutAction(context) {
     return {
       action: Object.assign({}, base, {
         type: 'pcb.auto_relayout',
-        params: { engine: 'native', reroute: true, drcGate: true, maxDrcViolations: 0, controlled: true },
+        params: {
+          engine: 'native',
+          reroute: true,
+          drcGate: true,
+          maxDrcViolations: 0,
+          ...(acuteAllowance > 0 ? { acuteAllowance } : {}),
+          controlled: true
+        },
         reason: '用户/调用方显式要求 PCB 全局自动重新布局：调用嘉立创 EDA 原生 pcb_Document.autoLayout 重排全部器件，随后整板自动布线并以官方 DRC=0 为硬门禁；失败自动回滚到布局前器件坐标并重布线恢复连通。',
         expectedChange: '原生自动布局完成全部可布局器件，autoRouting 连通全部网络，DRC 违规 0；若门禁失败则回滚，工程恢复到运行前布局。'
       }),
@@ -5499,6 +5516,7 @@ function buildPcbLayoutOptimize(context) {
   const o = context || {};
   const pcb = o.pcb;
   const mode = routingOpt.normalizeLayoutOptimizeMode(o.layoutOptimizeMode);
+  const acuteAllowance = normalizeRoutingAcuteAllowance(o.routingAcuteAllowance);
   if (!pcb || mode === 'off') {
     return { action: null, skipped: [], layoutAdvice: null };
   }
@@ -5565,6 +5583,7 @@ function buildPcbLayoutOptimize(context) {
           reroute: true,
           drcGate: true,
           maxDrcViolations: 0,
+          ...(acuteAllowance > 0 ? { acuteAllowance } : {}),
           controlled: true
         },
         placement: {
@@ -6484,6 +6503,7 @@ function buildPlan(options) {
     snapshot,
     pcb,
     silkMetrics,
+    routingAcuteAllowance: o.routingAcuteAllowance,
     localMoveCount: silkResidual.actions.filter((a) => a && a.type === 'pcb.move_component').length
   });
   if (relayout.action) actions.push(relayout.action);
@@ -6496,7 +6516,8 @@ function buildPlan(options) {
     existingLayoutAction: relayout.action || null,
     maxLayoutSuggestions: o.maxLayoutSuggestions,
     maxLayoutDisplacementMil: o.maxLayoutDisplacementMil,
-    maxLayoutMoves: o.maxLayoutMoves
+    maxLayoutMoves: o.maxLayoutMoves,
+    routingAcuteAllowance: o.routingAcuteAllowance
   });
   if (layoutOptimize.action) actions.push(layoutOptimize.action);
   skipped.push(...layoutOptimize.skipped);
@@ -7492,6 +7513,12 @@ function validatePlan(plan, snapshot) {
     } else if (action.type === 'pcb.move_component') {
       // 丝印/焊盘残余自动修复的受控器件移动：PCB 坐标单位 mil，必须绑定基线、单位、实际上限与板边界。
       const target = findPrimitive(snapshot.pcb && snapshot.pcb.components, params.primitiveId);
+      if (hasOwn(params, 'acuteAllowance')) {
+        requireStrictNumber(errors, `${prefix}.params.acuteAllowance`, params.acuteAllowance, { nonNegative: true, integer: true });
+        if (finiteNumber(params.acuteAllowance) > MAX_ROUTING_ACUTE_ALLOWANCE) {
+          errors.push(`${prefix}.params.acuteAllowance 超过显式授权上限 ${MAX_ROUTING_ACUTE_ALLOWANCE}`);
+        }
+      }
       if (!target) {
         errors.push(`${prefix} primitiveId 不存在于基线 PCB 器件集合`);
       } else {
@@ -7914,6 +7941,12 @@ function validatePlan(plan, snapshot) {
       if (hasOwn(params, 'maxDrcViolations')) {
         requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
       }
+      if (hasOwn(params, 'acuteAllowance')) {
+        requireStrictNumber(errors, `${prefix}.params.acuteAllowance`, params.acuteAllowance, { nonNegative: true, integer: true });
+        if (finiteNumber(params.acuteAllowance) > MAX_ROUTING_ACUTE_ALLOWANCE) {
+          errors.push(`${prefix}.params.acuteAllowance 超过显式授权上限 ${MAX_ROUTING_ACUTE_ALLOWANCE}`);
+        }
+      }
     } else if (action.type === 'pcb.apply_layout_plan') {
       if (!bounds) errors.push(`${prefix} 基线快照缺少有效板框`);
       if (params.controlled !== true) errors.push(`${prefix} pcb.apply_layout_plan 必须 controlled=true`);
@@ -7921,6 +7954,12 @@ function validatePlan(plan, snapshot) {
       requireBooleanIfPresent(errors, `${prefix}.params`, params, 'drcGate');
       if (hasOwn(params, 'maxDrcViolations')) {
         requireStrictNumber(errors, `${prefix}.params.maxDrcViolations`, params.maxDrcViolations, { nonNegative: true, integer: true });
+      }
+      if (hasOwn(params, 'acuteAllowance')) {
+        requireStrictNumber(errors, `${prefix}.params.acuteAllowance`, params.acuteAllowance, { nonNegative: true, integer: true });
+        if (finiteNumber(params.acuteAllowance) > MAX_ROUTING_ACUTE_ALLOWANCE) {
+          errors.push(`${prefix}.params.acuteAllowance 超过显式授权上限 ${MAX_ROUTING_ACUTE_ALLOWANCE}`);
+        }
       }
       const moves = Array.isArray(params.moves) ? params.moves : [];
       if (!moves.length || moves.length > 60) errors.push(`${prefix}.params.moves 长度必须在 1..60`);

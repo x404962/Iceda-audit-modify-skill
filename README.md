@@ -71,6 +71,7 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
 | `--pcb-routing-optimize advise\|auto\|off`、`--routing-rewrites-per-run N` | 走线最短 45°/90° 精简策略（默认 `advise` 仅建议，显式 `auto` 才执行，每轮默认 12、上限 40）；环境变量 `JLC_PCB_ROUTING_OPTIMIZE` / `JLC_ROUTING_REWRITES_PER_RUN` |
 | `--pcb-layout-optimize advise\|auto\|on\|off`、`--layout-suggestions-max N`、`--layout-moves-max N`、`--layout-max-displacement-mil N` | 路由感知布局策略（默认 `advise` 仅建议，显式 `auto` 仅干扰驱动，`on` 全部建议），建议上限/每轮移动上限 8/最大位移 200mil；环境变量 `JLC_PCB_LAYOUT_OPTIMIZE` |
+| `--routing-acute-allowance N`（0..20） | 重布线质量门禁允许相对基线新增的锐角拐角上限，默认 `0`；仅用户显式授权放宽时使用并写入 `acuteGuard` 证据；环境变量 `JLC_ROUTING_ACUTE_ALLOWANCE` |
 | `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
 | `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
 | `--title-block-geometry-file <json>`、`--title-block-calibration-file <json>`、`--title-block-model-convention <id>`、`--title-block-template-derivation true\|false` | 标题栏几何显式 BBox / 覆盖校准规则 / 模型选定约定 / 关闭内嵌模板推导 |

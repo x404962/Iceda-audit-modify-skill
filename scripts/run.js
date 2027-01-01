@@ -64,6 +64,7 @@ const RUN_FLAG_SPECS = [
   { name: 'layout-suggestions-max', kind: 'number', min: 1, max: 40, default: 12, env: null, description: '布局建议上限 / Max layout suggestions.' },
   { name: 'layout-moves-max', kind: 'number', min: 1, max: 30, default: 8, env: null, description: '每轮布局移动上限 / Max layout moves per run.' },
   { name: 'layout-max-displacement-mil', kind: 'number', min: 10, max: 1000, default: 200, env: null, description: '单器件最大平移（mil）/ Max per-component displacement in mil.' },
+  { name: 'routing-acute-allowance', kind: 'number', min: 0, max: 20, default: 0, env: ['JLC_ROUTING_ACUTE_ALLOWANCE'], description: '重布线质量门禁允许相对基线新增的锐角拐角上限（默认 0；放宽仅在用户显式授权时使用并写入证据）/ Allowed acute-corner increase after reroute vs baseline (default 0; relax only with explicit user authorization).' },
   { name: 'title-block-geometry-file', kind: 'path', default: null, env: null, description: '显式标题栏 BBox 证据文件（源哈希校验）/ Explicit title-block BBox evidence file.' },
   { name: 'title-block-calibration-file', kind: 'path', default: null, env: null, description: '覆盖内置标题栏校准规则 / Override built-in title-block calibration.' },
   { name: 'title-block-model-convention', kind: 'string', default: null, env: null, description: '由调用模型从候选证据中选定的标题栏行列方向约定（如 positive-x/negative-y）/ Convention chosen by the calling model from candidate evidence.' },
@@ -97,6 +98,7 @@ const RUN_USAGE = [
   '  --designator-align auto|advise|off',
   '  --pcb-routing-optimize auto|advise|off --routing-rewrites-per-run N（布线精简：默认 advise 仅建议；auto 才删旧建新，DRC 增量门禁）',
   '  --pcb-layout-optimize advise|auto|on|off --layout-suggestions-max N --layout-moves-max N --layout-max-displacement-mil N（默认 advise 仅建议）',
+  '  --routing-acute-allowance N（重布线锐角门禁允许新增量，默认 0；需用户显式授权放宽，最高 20）',
   '  --bom-quote online|file|off --bom-quote-file <json> --bom-quote-timeout <ms> --bom-quote-concurrency <1-8> --bom-quote-alt on|off',
   '  --repair-existing-frames --keep-history --history-dir <dir> --history-artifacts <dir>',
   '  --title-block-geometry-file <json> --title-block-calibration-file <json> --title-block-model-convention <id> --title-block-template-derivation true|false',
@@ -1809,6 +1811,7 @@ function createState(options) {
     thermalViaMode: 'advise',
     thermalViasPerPad: 4,
     layoutOptimizeMode: 'advise',
+    routingAcuteAllowance: 0,
     layoutManifest: null,
     plan: null,
     applyResult: null,
@@ -2736,6 +2739,9 @@ async function prepareStage(state, parsed) {
   state.maxLayoutDisplacementMil = Number.isFinite(layoutDispParsed) && layoutDispParsed >= 10
     ? Math.min(1000, layoutDispParsed)
     : routingOpt.DEFAULT_MAX_DISPLACEMENT_MIL;
+  // 2027-01-01：重布线锐角质量门禁默认允许新增 0 个；只有用户显式授权时才可放宽（范围 0..20，写入动作参数与回读证据）。
+  const acuteAllowParsed = Number.parseInt(flagString(flags, 'routing-acute-allowance') || process.env.JLC_ROUTING_ACUTE_ALLOWANCE || '0', 10);
+  state.routingAcuteAllowance = Number.isFinite(acuteAllowParsed) ? Math.min(20, Math.max(0, acuteAllowParsed)) : 0;
   if ((state.layoutOptimizeMode === 'on' || state.layoutOptimizeMode === 'auto') && !state.silkMovesExplicit) {
     state.maxSilkMovesPerRun = 0;
   }
@@ -2951,7 +2957,8 @@ function buildPlanWithAutoRepair(state, overrides) {
     layoutOptimizeMode: state.layoutOptimizeMode,
     maxLayoutSuggestions: state.maxLayoutSuggestions,
     maxLayoutDisplacementMil: state.maxLayoutDisplacementMil,
-    maxLayoutMoves: state.maxLayoutMoves
+    maxLayoutMoves: state.maxLayoutMoves,
+    routingAcuteAllowance: state.routingAcuteAllowance
   }, overrides || {});
   const explicitRepair = state.repairExistingFrames === true || opts.repairExistingFrames === true;
   const baseRequest = Object.assign({}, opts, {

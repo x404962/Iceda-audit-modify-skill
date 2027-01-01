@@ -1114,9 +1114,9 @@ test('重布线质量保持：自动补回 GND 缝合/散热过孔且约束输�
   }
   // 四个清线重布分支：重布前抓基线 → 重布 → 质量门禁（补 GND 过孔 + 锐角不超基线）→ 回滚精确恢复。
   assert.strictEqual((body.match(/const copperBaseline = await __captureCopperBaseline\(\);/g) || []).length, 4, '四个清线重布分支都必须先抓取铜箔基线');
-  assert.strictEqual((body.match(/await __enforceRerouteQualityGate\(copperBaseline\)/g) || []).length, 4, '四个清线重布分支都必须执行质量门禁');
+  assert.strictEqual((body.match(/await __enforceRerouteQualityGate\(copperBaseline(?:,\s*p\.acuteAllowance)?\)/g) || []).length, 4, '四个清线重布分支都必须执行质量门禁并传入动作级 acuteAllowance');
   assert.strictEqual((body.match(/if \(!rerouteQuality\.guard\.ok\)/g) || []).length, 4, '锐角超基线必须拒绝落盘');
-  assert.strictEqual((body.match(/autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline\)/g) || []).length, 4, '锐角门禁必须在 autoRouting 之后、重建铺铜之前执行');
+  assert.strictEqual((body.match(/autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline(?:,\s*p\.acuteAllowance)?\)/g) || []).length, 4, '锐角门禁必须在 autoRouting 之后、重建铺铜之前执行');
   assert.ok((body.match(/__restoreBaselineCopper\(copperBaseline\)/g) || []).length >= 4, '回滚路径必须优先按基线精确恢复走线与 GND 过孔');
   assert.ok(body.includes('__restoreGndStitchingVias(copperBaseline.vias)'), '兜底重布路径必须补回 GND 缝合/散热过孔');
   // 与 audit pcb_corner_45deg 同口径的锐角判定函数（去外部依赖后单元测试）。
@@ -2782,6 +2782,11 @@ test('PCB 层叠结构与多层专项：静态解析层数/铜厚/介质/规则�
   assert.ok(snapshotSrc.includes('collectPcbStructure'), 'snapshot.js 必须接入 pcb-structure 静态识别');
   const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
   assert.ok(planSrc.includes('unchangedMarker') && planSrc.includes('无需重复修改'), 'plan.js 必须对内容/样式/位置一致的 PCB 版本丝印做幂等跳过，避免每轮重复空动作');
+  const applySrcForAcute = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(applySrcForAcute.includes('__enforceRerouteQualityGate(copperBaseline, p.acuteAllowance)') && applySrcForAcute.includes('allowedAcuteCount'), '重布线锐角门禁必须读取动作显式授权的 acuteAllowance 并记录 allowedAcuteCount');
+  assert.ok(planSrc.includes('normalizeRoutingAcuteAllowance') && planSrc.includes("'acuteAllowance'"), 'plan.js 必须限制 acuteAllowance 在 0..20 并写入布局动作参数');
+  const runSrcForAcute = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrcForAcute.includes("name: 'routing-acute-allowance'") && runSrcForAcute.includes('routingAcuteAllowance'), 'run.js 必须提供默认 0 的 --routing-acute-allowance 显式授权开关并传递计划上下文');
 });
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
