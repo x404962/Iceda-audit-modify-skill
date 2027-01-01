@@ -23,7 +23,7 @@
 - **走线整洁度自动精简**：扩展既有 `pcb_routing_clean` 规则为自动检测（子链弯折/不必要弯折/非 45°/微短段/共享端点 <75° 锐角接入拐角/绕行比/同侧铜层异网走线穿越器件本体；障碍约束下无法安全优化的残余绕行与微短段仅作指标证据，不形成永久不可操作告警）；默认 `--pcb-routing-optimize advise` 仅输出候选与报告（高影响动作默认建议模式）；显式 `auto` 才在锚点（焊盘/过孔/分支/端点）间用最短 45°/90° 梯形/直连路径重写无分支同网子链（常规精简长度不增、弯折不增、不新增微短段、障碍间距预检、每轮上限可调；共享焊盘锐角有限修复允许 ≤40mil/处且 ≤1.5× 有界长度增量、弯折夹角至多 +1、其余分支夹角仅 90°/135°/180°），执行端删旧建新 + 重建既有铺铜成品 + 提交命令组 + 官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）+ 失败恢复旧线并重建铺铜复检（同一铺铜重建口径覆盖 `pcb.move_component`、`pcb.modify_silk` 降级移动、`pcb.apply_layout_plan`、`pcb.auto_relayout` 及其回滚路径）；`off` 关闭。
 - **路由感知布局优化**：扩展既有 `layout-manifest.json`、复用 `pcb.apply_layout_plan` 与 `pcb-layout-plan/v1`，按“总 HPWL + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚”在 10mil 网格生成非固定器件平移建议并落盘 `pcb-layout-suggestion.json`；默认 `--pcb-layout-optimize advise` 仅建议，显式 `auto` 自动应用干扰驱动建议（`on` 应用全部），固定连接器/开关/锁定/贴边器件受 `fixedDesignators` 保护，所有重布线统一显式 `autoRouting({cornerStyle:0, optimization:1})` 45° 选项并保留 DRC=0 门禁与确定性回滚。
 - **重布线质量保持（不新增规则/动作/开关）**：四条“清线+整板 autoRouting”链路（`pcb.apply_layout_plan`、`pcb.auto_relayout`、`pcb.move_component`、`pcb.modify_silk` 降级移动）在重布前抓取基线走线与过孔，器件移动/autoLayout 后、`autoRouting` 前先补回基线 GND 缝合/散热过孔（`preRouteViaRestore`，避免布线器把走线布到过孔/钻孔位置产生 Track→Via/Hole DRC），重布后再幂等复核/补回（`gndViaRestore`），并按 `pcb_corner_45deg` 同口径约束输出锐角不超基线（`acuteGuard`，超限即拒绝落盘）；回滚优先按基线精确重建走线/过孔（几何核对 `copperRestore`），不再重跑 `autoRouting`，由强制新会话回读 DRC 最终把关。
-- **位号丝印归属可读性**：审计按位号到所属器件焊盘本体的间距（阈值 `max(40, ceil(1.1×字号))` mil，上限 120）识别“远离所属器件 / 更贴近其他器件”的位号；默认 modify 生成 `pcb.modify_attribute` 仅平移位号文本到所属器件四周最近安全位置（避让焊盘、封装内建丝印、其他位号与板边，且不比其他器件更近，保持旋转/字号/对齐，不移动器件、不改走线、无需重布线），`--designator-align auto|advise|off` 可切换。
+- **位号丝印归属可读性**：审计按位号到所属器件焊盘本体的间距（阈值 `max(40, ceil(1.1×字号))` mil，上限 120）识别“远离所属器件 / 更贴近其他器件”的位号，并检查文本朝向（顶层应 0° 不镜像、底层应 0° 镜像；180° 倒置或镜像异常同样告警）；默认 modify 生成 `pcb.modify_attribute` 仅调整位号文本：平移至所属器件四周最近安全位置（避让焊盘、封装内建丝印、其他位号与板边，且不比其他器件更近，保持字号/对齐），朝向异常时同时规范化为水平 0°（必要时最小位移避让），不移动器件、不改走线、无需重布线，`--designator-align auto|advise|off` 可切换。
 - **丝印碰撞自愈**：按碰撞边分组求器件最小逃逸位移（mil 单位、≤2mm、板内、整组可解），默认每轮 1 个移动，移动后自动重布线、重建既有铺铜成品并过官方 DRC 门禁；失败自动回滚且单器件失败隔离，重跑即逐轮收敛。
 - **物料价格/库存对比与最优搭配**：默认 `--bom-quote online` 按 BOM 的 LCSC 料号实时查询 LCSC/JLCPCB 公开价格与库存，并按同规格同封装筛选等效替代（电容要求耐压不降、介质相同、精度不放宽），给出逐行 `keep / replace-cheaper / replace-stock / replace-unavailable / manual` 最优搭配建议、整单/已报价小计成本与节省；支持 `--bom-quote-file <json>` 离线报价、`--bom-quote off` 关闭；只读建议，不自动改写 BOM。
 - **原理图自动化**：模块分区框 + 标题栏几何避让/自动调框；技能戳“黑字压框”经 Source 源数据通道删旧增新并刷新真实计数；器件移动做“导线顶点联动 + 锚定属性跟随”，不撕导线。
@@ -103,7 +103,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **89 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 89 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **90 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 90 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
@@ -114,7 +114,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 89 项回归套件与脱敏 esch2 夹具
+└── test/                       # 90 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境

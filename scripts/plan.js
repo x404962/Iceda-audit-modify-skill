@@ -2353,6 +2353,50 @@ function designatorAssociationState(item, ownerId, componentBodies) {
   };
 }
 
+// 2027-01-02：位号文本朝向可读性。顶层丝印(Layer 3)约定水平正向不镜像；底层丝印(Layer 4)约定水平且镜像
+// （从底面阅读为正）。倒置(180°)或镜像状态与所在层约定不符时判为朝向问题；90°/270° 竖排可能是有意布局，
+// 不在此处自动改动。
+function designatorOrientationState(item) {
+  const layer = finiteNumber(item && item.Layer);
+  if (layer !== 3 && layer !== 4) return null;
+  const rawRotation = finiteNumber(item && item.Rotation) || 0;
+  const rotation = ((Math.round(rawRotation) % 360) + 360) % 360;
+  const mirror = item && item.Mirror === true;
+  const expectedMirror = layer === 4;
+  const inverted = rotation === 180;
+  const mirrored = mirror !== expectedMirror;
+  const issue = inverted || mirrored;
+  return {
+    layer,
+    rotation,
+    mirror,
+    expectedMirror,
+    inverted,
+    mirrored,
+    issue,
+    targetRotation: inverted ? 0 : null,
+    targetMirror: mirrored ? expectedMirror : null,
+    reason: inverted && mirrored ? 'inverted-and-mirrored' : (inverted ? 'inverted-text' : (mirrored ? 'mirrored-text' : null))
+  };
+}
+
+function buildDesignatorOrientationIssues(movable) {
+  return (movable || [])
+    .filter((entry) => entry.orientation && entry.orientation.issue)
+    .map((entry) => ({
+      primitiveId: entry.id,
+      designator: entry.item.Value || null,
+      layer: entry.orientation.layer,
+      rotation: entry.orientation.rotation,
+      mirror: entry.orientation.mirror,
+      expectedMirror: entry.orientation.expectedMirror,
+      inverted: entry.orientation.inverted,
+      mirrored: entry.orientation.mirrored,
+      reason: entry.orientation.reason,
+      status: entry.alignStatus || 'none'
+    }));
+}
+
 function designatorAlignShiftList(maxShift, step) {
   const unit = Math.max(2, finiteNumber(step) || 4);
   const limit = Math.max(unit, Math.ceil((finiteNumber(maxShift) || 80) / unit) * unit);
@@ -2484,7 +2528,8 @@ function buildDesignatorActions(context) {
     const collision = designatorCollisionDetails(item, obstacles, bounds);
     const ownerId = common.text(item.ParentPrimitiveId);
     const association = ownerId ? designatorAssociationState(item, ownerId, componentBodies) : null;
-    movable.push({ item, id, collision, association, alignStatus: null, alignGapAfter: null });
+    const orientation = designatorOrientationState(item);
+    movable.push({ item, id, collision, association, orientation, alignStatus: null, alignGapAfter: null });
   }
   movable.sort((left, right) => (
     designatorCollisionPriority(right.collision) - designatorCollisionPriority(left.collision)
@@ -2496,8 +2541,16 @@ function buildDesignatorActions(context) {
     )
   ));
   const colliding = movable.filter((entry) => entry.collision.collisionCount > 0);
+  const orientationEntries = movable
+    .filter((entry) => entry.collision.collisionCount === 0 && entry.orientation && entry.orientation.issue)
+    .sort((left, right) => common.refKey(common.text(left.item.Value)).localeCompare(
+      common.refKey(common.text(right.item.Value)),
+      'en',
+      { numeric: true }
+    ));
   const associationEntries = movable
-    .filter((entry) => entry.collision.collisionCount === 0 && entry.association && entry.association.issue)
+    .filter((entry) => entry.collision.collisionCount === 0 && entry.association && entry.association.issue
+      && !(entry.orientation && entry.orientation.issue))
     .sort((left, right) => (
       (right.association.gap || 0) - (left.association.gap || 0)
       || common.refKey(common.text(left.item.Value)).localeCompare(
@@ -2520,31 +2573,51 @@ function buildDesignatorActions(context) {
     farCount: movable.filter((entry) => entry.association && entry.association.far).length,
     ambiguousCount: movable.filter((entry) => entry.association && entry.association.ambiguous).length,
     associationIssueCount: allAssociationEntries.length,
+    orientationIssueCount: movable.filter((entry) => entry.orientation && entry.orientation.issue).length,
+    invertedCount: movable.filter((entry) => entry.orientation && entry.orientation.inverted).length,
+    mirroredCount: movable.filter((entry) => entry.orientation && entry.orientation.mirrored).length,
     maxGapMil: common.round(maxAssociationGap, 2),
     plannedCount: 0,
+    orientationPlannedCount: 0,
     deferredCount: 0,
     noPositionCount: 0,
-    candidates: []
+    candidates: [],
+    orientationIssues: []
   };
   const alignCommand = 'node scripts/run.js <工程.eprj3> --mode modify --designator-align auto';
   if (!bounds) {
-    if (colliding.length || associationEntries.length) {
+    if (colliding.length || associationEntries.length || orientationEntries.length) {
       skipped.push({
         target: 'pcb.modify_attribute',
         reason: '基线 PCB 缺少有效板框，禁止自动移动位号。',
         evidence: {
           collidingCount: colliding.length,
           associationIssueCount: associationEntries.length,
-          primitiveIds: [...colliding, ...associationEntries].slice(0, 40).map((entry) => entry.id)
+          orientationIssueCount: orientationEntries.length,
+          primitiveIds: [...colliding, ...orientationEntries, ...associationEntries].slice(0, 40).map((entry) => entry.id)
         }
       });
     }
+    designatorAlign.orientationIssues = buildDesignatorOrientationIssues(movable);
     return { actions, skipped, obstacles: baseObstacles, designatorAlign };
   }
   // advise 模式只输出建议与证据，不生成任何位号归位/碰撞移动动作。
   if (alignMode === 'advise') {
     for (const entry of movable) {
       if (entry.association && entry.association.issue) entry.alignStatus = 'advise';
+      if (entry.orientation && entry.orientation.issue) entry.alignStatus = 'advise';
+    }
+    if (orientationEntries.length || movable.some((entry) => entry.collision.collisionCount > 0 && entry.orientation && entry.orientation.issue)) {
+      const adviseOrientation = movable.filter((entry) => entry.orientation && entry.orientation.issue);
+      skipped.push({
+        target: 'pcb.modify_attribute',
+        reason: `--designator-align advise：检测到 ${adviseOrientation.length} 个位号文本倒置或镜像异常（顶层应水平不镜像、底层应水平镜像），仅输出建议；启用自动朝向规范化：--designator-align auto。`,
+        evidence: {
+          command: alignCommand,
+          orientationIssueCount: adviseOrientation.length,
+          orientationIssues: buildDesignatorOrientationIssues(adviseOrientation)
+        }
+      });
     }
     if (allAssociationEntries.length) {
       skipped.push({
@@ -2569,28 +2642,40 @@ function buildDesignatorActions(context) {
       });
     }
     designatorAlign.candidates = buildDesignatorAlignCandidates(movable);
+    designatorAlign.orientationIssues = buildDesignatorOrientationIssues(movable);
     return { actions, skipped, obstacles: baseObstacles, designatorAlign };
   }
   const virtualObstacles = baseObstacles.map((obstacle) => Object.assign({}, obstacle));
   if (alignMode === 'off') {
     for (const entry of allAssociationEntries) entry.alignStatus = 'off';
+    for (const entry of movable) {
+      if (entry.orientation && entry.orientation.issue) entry.alignStatus = 'off';
+    }
   }
-  const queue = alignMode === 'auto' ? [...colliding, ...associationEntries] : [...colliding];
+  const queue = alignMode === 'auto' ? [...colliding, ...orientationEntries, ...associationEntries] : [...colliding];
   let movedCount = 0;
   for (let index = 0; index < queue.length; index += 1) {
     const entry = queue[index];
     const hasCollision = entry.collision.collisionCount > 0;
+    const orientationInfo = entry.orientation && entry.orientation.issue ? entry.orientation : null;
+    const workingItem = orientationInfo
+      ? Object.assign({}, entry.item,
+        orientationInfo.targetRotation !== null ? { Rotation: orientationInfo.targetRotation } : {},
+        orientationInfo.targetMirror !== null ? { Mirror: orientationInfo.targetMirror } : {},
+        { BBox: null })
+      : entry.item;
+    const workingFrame = orientationInfo ? designatorFrame(workingItem) : null;
     const canAlign = alignMode === 'auto' && entry.association && entry.association.issue;
     if (movedCount >= MAX_AUTOMATIC_DESIGNATOR_MOVES) {
       for (const rest of queue.slice(index)) {
-        if (rest.association && rest.association.issue) {
+        if ((rest.association && rest.association.issue) || (rest.orientation && rest.orientation.issue)) {
           rest.alignStatus = 'deferred';
           designatorAlign.deferredCount += 1;
         }
       }
       skipped.push({
         target: 'pcb.modify_attribute',
-        reason: `达到每次计划自动移动位号上限 ${MAX_AUTOMATIC_DESIGNATOR_MOVES}，其余碰撞/远离位号保留供下一轮或人工复核。`,
+        reason: `达到每次计划自动移动位号上限 ${MAX_AUTOMATIC_DESIGNATOR_MOVES}，其余碰撞/远离/朝向异常位号保留供下一轮或人工复核。`,
         evidence: {
           remainingCount: queue.length - index,
           remainingDesignators: queue.slice(index).map((row) => ({
@@ -2598,7 +2683,8 @@ function buildDesignatorActions(context) {
             designator: row.item.Value || null,
             collisionCount: row.collision.collisionCount,
             ownerGapMil: row.association ? row.association.gap : null,
-            issue: row.association ? row.association.reason : null
+            issue: row.association ? row.association.reason : null,
+            orientationIssue: row.orientation && row.orientation.issue ? row.orientation.reason : null
           }))
         }
       });
@@ -2622,8 +2708,8 @@ function buildDesignatorActions(context) {
         if (info && info.body) otherBodies.push(info.body);
       }
       const aligned = findAssociatedDesignatorPosition(
-        entry.item,
-        entry.collision.frame || entry.association.frame,
+        workingItem,
+        workingFrame || entry.collision.frame || entry.association.frame,
         body,
         otherObstacles,
         bounds,
@@ -2634,20 +2720,25 @@ function buildDesignatorActions(context) {
       if (aligned) {
         position = aligned;
         strategyKind = hasCollision ? 'association+collision' : 'association';
+        if (orientationInfo) strategyKind += '+orientation';
       }
     }
-    if (!position && hasCollision) {
-      const maxMoveDistance = designatorMaxMoveDistance(entry.collision.frame);
-      const offsets = candidateOffsets(bounds, 4, maxMoveDistance);
+    if (!position && (hasCollision || orientationInfo)) {
+      const baseItem = workingItem;
+      const baseFrame = workingFrame || designatorFrame(baseItem) || entry.collision.frame;
+      const maxMoveDistance = designatorMaxMoveDistance(baseFrame);
+      const offsets = orientationInfo
+        ? [{ dx: 0, dy: 0, distanceSquared: 0 }, ...candidateOffsets(bounds, 4, maxMoveDistance)]
+        : candidateOffsets(bounds, 4, maxMoveDistance);
       // 只保留可能影响搜索区域的障碍，避免整板障碍反复参与候选判定。
-      const searchArea = expandBox(entry.collision.frame, maxMoveDistance + PCB_DESIGNATOR_SAFETY + 4);
+      const searchArea = expandBox(baseFrame, maxMoveDistance + PCB_DESIGNATOR_SAFETY + 4);
       const otherObstacles = virtualObstacles.filter((obstacle) => (
         common.text(obstacle.id) !== entry.id
         && obstacle.box
         && common.rectIntersects(searchArea, obstacle.box)
       ));
       const escaped = findSafeDesignatorPosition(
-        entry.item,
+        baseItem,
         otherObstacles,
         bounds,
         PCB_DESIGNATOR_SAFETY,
@@ -2655,28 +2746,42 @@ function buildDesignatorActions(context) {
       );
       if (escaped) {
         position = Object.assign({}, escaped, { gap: null, side: null, shift: null });
-        strategyKind = 'collision-escape';
+        strategyKind = orientationInfo
+          ? (hasCollision ? 'collision-escape+orientation' : 'orientation-normalize')
+          : 'collision-escape';
       }
     }
     if (!position) {
-      const associationOnly = !hasCollision && entry.association && entry.association.issue;
-      if (associationOnly) {
+      const associationOnly = !hasCollision && !orientationInfo && entry.association && entry.association.issue;
+      const orientationOnly = Boolean(orientationInfo) && !hasCollision;
+      if (associationOnly || orientationOnly) {
         entry.alignStatus = 'no-position';
         designatorAlign.noPositionCount += 1;
       }
       skipped.push({
         target: 'pcb.modify_attribute',
-        reason: associationOnly
-          ? '所属器件周边未找到既贴近器件又满足安全间距的位号候选位置，未自动归位，保留供人工调整。'
-          : '所属器件附近未找到满足安全间距的位号候选位置，未自动移动，保留供人工调整。',
+        reason: orientationInfo
+          ? '位号文本倒置或镜像异常需要朝向规范化，但当前位置与周边未找到满足安全间距的候选位置，未自动调整，保留供人工处理。'
+          : (associationOnly
+            ? '所属器件周边未找到既贴近器件又满足安全间距的位号候选位置，未自动归位，保留供人工调整。'
+            : '所属器件附近未找到满足安全间距的位号候选位置，未自动移动，保留供人工调整。'),
         evidence: {
           primitiveId: entry.id,
           designator: entry.item.Value || null,
           layer: entry.item.Layer,
           rotation: entry.item.Rotation,
+          mirror: entry.item.Mirror === true,
           bbox: entry.collision.frame,
           collisionCount: entry.collision.collisionCount,
           collisions: entry.collision.collisions.slice(0, 12),
+          orientation: orientationInfo ? {
+            rotationBefore: orientationInfo.rotation,
+            mirrorBefore: orientationInfo.mirror,
+            expectedMirror: orientationInfo.expectedMirror,
+            inverted: orientationInfo.inverted,
+            mirrored: orientationInfo.mirrored,
+            reason: orientationInfo.reason
+          } : null,
           ownership: entry.association ? {
             ownerDesignator: entry.association.ownerDesignator,
             ownerGapMil: entry.association.gap,
@@ -2686,9 +2791,9 @@ function buildDesignatorActions(context) {
             reason: entry.association.reason
           } : null,
           safetyMargin: PCB_DESIGNATOR_SAFETY,
-          maxMoveDistance: hasCollision ? designatorMaxMoveDistance(entry.collision.frame) : undefined,
+          maxMoveDistance: (hasCollision || orientationInfo) ? designatorMaxMoveDistance(workingFrame || entry.collision.frame) : undefined,
           layoutStatus: 'skipped',
-          issueType: associationOnly ? 'designator-association-no-position' : 'designator-no-local-position',
+          issueType: orientationOnly ? 'designator-orientation-no-position' : (associationOnly ? 'designator-association-no-position' : 'designator-no-local-position'),
           requiresManualAction: true
         }
       });
@@ -2701,12 +2806,26 @@ function buildDesignatorActions(context) {
       });
     }
     movedCount += 1;
-    if (entry.association && entry.association.issue) entry.alignStatus = 'planned';
-    if (strategyKind === 'association' || strategyKind === 'association+collision') {
+    if ((entry.association && entry.association.issue) || orientationInfo) entry.alignStatus = 'planned';
+    if (strategyKind.startsWith('association')) {
       entry.alignGapAfter = position.gap;
-      designatorAlign.plannedCount += 1;
     }
-    const maxMoveDistance = hasCollision ? designatorMaxMoveDistance(entry.collision.frame) : null;
+    if (orientationInfo) designatorAlign.orientationPlannedCount += 1;
+    designatorAlign.plannedCount += 1;
+    const maxMoveDistance = (hasCollision || orientationInfo)
+      ? designatorMaxMoveDistance(workingFrame || entry.collision.frame)
+      : null;
+    const orientationEvidence = orientationInfo ? {
+      rotationBefore: orientationInfo.rotation,
+      mirrorBefore: orientationInfo.mirror,
+      rotationAfter: orientationInfo.targetRotation !== null ? orientationInfo.targetRotation : orientationInfo.rotation,
+      mirrorAfter: orientationInfo.targetMirror !== null ? orientationInfo.targetMirror : orientationInfo.mirror,
+      expectedMirror: orientationInfo.expectedMirror,
+      inverted: orientationInfo.inverted,
+      mirrored: orientationInfo.mirrored,
+      reason: orientationInfo.reason,
+      relocated: Boolean(position.dx || position.dy)
+    } : null;
     const associationEvidence = entry.association ? {
       ownerId: entry.association.ownerId,
       ownerDesignator: entry.association.ownerDesignator,
@@ -2721,6 +2840,12 @@ function buildDesignatorActions(context) {
       placementSide: position.side || null,
       placementShiftMil: position.shift === null || position.shift === undefined ? null : position.shift
     } : null;
+    const collisionEscapeOnly = !orientationInfo && strategyKind === 'collision-escape';
+    const orientationParams = orientationInfo
+      ? Object.assign({},
+        orientationInfo.targetRotation !== null ? { rotation: orientationInfo.targetRotation } : {},
+        orientationInfo.targetMirror !== null ? { mirror: orientationInfo.targetMirror } : {})
+      : {};
     actions.push({
       type: 'pcb.modify_attribute',
       target: {
@@ -2728,19 +2853,20 @@ function buildDesignatorActions(context) {
         designator: common.text(entry.item.Value) || null,
         layer: entry.item.Layer,
         autoDesignator: true,
-        autoDesignatorAlign: strategyKind === 'association' || strategyKind === 'association+collision'
+        autoDesignatorAlign: strategyKind.startsWith('association'),
+        ...(orientationInfo ? { autoDesignatorOrientation: true } : {})
       },
-      params: {
+      params: Object.assign({
         primitiveId: entry.id,
         x: position.x,
         y: position.y
-      },
+      }, orientationParams),
       placement: {
         originalFrame: entry.collision.frame,
         actualFrame: position.frame,
         originalX: entry.item.X,
         originalY: entry.item.Y,
-        preservedRotation: entry.item.Rotation,
+        preservedRotation: orientationInfo && orientationInfo.targetRotation !== null ? orientationInfo.targetRotation : entry.item.Rotation,
         offsetX: position.dx,
         offsetY: position.dy,
         distance: position.distance,
@@ -2749,19 +2875,27 @@ function buildDesignatorActions(context) {
         collisionCount: entry.collision.collisionCount,
         collisions: entry.collision.collisions.slice(0, 12),
         alignStrategy: strategyKind,
+        orientation: orientationEvidence,
         association: associationEvidence,
-        strategy: strategyKind === 'collision-escape'
+        strategy: collisionEscapeOnly
           ? '仅对焊盘/其他丝印/开窗过孔/板边等真实丝印碰撞，在所属器件附近以 4 单位步长、按最小位移由近到远搜索候选位置；普通盖油走线与盖油过孔不作为障碍，搜索半径受 maxMoveDistance 限制。'
-          : '位号归属可读性归位：以所属器件焊盘本体为基准，在上下左右四周按“贴近优先、居中优先、上/下优先于左/右”的顺序搜索满足安全间距且不压焊盘/封装内建丝印/其他位号/板边的位置，仅平移位号文本（保持旋转、字号、对齐与器件本体不动）。'
+          : (orientationInfo && !strategyKind.startsWith('association')
+            ? '位号朝向规范化：将倒置/镜像异常的位号文本归正为水平 0°（顶层不镜像、底层镜像），优先原位，原位不安全时以 4 单位步长按最小位移搜索满足安全间距且不压焊盘/封装内建丝印/其他位号/板边的位置；仅调整位号文本，不移动器件、不改铜箔与走线。'
+            : '位号归属可读性归位：以所属器件焊盘本体为基准，在上下左右四周按“贴近优先、居中优先、上/下优先于左/右”的顺序搜索满足安全间距且不压焊盘/封装内建丝印/其他位号/板边的位置，仅平移位号文本（保持旋转、字号、对齐与器件本体不动）。')
       },
-      reason: strategyKind === 'collision-escape'
+      reason: collisionEscapeOnly
         ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；保持旋转不变，在最大位移 ${maxMoveDistance} 内平移至至少 ${PCB_DESIGNATOR_SAFETY} 单位安全间距的位置。`
-        : `${hasCollision ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；` : ''}位号 ${entry.item.Value || entry.id} 距所属器件 ${entry.association.ownerDesignator || entry.association.ownerId} 本体 ${entry.association.gap} mil（阈值 ${entry.association.threshold} mil${entry.association.closerToOther ? `，且距 ${entry.association.nearestOtherDesignator || '其他器件'} 仅 ${entry.association.nearestOtherGap} mil，易误比对` : ''}）；平移至所属器件${position.side === 'top' ? '上方' : position.side === 'bottom' ? '下方' : position.side === 'left' ? '左侧' : '右侧'} ${position.gap} mil 处并保持 ${PCB_DESIGNATOR_SAFETY} 单位安全间距。`,
+        : (orientationInfo
+          ? `${hasCollision ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；` : ''}位号 ${entry.item.Value || entry.id} 文本${orientationInfo.inverted ? `旋转 ${orientationInfo.rotation}° 倒置` : ''}${orientationInfo.inverted && orientationInfo.mirrored ? '且' : ''}${orientationInfo.mirrored ? `镜像状态异常（Mirror=${orientationInfo.mirror}，预期 ${orientationInfo.expectedMirror}）` : ''}；规范化朝向为水平 0°${orientationInfo.targetMirror !== null ? `、Mirror=${orientationInfo.targetMirror}` : ''}${position.dx || position.dy ? '，并平移至满足安全间距的最近安全位置' : '（原位满足安全间距）'}；不移动器件、不改走线与铜皮。`
+          : `${hasCollision ? `基线实时检测到 ${entry.item.Value || entry.id} 存在 ${entry.collision.collisionCount} 处真实丝印碰撞或越界；` : ''}位号 ${entry.item.Value || entry.id} 距所属器件 ${entry.association.ownerDesignator || entry.association.ownerId} 本体 ${entry.association.gap} mil（阈值 ${entry.association.threshold} mil${entry.association.closerToOther ? `，且距 ${entry.association.nearestOtherDesignator || '其他器件'} 仅 ${entry.association.nearestOtherGap} mil，易误比对` : ''}）；平移至所属器件${position.side === 'top' ? '上方' : position.side === 'bottom' ? '下方' : position.side === 'left' ? '左侧' : '右侧'} ${position.gap} mil 处并保持 ${PCB_DESIGNATOR_SAFETY} 单位安全间距。`),
       sourceRuleIds: ruleIds.filter((id) => id === 'pcb_silk_no_overlap' || id === 'pcb_designator_association'),
-      expectedChange: `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 平移至 (${position.x}, ${position.y})${strategyKind === 'collision-escape' ? '' : `，使其紧邻所属器件 ${entry.association.ownerDesignator || entry.association.ownerId}（间距 ${entry.association.gap}→${position.gap} mil）`}；不修改器件、焊盘、走线与铜皮。`
+      expectedChange: orientationInfo
+        ? `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 旋转 ${orientationInfo.rotation}°${orientationInfo.mirror ? '/镜像' : ''}调整为水平 0°${orientationInfo.targetMirror !== null ? `、Mirror=${orientationInfo.targetMirror}` : ''}${position.dx || position.dy ? ` 并平移至 (${position.x}, ${position.y})` : '（保持坐标不变）'}${entry.association && entry.association.issue && strategyKind.startsWith('association') ? `，同时使其紧邻所属器件 ${entry.association.ownerDesignator || entry.association.ownerId}（间距 ${entry.association.gap}→${position.gap} mil）` : ''}；不修改器件、焊盘、走线与铜皮。`
+        : `将位号 ${entry.item.Value || entry.id} 从 (${entry.item.X}, ${entry.item.Y}) 平移至 (${position.x}, ${position.y})${collisionEscapeOnly ? '' : `，使其紧邻所属器件 ${entry.association.ownerDesignator || entry.association.ownerId}（间距 ${entry.association.gap}→${position.gap} mil）`}；不修改器件、焊盘、走线与铜皮。`
     });
   }
   designatorAlign.candidates = buildDesignatorAlignCandidates(movable);
+  designatorAlign.orientationIssues = buildDesignatorOrientationIssues(movable);
   return { actions, skipped, obstacles: virtualObstacles, designatorAlign };
 }
 
@@ -8243,6 +8377,7 @@ module.exports = {
   designatorAssociationThreshold,
   buildComponentBodyMap,
   designatorAssociationState,
+  designatorOrientationState,
   estimateTextWidth,
   rectangleFrame,
   geometryFrame,

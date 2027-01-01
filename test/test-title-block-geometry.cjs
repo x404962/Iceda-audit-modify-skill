@@ -1590,11 +1590,12 @@ test('位号归属：真实 555 快照审计告警且自动归位计划通过 va
   assert.ok(rule.metrics.maxGapMil > 200, '真实工程应存在 >200mil 的远距位号');
   const plan = planLib.buildPlan({ snapshot, audit, designatorAlignMode: 'auto' });
   const alignActions = plan.actions.filter((action) => action.type === 'pcb.modify_attribute'
-    && action.target && action.target.autoDesignatorAlign === true);
-  assert.ok(alignActions.length >= 1, '真实快照应生成位号归位动作');
+    && action.target && (action.target.autoDesignatorAlign === true || action.target.autoDesignatorOrientation === true));
+  assert.ok(alignActions.length >= 1, '真实快照应生成位号归位/朝向规范化动作');
   const errors = planLib.validatePlan(plan, snapshot);
   assert.deepStrictEqual(errors, [], '真实快照位号归位计划必须零错误: ' + errors.slice(0, 3).join('；'));
   for (const action of alignActions) {
+    if (action.target.autoDesignatorAlign !== true) continue;
     const assoc = action.placement && action.placement.association;
     assert.ok(assoc && assoc.ownerGapAfterMil <= assoc.thresholdMil, `位号 ${action.target.designator} 归位后应在阈值内`);
   }
@@ -1605,7 +1606,7 @@ test('位号归属：真实 555 快照审计告警且自动归位计划通过 va
       assert.ok(!rectsOverlap(boxes[i], boxes[j]), '归位后的位号不得彼此重叠');
     }
   }
-  // 应用归位动作到快照副本后重跑审计：位号归属应全部通过（不新增远离/易误比对）。
+  // 应用归位/朝向规范化动作到快照副本后重跑审计：位号归属与朝向应全部通过。
   const mutated = JSON.parse(JSON.stringify(snapshot));
   for (const action of alignActions) {
     const id = action.target.primitiveId;
@@ -1616,7 +1617,12 @@ test('位号归属：真实 555 快照审计告警且自动归位计划通过 va
         const dy = action.params.y - Number(attr.Y);
         attr.X = action.params.x;
         attr.Y = action.params.y;
-        if (attr.BBox) {
+        if (action.params.rotation !== undefined) attr.Rotation = action.params.rotation;
+        if (action.params.mirror !== undefined) attr.Mirror = action.params.mirror;
+        if (action.params.rotation !== undefined || action.params.mirror !== undefined) {
+          // 朝向变化后旧 BBox 失效，交由快照几何重新推导文本框。
+          delete attr.BBox;
+        } else if (attr.BBox) {
           attr.BBox = Object.assign({}, attr.BBox, {
             minX: attr.BBox.minX + dx, maxX: attr.BBox.maxX + dx,
             minY: attr.BBox.minY + dy, maxY: attr.BBox.maxY + dy
@@ -1626,10 +1632,115 @@ test('位号归属：真实 555 快照审计告警且自动归位计划通过 va
     }
   }
   const afterRule = auditLib.auditSnapshot(mutated).rules.find((item) => item.id === 'pcb_designator_association');
-  assert.strictEqual(afterRule.status, 'pass', `归位后位号归属应通过，实际 ${afterRule.status}`);
+  assert.strictEqual(afterRule.status, 'pass', `归位后位号归属与朝向应通过，实际 ${afterRule.status}`);
   assert.strictEqual(afterRule.metrics.issueCount, 0);
+  assert.strictEqual(afterRule.metrics.orientationIssueCount, 0);
   const advice = planLib.buildPlan({ snapshot, audit, designatorAlignMode: 'advise' });
-  assert.strictEqual(advice.actions.filter((action) => action.type === 'pcb.modify_attribute' && action.target && action.target.autoDesignatorAlign).length, 0, 'advise 模式不生成位号归位动作');
+  assert.strictEqual(advice.actions.filter((action) => action.type === 'pcb.modify_attribute' && action.target && (action.target.autoDesignatorAlign || action.target.autoDesignatorOrientation)).length, 0, 'advise 模式不生成位号归位/朝向规范化动作');
+});
+
+test('位号朝向：倒置(180°)与顶层镜像异常生成 pcb.modify_attribute 朝向规范化动作并通过 validatePlan；advise/off 不生成', () => {
+  const planLib = require('../scripts/plan.js');
+  const auditLib = require('../scripts/audit.js');
+  const snapshot = designatorSnapshot({
+    pcb: {
+      components: [
+        { PrimitiveId: 'comp-led1', Designator: 'LED1', X: 1720, Y: 240, Rotation: 180, Layer: 1 },
+        { PrimitiveId: 'comp-r1', Designator: 'R1', X: 920, Y: 900, Rotation: 0, Layer: 1 }
+      ],
+      componentPins: {
+        'comp-led1': [
+          { ParentComponentPrimitiveId: 'comp-led1', PrimitiveId: 'pad-led1-1' },
+          { ParentComponentPrimitiveId: 'comp-led1', PrimitiveId: 'pad-led1-2' }
+        ],
+        'comp-r1': [
+          { ParentComponentPrimitiveId: 'comp-r1', PrimitiveId: 'pad-r1-1' },
+          { ParentComponentPrimitiveId: 'comp-r1', PrimitiveId: 'pad-r1-2' }
+        ]
+      },
+      pads: [
+        { PrimitiveId: 'pad-led1-1', X: 1710, Y: 260, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-led1-2', X: 1740, Y: 260, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-r1-1', X: 900, Y: 900, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-r1-2', X: 940, Y: 900, Pad: ['R', 30, 30, 0, 0] }
+      ],
+      attributes: [
+        {
+          PrimitiveId: 'attr-led1', Key: 'Designator', Value: 'LED1', ParentPrimitiveId: 'comp-led1',
+          Layer: 3, KeyVisible: false, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+          FontSize: 45, LineWidth: 6, AlignMode: 3, X: 1781.6, Y: 202.263, Rotation: 180,
+          Reverse: false, Expansion: 0, Mirror: false,
+          BBox: { minX: 1686.5, minY: 157.263, maxX: 1781.6, maxY: 202.263 }
+        },
+        {
+          PrimitiveId: 'attr-r1', Key: 'Designator', Value: 'R1', ParentPrimitiveId: 'comp-r1',
+          Layer: 3, KeyVisible: false, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+          FontSize: 45, LineWidth: 6, AlignMode: 3, X: 900, Y: 930, Rotation: 0,
+          Reverse: false, Expansion: 0, Mirror: true,
+          BBox: { minX: 900, minY: 930, maxX: 945, maxY: 975 }
+        }
+      ],
+      designators: null
+    }
+  });
+  snapshot.pcb.designators = snapshot.pcb.attributes;
+  const audit = auditLib.auditSnapshot(snapshot);
+  const rule = audit.rules.find((item) => item.id === 'pcb_designator_association');
+  assert.ok(rule, '缺少 pcb_designator_association 规则');
+  assert.strictEqual(rule.status, 'warning', '存在倒置/镜像位号时规则应为 warning');
+  assert.strictEqual(rule.metrics.orientationIssueCount, 2);
+  assert.strictEqual(rule.metrics.invertedCount, 1);
+  assert.strictEqual(rule.metrics.mirroredCount, 1);
+  assert.strictEqual(rule.metrics.issueCount, 0, '归属距离无问题，朝向问题单独计数');
+
+  const built = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_silk_no_overlap', 'pcb_designator_association'], designatorAlignMode: 'auto'
+  });
+  assert.strictEqual(built.actions.length, 2, 'LED1 倒置与 R1 镜像异常各应生成 1 个朝向规范化动作');
+  const ledAction = built.actions.find((action) => action.target.designator === 'LED1');
+  const r1Action = built.actions.find((action) => action.target.designator === 'R1');
+  assert.ok(ledAction && ledAction.target.autoDesignatorOrientation === true);
+  assert.strictEqual(ledAction.params.rotation, 0, '倒置位号必须规范化为水平 0°');
+  assert.deepStrictEqual(ledAction.placement.orientation, {
+    rotationBefore: 180,
+    mirrorBefore: false,
+    rotationAfter: 0,
+    mirrorAfter: false,
+    expectedMirror: false,
+    inverted: true,
+    mirrored: false,
+    reason: 'inverted-text',
+    relocated: false
+  });
+  assert.ok(r1Action && r1Action.target.autoDesignatorOrientation === true);
+  assert.strictEqual(r1Action.params.mirror, false, '顶层镜像异常必须清除镜像');
+  assert.strictEqual(r1Action.params.rotation, undefined, '仅镜像异常时不改旋转');
+  assert.strictEqual(built.designatorAlign.orientationIssueCount, 2);
+  assert.strictEqual(built.designatorAlign.orientationPlannedCount, 2);
+  assert.strictEqual(built.designatorAlign.orientationIssues.length, 2);
+
+  const plan = {
+    schema: planLib.PLAN_SCHEMA,
+    meta: { projectId: 'pid-test-1' },
+    actions: built.actions.map((action, index) => Object.assign({}, action, { id: `ACT-${index + 1}` }))
+  };
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, [], '朝向规范化动作必须通过 validatePlan: ' + errors.join('；'));
+
+  const advice = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_designator_association'], designatorAlignMode: 'advise'
+  });
+  assert.strictEqual(advice.actions.length, 0, 'advise 模式不得生成朝向规范化动作');
+  assert.ok(advice.skipped.some((item) => /朝向/.test(item.reason || '') && /--designator-align auto/.test(item.reason || '')));
+  const off = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_designator_association'], designatorAlignMode: 'off'
+  });
+  assert.strictEqual(off.actions.length, 0, 'off 模式不得生成朝向规范化动作');
+  assert.strictEqual(off.skipped.length, 0, 'off 模式不得产生朝向噪声');
+  assert.ok(off.designatorAlign.orientationIssues.every((item) => item.status === 'off'));
 });
 
 function rectsOverlap(left, right) {
@@ -2805,6 +2916,12 @@ test('PCB 层叠结构与多层专项：静态解析层数/铜厚/介质/规则�
   assert.ok(planSrc.includes('normalizeRoutingAcuteAllowance') && planSrc.includes("'acuteAllowance'"), 'plan.js 必须限制 acuteAllowance 在 0..20 并写入布局动作参数');
   const runSrcForAcute = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
   assert.ok(runSrcForAcute.includes("name: 'routing-acute-allowance'") && runSrcForAcute.includes('routingAcuteAllowance'), 'run.js 必须提供默认 0 的 --routing-acute-allowance 显式授权开关并传递计划上下文');
+  // 2027-01-02 源码守卫：位号朝向可读性（倒置/镜像）审计、计划与报告同口径
+  assert.ok(planSrc.includes('designatorOrientationState') && planSrc.includes('autoDesignatorOrientation') && planSrc.includes('orientation-normalize'), 'plan.js 必须检测并规范化倒置/镜像位号文本朝向');
+  const auditSrcForOrientation = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'audit.js'), 'utf8');
+  assert.ok(auditSrcForOrientation.includes('orientationIssueCount') && auditSrcForOrientation.includes('designatorOrientationState'), 'audit.js 必须输出位号朝向异常指标并复用同一判定');
+  const reportSrcForOrientation = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(reportSrcForOrientation.includes('位号文本朝向') && reportSrcForOrientation.includes('autoDesignatorOrientation'), 'report.js 必须输出位号朝向审计与规范化动作');
 });
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);

@@ -798,8 +798,13 @@ function renderDesignatorAlignSection(d, push) {
   push('## 位号丝印归属与近位归位', '');
   push(`- 审计规则 \`pcb_designator_association\` 状态：${code(rule ? rule.status : '未取得')}；模式：${code(mode)}；阈值：${inline(metrics.thresholdRule || (align && align.thresholdRule) || 'max(40, fontSize) mil')}；安全间距：${code(show(metrics.safetyMargin !== undefined ? metrics.safetyMargin : (align && align.safetyMargin)))} 单位。`);
   push(`- 可见位号 ${show(metrics.visibleDesignatorCount)} 个，可归属 ${show(metrics.ownedCount)} 个；判定远离所属器件 ${show(metrics.farCount)} 个、更贴近其他器件 ${show(metrics.ambiguousCount)} 个，合计需归位 ${show(metrics.issueCount !== undefined ? metrics.issueCount : (align && align.associationIssueCount))} 个；最大位号-器件间距 ${show(metrics.maxGapMil !== undefined ? metrics.maxGapMil : (align && align.maxGapMil))} mil。`);
+  push(`- 位号文本朝向（倒置/镜像可读性）：审计倒置(180°) ${show(metrics.invertedCount !== undefined ? metrics.invertedCount : 0)} 个、镜像状态异常 ${show(metrics.mirroredCount !== undefined ? metrics.mirroredCount : 0)} 个（顶层 Layer3 应水平不镜像、底层 Layer4 应水平且镜像）；本次计划规范化 ${show(align && align.orientationPlannedCount !== undefined ? align.orientationPlannedCount : '未取得')} 个。`);
+  const orientationIssues = align && Array.isArray(align.orientationIssues) ? align.orientationIssues : [];
+  if (orientationIssues.length) {
+    push(`  - 朝向异常位号：${orientationIssues.slice(0, 40).map((item) => `${inline(item.designator || item.primitiveId || '-')}(${show(item.rotation)}°${item.mirror ? ', 镜像' : ''} → 0°${item.expectedMirror ? ', 镜像' : ''}；${inline(item.reason || '')}；状态 ${inline(item.status || 'none')})`).join('；')}。`);
+  }
   if (align) {
-    push(`- 本次计划：生成位号归位/避让动作 ${show(align.plannedCount)} 个，受上限延迟 ${show(align.deferredCount)} 个，无可用位置 ${show(align.noPositionCount)} 个；归位策略为在所属器件焊盘本体四周“贴近优先/居中优先/上·下优先于左·右”搜索，仅平移位号文本（保持旋转/字号/对齐），不移动器件、不改铜箔与走线、无需重布线；动作仍经 validatePlan 与执行端前置复核（安全间距/板框/不压焊盘与内建丝印）和新会话回读。`);
+    push(`- 本次计划：生成位号归位/避让/朝向规范化动作 ${show(align.plannedCount)} 个，受上限延迟 ${show(align.deferredCount)} 个，无可用位置 ${show(align.noPositionCount)} 个；归位策略为在所属器件焊盘本体四周“贴近优先/居中优先/上·下优先于左·右”搜索，仅平移位号文本（保持字号/对齐）；倒置或镜像异常的位号文本会同时把朝向规范化为水平 0°（顶层不镜像、底层镜像），原位不安全时按最小位移寻找满足安全间距的位置；不移动器件、不改铜箔与走线、无需重布线；动作仍经 validatePlan 与执行端前置复核（安全间距/板框/不压焊盘与内建丝印）和新会话回读。`);
     if (mode === 'advise') {
       push(`- 当前为 \`--designator-align advise\` 仅建议模式：未生成位号归位动作；启用命令：${code('node scripts/run.js <工程.eprj3> --mode modify --designator-align auto')}。`);
     } else if (mode === 'off') {
@@ -819,12 +824,17 @@ function renderDesignatorAlignSection(d, push) {
   const alignActions = (d.plan && Array.isArray(d.plan.actions) ? d.plan.actions : [])
     .filter((action) => action && action.type === 'pcb.modify_attribute'
       && action.target && (action.target.autoDesignatorAlign === true
-        || (action.placement && /association/.test(action.placement.alignStrategy || ''))));
+        || action.target.autoDesignatorOrientation === true
+        || (action.placement && /association|orientation/.test(action.placement.alignStrategy || ''))));
   if (alignActions.length) {
-    push('', `- 本次位号归位动作（${alignActions.length} 个，均为 \`pcb.modify_attribute\` 平移位号文本）：${alignActions.slice(0, 60).map((action) => {
+    push('', `- 本次位号文本调整动作（${alignActions.length} 个，均为 \`pcb.modify_attribute\` 平移/朝向规范化位号文本）：${alignActions.slice(0, 60).map((action) => {
       const before = action.placement || {};
       const assoc = before.association || {};
-      return `${inline(action.target && action.target.designator || '')}:(${show(before.originalX)},${show(before.originalY)})→(${action.params.x},${action.params.y}) 间距${show(assoc.ownerGapBeforeMil)}→${show(assoc.ownerGapAfterMil)}mil`;
+      const orient = before.orientation || null;
+      const orientationText = orient
+        ? ` 朝向${orient.rotationBefore}°${orient.mirrorBefore ? '(镜像)' : ''}→${orient.rotationAfter}°${orient.mirrorAfter ? '(镜像)' : ''}${orient.relocated ? '(含平移)' : '(原位)'}`
+        : '';
+      return `${inline(action.target && action.target.designator || '')}:(${show(before.originalX)},${show(before.originalY)})→(${action.params.x},${action.params.y})${orientationText} 间距${show(assoc.ownerGapBeforeMil)}→${show(assoc.ownerGapAfterMil)}mil`;
     }).join('；')}。`);
   }
   push('');

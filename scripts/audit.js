@@ -2605,11 +2605,34 @@ function auditSnapshot(snapshot, options) {
     item && item.Key === 'Designator'
     && !associationRows.some((row) => row.primitiveId === common.text(item.PrimitiveId))
   )).length;
+  // 2027-01-02：位号朝向可读性（倒置 180° / 镜像状态与层约定不符）与 plan.js 同口径。
+  const orientationRows = [];
+  for (const item of visibleDesignators) {
+    if (!item || item.Key !== 'Designator') continue;
+    const state = planLib.designatorOrientationState(item);
+    if (!state || !state.issue) continue;
+    orientationRows.push({
+      primitiveId: common.text(item.PrimitiveId) || null,
+      designator: common.text(item.Value) || null,
+      layer: state.layer,
+      rotation: state.rotation,
+      mirror: state.mirror,
+      expectedMirror: state.expectedMirror,
+      inverted: state.inverted,
+      mirrored: state.mirrored,
+      reason: state.reason
+    });
+  }
+  const orientationInvertedCount = orientationRows.filter((row) => row.inverted).length;
+  const orientationMirroredCount = orientationRows.filter((row) => row.mirrored).length;
   const associationStatus = visibleDesignators.length === 0
     ? 'not_applicable'
     : (associationBodies.size === 0
       ? 'unknown'
-      : (associationIssueRows.length ? 'warning' : 'pass'));
+      : ((associationIssueRows.length || orientationRows.length) ? 'warning' : 'pass'));
+  const orientationSuggestion = orientationRows.length
+    ? `位号文本朝向：${orientationRows.length} 个位号倒置或镜像异常（${orientationRows.slice(0, 6).map((row) => `${row.designator || row.primitiveId}(${row.rotation}°${row.mirror ? ', 镜像' : ''}，预期 0°${row.expectedMirror ? ', 镜像' : ''})`).join('、')}）：默认 modify 计划会用 pcb.modify_attribute 将朝向规范化为水平 0°（顶层不镜像、底层镜像），必要时平移到满足 ${planLib.PCB_DESIGNATOR_SAFETY} 单位安全间距的位置；仅调整位号文本，不移动器件与走线。`
+    : '';
   rules.push(makeRule({
     id: 'pcb_designator_association',
     category: 'PCB 布局与丝印',
@@ -2619,7 +2642,7 @@ function auditSnapshot(snapshot, options) {
     severity: 'warning',
     status: associationStatus,
     evidence: [
-      evidence('pcb.designators+components+pads+componentPins', `可见位号 ${visibleDesignators.length} 个，可按 ParentPrimitiveId 归属到器件本体（焊盘包围盒）的 ${associationRows.length} 个（无法归属 ${associationUnownedCount} 个）；阈值 ${associationThresholdRule}（正文高度一致才便于比对）；判定远离所属器件 ${associationFarCount} 个、比所属器件更贴近其他器件 ${associationAmbiguousCount} 个，合计需归位 ${associationIssueRows.length} 个；最大位号-器件间距 ${common.round(associationMaxGap, 2)} mil。`, {
+      evidence('pcb.designators+components+pads+componentPins', `可见位号 ${visibleDesignators.length} 个，可按 ParentPrimitiveId 归属到器件本体（焊盘包围盒）的 ${associationRows.length} 个（无法归属 ${associationUnownedCount} 个）；阈值 ${associationThresholdRule}（正文高度一致才便于比对）；判定远离所属器件 ${associationFarCount} 个、比所属器件更贴近其他器件 ${associationAmbiguousCount} 个，合计需归位 ${associationIssueRows.length} 个；最大位号-器件间距 ${common.round(associationMaxGap, 2)} mil；位号文本朝向：倒置(180°) ${orientationInvertedCount} 个、镜像状态异常 ${orientationMirroredCount} 个（顶层 Layer3 应水平不镜像、底层 Layer4 应水平且镜像）。`, {
         visibleDesignatorCount: visibleDesignators.length,
         ownedCount: associationRows.length,
         unownedCount: associationUnownedCount,
@@ -2630,6 +2653,11 @@ function auditSnapshot(snapshot, options) {
         thresholdRule: associationThresholdRule,
         thresholdMinMil: associationThresholdMin,
         thresholdMaxMil: associationThresholdMax,
+        orientationIssueCount: orientationRows.length,
+        invertedCount: orientationInvertedCount,
+        mirroredCount: orientationMirroredCount,
+        orientationSamples: orientationRows.slice(0, 60),
+        totalOrientationIssueCount: orientationRows.length,
         samples: associationIssueRows.slice(0, 60).map((row) => ({
           primitiveId: row.primitiveId,
           designator: row.designator,
@@ -2649,10 +2677,10 @@ function auditSnapshot(snapshot, options) {
     suggestion: associationStatus === 'not_applicable'
       ? '当前 PCB 无可比对的可见位号。'
       : associationStatus === 'unknown'
-        ? '快照缺少组件/焊盘归属信息，无法评估位号与器件对应关系；先确认 PCB 快照完整。'
-        : associationIssueRows.length
+        ? ('快照缺少组件/焊盘归属信息，无法评估位号与器件对应关系；先确认 PCB 快照完整。' + orientationSuggestion)
+        : (associationIssueRows.length
           ? `共 ${associationIssueRows.length} 个位号远离所属器件或更贴近其他器件（最远 ${common.round(associationMaxGap, 2)} mil）：默认 modify 计划会生成 pcb.modify_attribute 位号归位动作（在所属器件四周按贴近优先/上下优先/安全间距 ${planLib.PCB_DESIGNATOR_SAFETY} 单位搜索，不移动器件、不改铜箔走线，validatePlan 与执行前置复核同口径），实测最严重者：${associationIssueRows.slice(0, 6).map((row) => `${row.designator || row.primitiveId}(${row.ownerGapMil}mil${row.ambiguous ? `, 距${row.nearestOtherDesignator || '其他器件'}仅${row.nearestOtherGapMil}mil` : ''})`).join('、')}。只需建议不改动时用 --designator-align advise，禁用用 --designator-align off。`
-          : '全部可见位号均贴近所属器件且无更贴近其他器件的情况，便于人工比对位号与器件。',
+          : '全部可见位号均贴近所属器件且无更贴近其他器件的情况，便于人工比对位号与器件。') + orientationSuggestion,
     metrics: {
       visibleDesignatorCount: visibleDesignators.length,
       ownedCount: associationRows.length,
@@ -2664,6 +2692,9 @@ function auditSnapshot(snapshot, options) {
       thresholdRule: associationThresholdRule,
       thresholdMinMil: associationThresholdMin,
       thresholdMaxMil: associationThresholdMax,
+      orientationIssueCount: orientationRows.length,
+      invertedCount: orientationInvertedCount,
+      mirroredCount: orientationMirroredCount,
       safetyMargin: planLib.PCB_DESIGNATOR_SAFETY
     }
   }));
