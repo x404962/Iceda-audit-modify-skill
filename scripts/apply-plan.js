@@ -3291,9 +3291,9 @@ function __drcNewViolations(baseDrc, curDrc) {
   return added;
 }
 
-// 2027-01-01：走线精简改变铜线几何后，既有铺铜成品（Copper Region(Filled)）仍是旧轮廓；
+// 2027-01-01：走线精简/重布线/器件位移改变铜线或焊盘几何后，既有铺铜成品（Copper Region(Filled)）仍是旧轮廓；
 // 同会话 checkDetailed 不感知该差异，保存后新会话会报 Track 与 Filled Region 重叠（copperThickness1oz
-// Safe Spacing minDistance=0）。因此删旧/建新走线后、DRC 门禁前必须逐一 rebuildCopperRegion 重建成品铜皮。
+// Safe Spacing minDistance=0）。因此几何变更后、DRC 门禁与回滚复检前必须逐一 rebuildCopperRegion 重建成品铜皮。
 async function __rebuildPcbPours() {
   let pourObjects = [];
   try {
@@ -3345,12 +3345,15 @@ async function __pcbGateRollback(baselinePositions, groupId) {
   await __sleep(800);
   try { await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (routeError) { /* 重布失败仍复跑 DRC 取证 */ }
   await __sleep(3000);
+  // 2027-01-01：恢复布线后既有铺铜成品仍是旧轮廓，需重建后再复跑 DRC，避免回滚态在新会话报 Track/Filled Region 重叠。
+  const pourRebuild = await __rebuildPcbPours();
   let post = null;
   try {
     post = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
   } catch (drcError) { post = null; }
   return {
     groupRolledBack,
+    pourRebuild,
     postRestoreDrc: post ? { state: __text(post.state), totalCount: __finite(post.totalCount), violations: __drcViolationBrief(post) } : null
   };
 }
@@ -3594,6 +3597,12 @@ async function __executeAction(action, precheck) {
           routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(3000);
         } catch (e) { routingBefore = { error: e.message }; }
+        // 3.5 2027-01-01：器件位移+重布线后既有铺铜成品不会自动跟随（新走线/焊盘与旧填充区重叠），
+        // 必须先重建铺铜成品再做 DRC 门禁，否则保存后新会话报 copperThickness1oz Safe Spacing。
+        const pourRebuild = await __rebuildPcbPours();
+        if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+          throw new Error('移动器件后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+        }
         // 4. DRC 验证
         const drc = await eda.pcb_Drc.checkDetailed();
         if (drc && drc.state === 'failed' && drc.totalCount > 0) {
@@ -3601,9 +3610,9 @@ async function __executeAction(action, precheck) {
         }
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
-        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetLimitUnits: maxOffset, coordinateUnit, offsetLimitMm: coordinateUnit === 'mil' ? __round(maxOffset / MIL_PER_MM, 3) : maxOffset, routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetLimitUnits: maxOffset, coordinateUnit, offsetLimitMm: coordinateUnit === 'mil' ? __round(maxOffset / MIL_PER_MM, 3) : maxOffset, routing: routingBefore, pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
       } catch (e) {
-        // 回滚：恢复 baseline 位置 + clearRouting + autoRouting
+        // 回滚：恢复 baseline 位置 + clearRouting + autoRouting → 重建铺铜成品
         try {
           await eda.pcb_PrimitiveComponent.modify(p.primitiveId, { x: baselineX, y: baselineY });
           await __sleep(500);
@@ -3611,6 +3620,7 @@ async function __executeAction(action, precheck) {
           await __sleep(500);
           await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(2000);
+          await __rebuildPcbPours();
         } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
         throw e;
       }
@@ -3676,13 +3686,18 @@ async function __executeAction(action, precheck) {
             routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
             await __sleep(3000);
           } catch (e) { routingBefore = { error: e.message }; }
+          // 2027-01-01：与 move_component 同口径，重布线后先重建既有铺铜成品再做 DRC 门禁。
+          const pourRebuild = await __rebuildPcbPours();
+          if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+            throw new Error('降级 move_component 后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+          }
           const drc = await eda.pcb_Drc.checkDetailed();
           if (drc && drc.state === 'failed' && drc.totalCount > 0) {
             throw new Error('降级 move_component 后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + compId);
           }
           result.mutated = true;
           result.modifiedScopes = ['pcb'];
-          result.returnValue = { primitiveId: compId, degradedFromSilk: silkId, object: __state(moved), routing: routingBefore, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+          result.returnValue = { primitiveId: compId, degradedFromSilk: silkId, object: __state(moved), routing: routingBefore, pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
         } catch (e) {
           // 回滚
           try {
@@ -3692,6 +3707,7 @@ async function __executeAction(action, precheck) {
             await __sleep(500);
             await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
             await __sleep(2000);
+            await __rebuildPcbPours();
           } catch (rbErr) { /* 回滚失败不阻断原始错误 */ }
           throw e;
         }
@@ -4679,6 +4695,7 @@ async function __executeAction(action, precheck) {
       }).filter((c) => c.id && c.x !== null && c.y !== null);
       let layoutResult = null;
       let routeResult = null;
+      let pourRebuild = null;
       let drc = null;
       try {
         try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
@@ -4688,6 +4705,11 @@ async function __executeAction(action, precheck) {
         if (p.reroute !== false) {
           routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(4000);
+        }
+        // 2027-01-01：重布局/重布线改变焊盘与走线几何，既有铺铜成品需重建后再做 DRC 门禁。
+        pourRebuild = await __rebuildPcbPours();
+        if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+          throw new Error('全局重布局后重建铺铜失败: ' + pourRebuild.errors.join('；'));
         }
         drc = await eda.pcb_Drc.checkDetailed();
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
@@ -4705,10 +4727,11 @@ async function __executeAction(action, precheck) {
         await __sleep(800);
         try { await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (e3) { /* ignore */ }
         await __sleep(2000);
+        const postRestorePourRebuild = await __rebuildPcbPours();
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
         result.rolledBack = true;
-        result.returnValue = { layout: layoutResult, route: routeResult, drc: drc && { state: drc.state, totalCount: drc.totalCount }, baselineCount: baselinePositions.length };
+        result.returnValue = { layout: layoutResult, route: routeResult, pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, postRestorePourRebuild: __clean(postRestorePourRebuild, 0), drc: drc && { state: drc.state, totalCount: drc.totalCount }, baselineCount: baselinePositions.length };
         throw gateError;
       }
       result.mutated = true;
@@ -4717,6 +4740,7 @@ async function __executeAction(action, precheck) {
         engine: 'native',
         layout: layoutResult ? { success: layoutResult.success, totalComponentsCount: layoutResult.totalComponentsCount, successComponentsCount: layoutResult.successComponentsCount, failedComponents: layoutResult.failedComponents, duration: layoutResult.duration } : null,
         route: routeResult ? { success: routeResult.success, totalNetsCount: routeResult.totalNetsCount, successNetsCount: routeResult.successNetsCount, failedNets: routeResult.failedNets, duration: routeResult.duration } : null,
+        pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
         drc: drc ? { state: drc.state, totalCount: drc.totalCount } : null,
         componentCount: baselinePositions.length
       };
@@ -4743,13 +4767,20 @@ async function __executeAction(action, precheck) {
         resolved.push({ id, target });
       }
       let groupId = null;
+      let groupCommitted = false;
+      let groupCommitResult = null;
+      let groupError = null;
       try {
         if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
           const group = await eda.pcb_Document.beginCommandGroup('jlc-pcb-layout-plan');
           groupId = group && group.groupId ? group.groupId : null;
         }
-      } catch (groupError) { groupId = null; }
+      } catch (groupErrorCaught) {
+        groupId = null;
+        groupError = __errorText(groupErrorCaught);
+      }
       let routeResult = null;
+      let pourRebuild = null;
       let drc = null;
       try {
         try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
@@ -4763,6 +4794,26 @@ async function __executeAction(action, precheck) {
           routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
           await __sleep(4000);
         }
+        // 2027-01-01：布局位移+重布线改变焊盘与走线几何，先重建既有铺铜成品再做门禁。
+        pourRebuild = await __rebuildPcbPours();
+        if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+          throw new Error('布局计划执行后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+        }
+        // 2027-01-01：与走线精简同口径——未提交命令组内 DRC 会按旧填充区判定，且未提交组会丢弃后续保存；
+        // 因此先提交命令组再做最终 DRC 门禁，提交失败视为门禁失败进入回滚。
+        if (groupId) {
+          try {
+            groupCommitResult = await eda.pcb_Document.commitCommandGroup(groupId);
+            groupCommitted = groupCommitResult !== false;
+          } catch (commitErrorCaught) {
+            groupCommitted = false;
+            groupError = __errorText(commitErrorCaught);
+          }
+          if (!groupCommitted) {
+            throw new Error('布局计划命令组提交失败，无法保证改动持久化: ' + (groupError || 'unknown'));
+          }
+          await __sleep(400);
+        }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
         const drcFailed = drc && __text(drc.state) === 'failed';
@@ -4773,12 +4824,9 @@ async function __executeAction(action, precheck) {
             .join('；');
           throw new Error('布局计划执行后 DRC 违规 ' + drcTotal + ' 个（' + detail + '），回滚布局');
         }
-        if (groupId) {
-          try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (commitError) { /* 提交失败不影响已落盘语义 */ }
-        }
       } catch (gateError) {
-        // 确定性恢复（不信任命令组对布线的回滚）：恢复基线坐标+整板重布线+DRC 复检。
-        const rb = await __pcbGateRollback(baselinePositions, groupId);
+        // 确定性恢复（不信任命令组对布线的回滚）：恢复基线坐标+整板重布线+重建铺铜+DRC 复检。
+        const rb = await __pcbGateRollback(baselinePositions, groupCommitted ? null : groupId);
         const post = rb.postRestoreDrc;
         const restoredClean = Boolean(post) && __text(post.state) !== 'failed'
           && (__finite(post.totalCount) === null || __finite(post.totalCount) === 0);
@@ -4789,8 +4837,12 @@ async function __executeAction(action, precheck) {
           moveCount: resolved.length,
           rolledBack: true,
           groupRolledBack: rb.groupRolledBack,
+          groupCommit: groupId ? (groupCommitted ? 'committed' : 'failed') : 'unavailable',
+          groupError,
           route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
+          pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
           gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) } : null,
+          postRestorePourRebuild: rb.pourRebuild ? __clean(rb.pourRebuild, 0) : null,
           postRestoreDrc: post
         };
         result.after = { rolledBack: true, postRestoreDrc: post };
@@ -4811,8 +4863,11 @@ async function __executeAction(action, precheck) {
       result.returnValue = {
         moveCount: resolved.length,
         route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
+        pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
         drc: drc ? { state: drc.state, totalCount: drc.totalCount } : null,
-        commandGroup: groupId ? 'committed' : 'unavailable'
+        commandGroup: groupId ? (groupCommitted ? 'committed' : 'unavailable') : 'unavailable',
+        commandGroupCommit: __clean(groupCommitResult, 0),
+        commandGroupError: groupError
       };
       result.after = result.returnValue;
       result.readbackValid = true;
