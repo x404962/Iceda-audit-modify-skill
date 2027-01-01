@@ -33,7 +33,7 @@ jobs:
         run: |
           set -e
           for f in scripts/*.js test/*.cjs test/fixtures/*.cjs; do node --check "$f"; done
-          node -e "for (const f of ['jlc','common','snapshot','audit','plan','apply-plan','report','run','project-integrity','old-frame-provenance','bom-quote','title-block-geometry']) require('./scripts/'+f+'.js'); console.log('require all ok')"
+          node -e "for (const f of ['jlc','common','snapshot','audit','plan','apply-plan','report','run','project-integrity','old-frame-provenance','bom-quote','routing-opt','title-block-geometry']) require('./scripts/'+f+'.js'); console.log('require all ok')"
           node scripts/run.js --help >/dev/null
           node scripts/project-integrity.js fingerprint --dir test/fixtures/esch2 >/dev/null
       - name: Run regression tests
