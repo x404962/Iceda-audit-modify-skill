@@ -1002,8 +1002,10 @@ function planRoutingBeautify(pcb, options) {
 function normalizeRoutingOptimizeMode(value) {
   const v = text(value).toLowerCase();
   if (['off', 'false', '0', 'no'].includes(v)) return 'off';
+  if (['auto', 'apply', 'on', 'true', '1', 'yes'].includes(v)) return 'auto';
+  // 默认 advise：新增加的高影响走线重写默认只输出建议，自动执行须显式 --pcb-routing-optimize auto。
   if (['advise', 'advice', 'dry-run'].includes(v)) return 'advise';
-  return 'auto';
+  return 'advise';
 }
 
 function normalizeLayoutOptimizeMode(value) {
@@ -1011,7 +1013,9 @@ function normalizeLayoutOptimizeMode(value) {
   if (['off', 'false', '0', 'no'].includes(v)) return 'off';
   if (['advise', 'advice', 'dry-run'].includes(v)) return 'advise';
   if (['on', 'apply', 'true', '1', 'yes'].includes(v)) return 'on';
-  return 'auto'; // 默认 auto：自动应用“消除异网走线穿越器件本体”的安全平移建议
+  if (['auto'].includes(v)) return 'auto';
+  // 默认 advise：新增加的高影响布局移动/重布线默认只输出建议；auto/on 均须显式传入。
+  return 'advise';
 }
 
 // 路由感知的器件布局建议：以“总半周长 HPWL 变化 + 异网走线穿越本体干扰 + 位移惩罚”评分，

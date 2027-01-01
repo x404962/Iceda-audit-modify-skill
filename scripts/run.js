@@ -54,8 +54,8 @@ const RUN_USAGE = [
   '  --sch-layout-plan <file> --sch-grid-align',
   '  --pcb-copper-pour advise|on|off --copper-pour-net <net|none> --copper-pour-layers 1,2 --copper-pour-inset-mil N',
   '  --designator-align auto|advise|off',
-  '  --pcb-routing-optimize auto|advise|off --routing-rewrites-per-run N（布线精简：最短 45°/90° 重写，DRC=0 门禁）',
-  '  --pcb-layout-optimize auto|on|advise|off --layout-suggestions-max N --layout-moves-max N --layout-max-displacement-mil N',
+  '  --pcb-routing-optimize auto|advise|off --routing-rewrites-per-run N（布线精简：默认 advise 仅建议；auto 才删旧建新，DRC 增量门禁）',
+  '  --pcb-layout-optimize advise|auto|on|off --layout-suggestions-max N --layout-moves-max N --layout-max-displacement-mil N（默认 advise 仅建议）',
   '  --bom-quote online|file|off --bom-quote-file <json> --bom-quote-timeout <ms> --bom-quote-concurrency <1-8> --bom-quote-alt on|off',
   '  --repair-existing-frames --keep-history --history-dir <dir> --history-artifacts <dir>',
   '  --title-block-geometry-file <json> --title-block-calibration-file <json> --title-block-model-convention <id> --title-block-template-derivation true|false',
@@ -1535,9 +1535,9 @@ function createState(options) {
     beforeAudit: null,
     bomQuote: null,
     designatorAlignMode: 'auto',
-    routingOptimizeMode: 'auto',
+    routingOptimizeMode: 'advise',
     maxRoutingRewrites: 12,
-    layoutOptimizeMode: 'auto',
+    layoutOptimizeMode: 'advise',
     layoutManifest: null,
     plan: null,
     applyResult: null,
@@ -1970,16 +1970,17 @@ async function prepareStage(state, parsed) {
   state.designatorAlignMode = planLib.normalizeDesignatorAlignMode(
     flagString(flags, 'designator-align') || process.env.JLC_DESIGNATOR_ALIGN || 'auto'
   );
-  // 2027-01-01：走线整洁度自动精简（默认 auto：本地受控重写 45°/90° 更短更少弯子链，官方 DRC=0 门禁+失败回滚）。
+  // 2027-01-01：走线整洁度自动精简（默认 advise 仅输出建议与候选清单；显式 auto 才生成删旧建新动作）。
+  // 高影响重写动作遵循项目惯例默认建议模式，自动执行须由用户/调用方显式传 --pcb-routing-optimize auto。
   state.routingOptimizeMode = routingOpt.normalizeRoutingOptimizeMode(
-    flagString(flags, 'pcb-routing-optimize') || process.env.JLC_PCB_ROUTING_OPTIMIZE || 'auto'
+    flagString(flags, 'pcb-routing-optimize') || process.env.JLC_PCB_ROUTING_OPTIMIZE || 'advise'
   );
   const rewritesRaw = flagString(flags, 'routing-rewrites-per-run') || process.env.JLC_ROUTING_REWRITES_PER_RUN || '12';
   const rewritesParsed = Number.parseInt(rewritesRaw, 10);
   state.maxRoutingRewrites = Number.isFinite(rewritesParsed) ? Math.min(40, Math.max(0, rewritesParsed)) : 12;
-  // 2027-01-01：路由感知布局建议（默认 advise 仅输出建议+pcb-layout-suggestion.json；on 生成受控 apply_layout_plan）。
+  // 2027-01-01：路由感知布局建议（默认 advise 仅输出建议+pcb-layout-suggestion.json；显式 auto/on 才生成受控 apply_layout_plan）。
   state.layoutOptimizeMode = routingOpt.normalizeLayoutOptimizeMode(
-    flagString(flags, 'pcb-layout-optimize') || process.env.JLC_PCB_LAYOUT_OPTIMIZE || 'auto'
+    flagString(flags, 'pcb-layout-optimize') || process.env.JLC_PCB_LAYOUT_OPTIMIZE || 'advise'
   );
   const layoutSugParsed = Number.parseInt(flagString(flags, 'layout-suggestions-max') || '12', 10);
   state.maxLayoutSuggestions = Number.isFinite(layoutSugParsed) ? Math.min(40, Math.max(1, layoutSugParsed)) : 12;

@@ -1985,6 +1985,11 @@ test('布线精简：审计规则 pcb_routing_clean 自动给出几何指标/候
   const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
   assert.ok(reportSrc.includes('renderRoutingOptimizeSection') && reportSrc.includes('布线整洁度、45° 精简与路由感知布局'), '报告必须输出走线精简与布局建议章节');
   assert.ok(routingOpt.normalizeRoutingOptimizeMode('advise') === 'advise' && routingOpt.normalizeLayoutOptimizeMode('on') === 'on' && routingOpt.normalizeLayoutOptimizeMode('auto') === 'auto');
+  assert.strictEqual(routingOpt.normalizeRoutingOptimizeMode(), 'advise', '走线精简默认必须为 advise 建议模式');
+  assert.strictEqual(routingOpt.normalizeLayoutOptimizeMode(), 'advise', '布局优化默认必须为 advise 建议模式');
+  assert.strictEqual(routingOpt.normalizeRoutingOptimizeMode('unknown'), 'advise', '未知/缺省走线策略回退 advise');
+  assert.ok(/routingOptimizeMode:\s*'advise'/.test(runSrc) && /layoutOptimizeMode:\s*'advise'/.test(runSrc), 'run.js 初始状态默认必须为 advise');
+  assert.ok(/JLC_PCB_ROUTING_OPTIMIZE\s*\|\|\s*'advise'/.test(runSrc) && /JLC_PCB_LAYOUT_OPTIMIZE\s*\|\|\s*'advise'/.test(runSrc), '环境变量缺省也必须回退 advise');
   assert.strictEqual(existing, 5);
 });
 

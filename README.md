@@ -19,8 +19,8 @@
 
 - **40 条设计规则审计**：基础规范 28 条（原理图 16 / PCB 12）+ 扩展检查 8 条 + 扩展优化 4 条，覆盖模块化分区、器件参数、电源/地、BOM 成本与库存、网络命名、布局、丝印（碰撞 + 位号贴近所属器件）、走线、阻抗、差分、线宽、间距、焊盘等；每条输出 `pass / warning / error / blocked / unknown / not_applicable / manual` 明确状态，高风险工程判断（电源拓扑、地分割、高速布线、散热、制造包）保留人工边界。
 - **21 类受控动作**：原理图（文本/属性/矩形框、受控删框、连线保持移动、布局计划、技能戳自愈）与 PCB（字符串/属性/器件/走线/过孔创建与修改、位号避让与近位归位、走线精简 `pcb.beautify_routing`、铺铜、重布局兜底等）；完整动作清单、参数与 API 约束见 [SKILL.md](SKILL.md) 与 [references/live-operations.md](references/live-operations.md)。`pcb.swap_footprint` 仅占位（CLI 无换封装 API），禁止生成实际动作。
-- **走线整洁度自动精简**：扩展既有 `pcb_routing_clean` 规则为自动检测（子链弯折/不必要弯折/非 45°/微短段/绕行比/异网走线穿越器件本体）；默认 `--pcb-routing-optimize auto` 在锚点（焊盘/过孔/分支/端点）间用最短 45°/90° 梯形/直连路径重写无分支同网子链（长度不增、弯折不增、障碍间距预检、每轮上限可调），执行端删旧建新 + 官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）+ 失败恢复旧线并复检；`advise` 只建议、`off` 关闭。
-- **路由感知布局优化**：扩展既有 `layout-manifest.json`、监控 `pcb.apply_layout_plan` 与 `pcb-layout-plan/v1`，按“总 HPWL + 异网走线穿越器件本体干扰 + 位移惩罚”在 10mil 网格生成非固定器件平移建议并落盘 `pcb-layout-suggestion.json`；默认 `--pcb-layout-optimize auto` 自动应用干扰驱动建议（`on` 应用全部、`advise`/`off` 降级），固定连接器/开关/锁定/贴边器件受 `fixedDesignators` 保护，所有重布线统一显式 `autoRouting({cornerStyle:0, optimization:1})` 45° 选项并保留 DRC=0 门禁与确定性回滚。
+- **走线整洁度自动精简**：扩展既有 `pcb_routing_clean` 规则为自动检测（子链弯折/不必要弯折/非 45°/微短段/绕行比/异网走线穿越器件本体）；默认 `--pcb-routing-optimize advise` 仅输出候选与报告（高影响动作默认建议模式）；显式 `auto` 才在锚点（焊盘/过孔/分支/端点）间用最短 45°/90° 梯形/直连路径重写无分支同网子链（长度不增、弯折不增、障碍间距预检、每轮上限可调），执行端删旧建新 + 官方 DRC 增量门禁（以动作前实时 DRC 为基线禁止新增违规，基线 0 时等价 DRC=0）+ 失败恢复旧线并复检；`off` 关闭。
+- **路由感知布局优化**：扩展既有 `layout-manifest.json`、复用 `pcb.apply_layout_plan` 与 `pcb-layout-plan/v1`，按“总 HPWL + 异网走线穿越器件本体干扰 + 位移惩罚”在 10mil 网格生成非固定器件平移建议并落盘 `pcb-layout-suggestion.json`；默认 `--pcb-layout-optimize advise` 仅建议，显式 `auto` 自动应用干扰驱动建议（`on` 应用全部），固定连接器/开关/锁定/贴边器件受 `fixedDesignators` 保护，所有重布线统一显式 `autoRouting({cornerStyle:0, optimization:1})` 45° 选项并保留 DRC=0 门禁与确定性回滚。
 - **位号丝印归属可读性**：审计按位号到所属器件焊盘本体的间距（阈值 `max(40, ceil(1.1×字号))` mil，上限 120）识别“远离所属器件 / 更贴近其他器件”的位号；默认 modify 生成 `pcb.modify_attribute` 仅平移位号文本到所属器件四周最近安全位置（避让焊盘、封装内建丝印、其他位号与板边，且不比其他器件更近，保持旋转/字号/对齐，不移动器件、不改走线、无需重布线），`--designator-align auto|advise|off` 可切换。
 - **丝印碰撞自愈**：按碰撞边分组求器件最小逃逸位移（mil 单位、≤2mm、板内、整组可解），默认每轮 1 个移动，移动后自动重布线并过官方 DRC 门禁；失败自动回滚且单器件失败隔离，重跑即逐轮收敛。
 - **物料价格/库存对比与最优搭配**：默认 `--bom-quote online` 按 BOM 的 LCSC 料号实时查询 LCSC/JLCPCB 公开价格与库存，并按同规格同封装筛选等效替代（电容要求耐压不降、介质相同、精度不放宽），给出逐行 `keep / replace-cheaper / replace-stock / replace-unavailable / manual` 最优搭配建议、整单/已报价小计成本与节省；支持 `--bom-quote-file <json>` 离线报价、`--bom-quote off` 关闭；只读建议，不自动改写 BOM。
@@ -36,10 +36,10 @@
 ```powershell
 # 只读巡检
 node scripts/run.js "<工程>.eprj3" --mode inspect
-# 默认受控修改（含丝印迭代、画框、戳自愈、走线 45° 精简、干扰驱动布局优化；铺铜仅出建议）
+# 默认受控修改（含丝印迭代、画框、戳自愈；走线精简/布局优化/铺铜默认仅出建议与启用命令）
 node scripts/run.js "<工程>.eprj3" --mode modify
-# 走线精简仅建议 / 关闭；布局优化只建议 / 应用全部 / 关闭
-node scripts/run.js "<工程>.eprj3" --mode modify --pcb-routing-optimize advise --pcb-layout-optimize advise
+# 显式启用自动走线 45° 精简与自动布局优化
+node scripts/run.js "<工程>.eprj3" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto
 # 条件满足时自动铺顶层+底层 GND
 node scripts/run.js "<工程>.eprj3" --mode modify --pcb-copper-pour on
 # 位号就近归位仅建议 / 关闭 BOM 联网询价 / 离线报价文件
@@ -60,8 +60,8 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--pcb-copper-pour advise\|on\|off` | 铺铜策略，默认 `advise`；环境变量 `JLC_PCB_COPPER_POUR` |
 | `--copper-pour-net <GND\|网络名\|none>`、`--copper-pour-layers 1,2`、`--copper-pour-inset-mil <20>` | 铺铜网络（默认 GND）/ 层（默认顶+底）/ 矩形兜底内缩 |
 | `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
-| `--pcb-routing-optimize auto\|advise\|off`、`--routing-rewrites-per-run N` | 走线最短 45°/90° 精简策略（默认 `auto`，每轮默认 12、上限 40）；环境变量 `JLC_PCB_ROUTING_OPTIMIZE` / `JLC_ROUTING_REWRITES_PER_RUN` |
-| `--pcb-layout-optimize auto\|on\|advise\|off`、`--layout-suggestions-max N`、`--layout-moves-max N`、`--layout-max-displacement-mil N` | 路由感知布局策略（默认 `auto` 仅干扰驱动，`on` 全部建议，`advise` 仅建议），建议上限/每轮移动上限 8/最大位移 200mil；环境变量 `JLC_PCB_LAYOUT_OPTIMIZE` |
+| `--pcb-routing-optimize advise\|auto\|off`、`--routing-rewrites-per-run N` | 走线最短 45°/90° 精简策略（默认 `advise` 仅建议，显式 `auto` 才执行，每轮默认 12、上限 40）；环境变量 `JLC_PCB_ROUTING_OPTIMIZE` / `JLC_ROUTING_REWRITES_PER_RUN` |
+| `--pcb-layout-optimize advise\|auto\|on\|off`、`--layout-suggestions-max N`、`--layout-moves-max N`、`--layout-max-displacement-mil N` | 路由感知布局策略（默认 `advise` 仅建议，显式 `auto` 仅干扰驱动，`on` 全部建议），建议上限/每轮移动上限 8/最大位移 200mil；环境变量 `JLC_PCB_LAYOUT_OPTIMIZE` |
 | `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
 | `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
 | `--title-block-geometry-file <json>`、`--title-block-calibration-file <json>`、`--title-block-model-convention <id>`、`--title-block-template-derivation true\|false` | 标题栏几何显式 BBox / 覆盖校准规则 / 模型选定约定 / 关闭内嵌模板推导 |
