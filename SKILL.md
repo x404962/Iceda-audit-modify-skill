@@ -1,11 +1,30 @@
 ---
 name: jlc-eda-live
-description: 通过本机嘉立创 EDA CLI 实时读取、审计并修改 .eprj3 原理图和 PCB，生成带完整证据的 Markdown 报告。
+description: 通过本机嘉立创 EDA CLI 实时读取、审计并修改 .eprj3 原理图和 PCB，生成带完整证据的 Markdown 报告。Also for English requests - live JLCPCB/EasyEDA Pro .eprj3 schematic and PCB audit and guarded modification via the local CLI, with evidence-backed reports; model-agnostic agent skill.
+license: Apache-2.0
+compatibility: Requires Node.js 18+ and JLCEDA/EasyEDA Pro CLI (minimum 4.1.83, verified 4.1.93) installed locally; Windows/macOS/Linux; no third-party npm dependencies.
+metadata:
+  version: "1.2.0"
+  protocol: "agent-skills"
+  entrypoint: "scripts/run.js"
+  capabilities: "node scripts/run.js --capabilities"
+  language: "zh-CN,en"
 ---
 
 # 嘉立创 EDA 实时巡检与修改
 
 使用本 Skill 处理 `.eprj3` 工程的实时巡检、规则审计和受控修改。运行前必须确认目标工程路径；所有项目状态、规则结论、修改结果和回读结论都必须来自本次运行时的嘉立创 EDA CLI 证据。
+
+## 跨模型 / 跨 Agent 兼容（模型无关契约）
+
+本 Skill 不绑定特定大模型、IDE 或 Agent 产品：任何能够执行本机 shell 命令并读写文件的模型/Agent 均可驱动，行为口径只由本文件、机器可读能力清单与本次实时证据决定。
+
+- **机器可读自描述**：运行 `node scripts/run.js --capabilities` 输出 JSON（schema `jlc-eda-live/capabilities/1`），包含 `modes`、`flags`（类型/取值/默认值/范围/环境变量/中英双语说明）、`exitCodes`、`artifacts`、`workflows`、`decisionPoints`、`authorization`、`nextSteps` 契约。上下文受限或非中文模型可先读该清单，再按需查阅本文件；清单与参数白名单 `RUN_FLAGS` 同源，避免文档与实现漂移。
+- **机器可读续做**：每次运行后 `result.json`（及标准输出摘要）包含 `nextSteps` 数组；`[]` 表示本次无脚本化后续。每项带 `id`、`kind`（`failure` / `model-decision` / `rerun` / `explicit-authorization` / `suggestion`）、`requiresUserAuthorization`、`requiresModelDecision`、可执行 `command` 或证据路径与 `instruction`。任意模型按 `nextSteps[].instruction` 执行即可，无需依赖某产品的内置工具协议。
+- **模型只做有限决策**：仅“标题栏候选约定选择、密集布局残余处置、布局计划生成、BOM 搭配复核”需要模型判断；证据（候选 BBox、`layout-manifest.json`、`bom-quote.json`）均以结构化 JSON 提供，脚本侧对模型选择做结构硬校验（页面内/页指纹/模板唯一/板框/ID/DRC 门禁），模型不能绕过安全网。已校准模板（内置 `references/title-block-calibration.json`）无需任何模型判断即自动 `ready`。
+- **授权边界**：显式执行类开关（`--pcb-copper-pour on`、`--pcb-routing-optimize auto`、`--pcb-layout-optimize auto|on`、`--pcb-relayout native`、`--pcb-layout-plan`、`--sch-layout-plan`、以及用户只要求只读时的 `--mode modify`）只有在用户明确要求或授权时才可传入；`inspect`/`preflight` 为只读模式。nextSteps 中对应用户授权项显式标记 `requiresUserAuthorization=true`。
+- **加载方式**：支持 Agent Skills 的客户端（TRAE、Claude Code、opencode 等）将本目录放入对应 skills 目录并读取本文件；不识别 SKILL 的 Agent 读取仓库根目录 `AGENTS.md`（同一硬约束的英文入口摘要）。两者都以 `scripts/run.js` 为唯一执行入口。
+- **详细协议**：`nextSteps` 字段、决策点数据结构、授权矩阵、多轮闭环伪代码与跨平台环境说明见 [Agent 协议](references/agent-protocol.md)。
 
 ## 执行边界
 
@@ -51,7 +70,7 @@ node scripts/run.js <工程.eprj3> --mode modify --pcb-layout-optimize on --layo
 node scripts/run.js <工程.eprj3> --mode modify --pcb-layout-optimize advise
 ```
 
-参数同时支持 `--key value` 与 `--key=value` 两种写法。主入口支持 `--help`/`-h` 输出用法与退出码；未知参数或非法 `--mode` 在进入快照/修改链路前直接以退出码 2 拒绝（`0` 成功、`1` 运行/审计失败、`2` 用法错误）。同一工程同一模式应复用固定产物目录与固定报告名（如 `report.md`），不要自行拼接时间戳目录或 `-2` 后缀；程序会原子覆盖并与运行失败状态区分。需要保留历史版本时显式加 `--keep-history`（归档前后快照/审计/指纹、`preflight.json`、计划/执行/回读/报告）。`--repair-existing-frames` 为旧框受控修复的显式开关；默认流程不删除既有/用户图形。标题栏几何 `titleBlockGeometry` 只有 `reliable=true` 的已校验 BBox 才作为硬障碍：`titleBlockAvoidanceStatus` 取 `ready` / `manual` / `blocked` / `not_applicable`。标题栏几何来源（2026-12-29 自主化）：
+参数同时支持 `--key value` 与 `--key=value` 两种写法。主入口支持 `--help`/`-h` 输出用法与退出码；`--capabilities` 输出机器可读能力清单（JSON，含模式/参数/退出码/产物/决策点/授权边界/nextSteps 契约）后退出 0；未知参数或非法 `--mode` 在进入快照/修改链路前直接以退出码 2 拒绝（`0` 成功、`1` 运行/审计失败、`2` 用法错误）。每次运行后 `result.json` 与标准输出摘要携带 `nextSteps` 数组供任意调用模型继续执行（空数组表示无脚本化后续）。同一工程同一模式应复用固定产物目录与固定报告名（如 `report.md`），不要自行拼接时间戳目录或 `-2` 后缀；程序会原子覆盖并与运行失败状态区分。需要保留历史版本时显式加 `--keep-history`（归档前后快照/审计/指纹、`preflight.json`、计划/执行/回读/报告）。`--repair-existing-frames` 为旧框受控修复的显式开关；默认流程不删除既有/用户图形。标题栏几何 `titleBlockGeometry` 只有 `reliable=true` 的已校验 BBox 才作为硬障碍：`titleBlockAvoidanceStatus` 取 `ready` / `manual` / `blocked` / `not_applicable`。标题栏几何来源（2026-12-29 自主化）：
 - 默认输出全部行列方向候选证据（四种约定、含页面内外/与页面边界偏差/变换后 BBox），不再因歧义硬停 manual；由调用的大模型依据证据自主选定一个页面内候选，经 `modelSelectedConvention` 传入后输出 `ready`（`source=model-selected-candidate`、`confidence=model-decision`），脚本侧结构硬校验（页源指纹/模板唯一/放置唯一/页面内/容差 0.5mm）仍为门禁。
 - `--title-block-geometry-file <json>` 为可选显式 BBox（schema `jlc-eda-live-explicit-title-block/v1`）：源哈希变化、证据缺失、元数据缺失或页面边界不符即 `blocked`，不得沿用旧 BBox。
 - 内置校准规则 `references/title-block-calibration.json`（Drawing-Symbol_A4 / 模板文档 cb19255975b8e1e3 / tableDigest 4b738b69... / 参考 BBox [460,13]-[1160,193]）默认自动加载：`.esch2` 内嵌 `docType=20` 模板主 `TABLE` 命中已验证规则且全部结构校验通过时自动 `ready`（`confidence=calibrated`），无需任何人工参数；`--title-block-calibration-file <json>` 可覆盖内置校准；`--title-block-template-derivation=false` 可关闭；未校准模板仍可输出候选并由 `--title-block-model-convention` 选定。

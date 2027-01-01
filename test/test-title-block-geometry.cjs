@@ -1806,6 +1806,163 @@ test('CLI 安全：--help 输出用法且退出 0；未知参数与非法 --mode
   assert.ok(/不支持的 --mode/.test(badMode.stderr), '非法 --mode 必须报错');
 });
 
+test('模型兼容：--capabilities 输出机器可读能力清单且与 RUN_FLAGS 同源', () => {
+  const { spawnSync } = require('child_process');
+  const runPath = path.join(__dirname, '..', 'scripts', 'run.js');
+  const res = spawnSync(process.execPath, [runPath, '--capabilities'], { encoding: 'utf8' });
+  assert.strictEqual(res.status, 0, '--capabilities 必须退出 0: ' + res.stderr);
+  const caps = JSON.parse(res.stdout);
+  assert.strictEqual(caps.schema, 'jlc-eda-live/capabilities/1');
+  assert.strictEqual(caps.protocol.modelAgnostic, true);
+  assert.ok(caps.description && caps.description.zh && caps.description.en, '能力清单必须提供中英文描述');
+  const runLib = require('../scripts/run.js');
+  const flagNames = caps.flags.map((f) => f.name).sort();
+  assert.deepStrictEqual(flagNames, [...runLib.RUN_FLAGS].sort(), '能力清单 flags 必须与 RUN_FLAGS 白名单完全一致');
+  assert.ok(caps.flags.every((f) => typeof f.description === 'string' && f.description.length > 0), '每个参数必须有说明');
+  for (const mode of ['inspect', 'preflight', 'modify', 'apply']) {
+    assert.ok(caps.modes.some((item) => item.name === mode), '缺少模式 ' + mode);
+  }
+  assert.ok(caps.exitCodes['0'] && caps.exitCodes['1'] && caps.exitCodes['2'], '必须声明退出码 0/1/2');
+  assert.ok(Array.isArray(caps.workflows) && caps.workflows.length >= 4, '必须提供可执行工作流模板');
+  assert.ok(Array.isArray(caps.decisionPoints) && caps.decisionPoints.length >= 5, '必须声明模型决策点');
+  assert.ok(caps.authorization && Array.isArray(caps.authorization.requiresExplicitUserAuthorization)
+    && caps.authorization.requiresExplicitUserAuthorization.length >= 4, '必须声明显式授权边界');
+  assert.ok(caps.nextSteps && caps.nextSteps.location && Array.isArray(caps.nextSteps.kinds), '必须声明 nextSteps 契约');
+  assert.ok(caps.artifacts && Array.isArray(caps.artifacts.files) && caps.artifacts.files.some((f) => f.name === 'result.json'));
+  assert.ok(/--capabilities/.test(runLib.RUN_USAGE), '--help 用法必须包含 --capabilities');
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok((runSrc.match(/nextSteps: computeNextSteps\(state\)/g) || []).length >= 2, 'result.json 与 stdout 摘要都必须携带 nextSteps');
+  const dir = fs.readFileSync(path.join(__dirname, '..', 'SKILL.md'), 'utf8');
+  const fm = dir.slice(4, dir.indexOf('\n---', 4));
+  const descLine = (fm.match(/^description:.*$/m) || [''])[0];
+  assert.ok(descLine.length <= 1024, 'frontmatter description 必须 <= 1024 字符，当前 ' + descLine.length);
+});
+
+test('模型兼容：nextSteps 覆盖失败、标题栏候选选择、丝印续做、建议式开关与只读后续', () => {
+  const runLib = require('../scripts/run.js');
+  const base = {
+    mode: 'modify',
+    failures: [],
+    projectInfo: { projectIndex: 'C:/proj/demo.eprj3' },
+    artifactsDir: 'C:/out',
+    artifacts: {},
+    reportPath: 'C:/out/report.md',
+    plan: null,
+    beforeSnapshot: null,
+    beforeAudit: null,
+    preflight: null
+  };
+  const failureSteps = runLib.computeNextSteps(Object.assign({}, base, {
+    failures: [{ stage: 'plan', message: 'boom' }]
+  }));
+  assert.strictEqual(failureSteps.length, 1);
+  assert.strictEqual(failureSteps[0].id, 'resolve-failure');
+  assert.strictEqual(failureSteps[0].kind, 'failure');
+  assert.strictEqual(failureSteps[0].stage, 'plan');
+
+  const state = Object.assign({}, base, {
+    beforeSnapshot: {
+      schematic: {
+        pages: [{
+          schematicName: 'S',
+          name: 'P1',
+          titleBlockGeometry: {
+            status: 'manual',
+            failureReasons: ['template-uncalibrated'],
+            candidateTitleBlockBoxes: [
+              { convention: 'positive-x/negative-y', insidePage: true, box: { minX: 460, minY: 13, maxX: 1160, maxY: 193 }, deviation: null },
+              { convention: 'negative-x/positive-y', insidePage: false, box: { minX: -240, minY: 193, maxX: 460, maxY: 373 }, deviation: null }
+            ]
+          }
+        }]
+      }
+    },
+    plan: {
+      skipped: [
+        { target: 'silk-residual-deferred-next-run', evidence: { designator: 'C1' } },
+        { target: 'silk-residual-dense-layout', evidence: { designator: 'J2' } }
+      ],
+      copperPourAdvice: { mode: 'advise', ready: true, net: 'GND', layers: [1, 2] },
+      routingBeautify: { mode: 'advise', summary: { candidateCount: 2 } },
+      pcbLayoutAdvice: { mode: 'advise', suggestionCount: 1 }
+    }
+  });
+  const steps = runLib.computeNextSteps(state);
+  const byId = Object.fromEntries(steps.map((s) => [s.id, s]));
+  assert.ok(byId['title-block-convention-selection'], '应输出标题栏候选选择步骤');
+  assert.deepStrictEqual(byId['title-block-convention-selection'].values, ['positive-x/negative-y'], '只列出页面内候选');
+  assert.strictEqual(byId['title-block-convention-selection'].requiresModelDecision, true);
+  assert.ok(/--title-block-model-convention/.test(byId['title-block-convention-selection'].command));
+  assert.strictEqual(byId['continue-silk-iteration'].kind, 'rerun');
+  assert.ok(/--mode modify/.test(byId['continue-silk-iteration'].command) && /demo\.eprj3/.test(byId['continue-silk-iteration'].command));
+  assert.strictEqual(byId['dense-layout-decision'].requiresModelDecision, true);
+  assert.strictEqual(byId['dense-layout-decision'].requiresUserAuthorization, true);
+  assert.ok(byId['dense-layout-decision'].manifestPath.endsWith('layout-manifest.json'));
+  for (const id of ['copper-pour-enable', 'routing-optimize-enable', 'layout-optimize-enable']) {
+    assert.ok(byId[id], '缺少步骤 ' + id);
+    assert.strictEqual(byId[id].kind, 'explicit-authorization');
+    assert.strictEqual(byId[id].requiresUserAuthorization, true);
+  }
+  assert.ok(/--pcb-copper-pour on/.test(byId['copper-pour-enable'].command));
+  assert.ok(/--pcb-routing-optimize auto/.test(byId['routing-optimize-enable'].command));
+  assert.ok(/--pcb-layout-optimize/.test(byId['layout-optimize-enable'].command));
+
+  const inspectState = Object.assign({}, base, {
+    mode: 'inspect',
+    beforeAudit: { summary: { statusCounts: { error: 1, warning: 3 } } }
+  });
+  const inspectSteps = runLib.computeNextSteps(inspectState);
+  assert.strictEqual(inspectSteps.length, 1);
+  assert.strictEqual(inspectSteps[0].id, 'guarded-modify-available');
+  assert.strictEqual(inspectSteps[0].requiresUserAuthorization, true);
+
+  const preflightState = Object.assign({}, base, {
+    mode: 'preflight',
+    preflight: { readyForRealExecution: true }
+  });
+  const preflightSteps = runLib.computeNextSteps(preflightState);
+  assert.strictEqual(preflightSteps.length, 1);
+  assert.strictEqual(preflightSteps[0].id, 'execute-guarded-modify');
+  assert.ok(/--mode modify/.test(preflightSteps[0].command));
+
+  const clean = runLib.computeNextSteps(Object.assign({}, base, {
+    plan: {
+      skipped: [],
+      copperPourAdvice: { mode: 'advise', ready: false },
+      routingBeautify: { mode: 'advise', summary: { candidateCount: 0 } },
+      pcbLayoutAdvice: { mode: 'advise', suggestionCount: 0 }
+    }
+  }));
+  assert.deepStrictEqual(clean, [], '无后续时应为空数组');
+});
+
+test('模型兼容：跨模型入口文件完整、SKILL frontmatter 合规、CLI 查找去本机硬编码', () => {
+  const root = path.join(__dirname, '..');
+  const skill = fs.readFileSync(path.join(root, 'SKILL.md'), 'utf8');
+  assert.ok(/^---\r?\n/.test(skill), 'SKILL.md 必须以 YAML frontmatter 开头');
+  const fmEnd = skill.indexOf('\n---', 4);
+  assert.ok(fmEnd > 0, 'SKILL.md frontmatter 未闭合');
+  const fm = skill.slice(4, fmEnd);
+  for (const key of ['name:', 'description:', 'license:', 'compatibility:', 'metadata:']) {
+    assert.ok(fm.includes(key), 'frontmatter 缺少 ' + key);
+  }
+  assert.ok(/^name: jlc-eda-live\s*$/m.test(fm), 'name 必须为 jlc-eda-live');
+  assert.ok(/JLCEDA|EasyEDA/.test(fm), 'description/compatibility 应包含硬件与工具关键词');
+  assert.ok(/跨模型|模型无关|Model-Agnostic|Agent 兼容/i.test(skill), 'SKILL.md 必须说明跨模型兼容契约');
+  const agents = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.includes('SKILL.md') && agents.includes('--capabilities') && agents.includes('references/agent-protocol.md'), 'AGENTS.md 必须指向规范入口与能力清单');
+  const protocol = fs.readFileSync(path.join(root, 'references', 'agent-protocol.md'), 'utf8');
+  for (const key of ['jlc-eda-live/capabilities/1', 'nextSteps', 'requiresUserAuthorization', 'jlc-eda-live/pcb-layout-plan/v1']) {
+    assert.ok(protocol.includes(key), 'agent-protocol.md 缺少 ' + key);
+  }
+  const jlcSrc = fs.readFileSync(path.join(root, 'scripts', 'jlc.js'), 'utf8');
+  assert.ok(!jlcSrc.includes('新安装软件'), '不得硬编码个人本机 CLI 路径');
+  assert.ok(jlcSrc.includes('JLC_EDA_CLI'), '必须支持通用环境变量 JLC_EDA_CLI');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(/^1\.\d+\.\d+$/.test(pkg.version), 'package.json 版本号格式异常');
+  assert.ok(skill.includes(`version: "${pkg.version}"`), 'SKILL.md metadata.version 必须与 package.json 一致');
+});
+
 test('鲁棒性：schema 正确但集合/meta 缺失的残缺快照不崩（审计 40 条规则、计划无 TypeError）', () => {
   const auditLib = require('../scripts/audit.js');
   const planLib = require('../scripts/plan.js');

@@ -28,10 +28,11 @@
 - **PCB 布局兜底**：局部逃逸穷尽时输出 `layout-manifest.json`（板框/器件/网络/机械锚点/碰撞分组），支持大模型回灌 `pcb-layout-plan/v1` 布局计划，或显式 `--pcb-relayout native` 原生盲排（默认不触发）。
 - **条件判断自动铺铜**：默认 `--pcb-copper-pour advise` 仅给建议；显式 `on` 且同时满足“四通道确认无铺铜（absent/high）、板框有效、目标网络存在（默认 GND）、基线 DRC=0、层合法”才创建铺铜（默认顶层+底层），创建后重建铜皮并过 DRC=0 门禁，失败删除回滚，全新会话核对 Net/Layer/名称/成品；已有铺铜时幂等拒绝重复创建。
 - **安全与证据链**：修改前强制工程级备份；官方 DRC 硬门禁 + 失败确定性回滚 + 隔离失败标记；修改前后文件指纹、逐项新会话回读、CLI 会话残留审计、`result.json` 与固定路径报告；报告如实记录失败阶段与“未取得”项，隔离回滚在回读表、警告证据小节、动作日志三处留痕。
+- **跨模型 / 跨 Agent 兼容**：采用 Agent Skills 标准 `SKILL.md`（含 `license`/`compatibility`/`metadata` frontmatter）并附通用 `AGENTS.md` 入口；`node scripts/run.js --capabilities` 输出机器可读能力清单 JSON（模式/参数/默认值/环境变量/退出码/产物/决策点/授权边界）；每次运行在 `result.json` 与标准输出摘要给出 `nextSteps` 续做指令。任意能执行 shell 的模型/框架（TRAE、Claude Code、Codex、Cursor、Gemini CLI、opencode、自研 Agent）均可驱动，不绑定特定模型或工具协议；非中文或上下文受限模型可先读 `--capabilities` 与 [Agent 协议](references/agent-protocol.md)。
 
 ## 快速开始
 
-将本仓库放入项目 `.trae/skills/jlc-eda-live/`（或直接作为 Skill 目录），在 TRAE 中加载后：
+将本仓库放入对应 Agent 的 skills 目录（TRAE `.trae/skills/jlc-eda-live/`、Claude Code `.claude/skills/` 或 `~/.claude/skills/` 等；不识别 SKILL 的 Agent 直接读取仓库根目录 `AGENTS.md`），加载后：
 
 ```powershell
 # 只读巡检
@@ -66,10 +67,24 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
 | `--title-block-geometry-file <json>`、`--title-block-calibration-file <json>`、`--title-block-model-convention <id>`、`--title-block-template-derivation true\|false` | 标题栏几何显式 BBox / 覆盖校准规则 / 模型选定约定 / 关闭内嵌模板推导 |
 | `--help`、`-h` | 输出用法、模式、参数与退出码后退出 0；未知参数或非法 `--mode` 在进入快照/修改链路前直接以退出码 2 拒绝 |
+| `--capabilities` | 输出机器可读能力清单 JSON（schema `jlc-eda-live/capabilities/1`，含 flags/退出码/产物/决策点/授权边界/nextSteps 契约）后退出 0，离线可用 |
 
 退出码：`0` 成功；`1` 运行/审计/执行失败；`2` 用法错误（未知参数、非法 `--mode` 等）。
 
 运行真实工程前请关闭 EDA 客户端中打开的同一工程，避免工程锁与 Source 通道占用。
+
+## 跨模型 / 跨 Agent 使用
+
+本技能不绑定特定大模型或 IDE，行为由 `SKILL.md`、`--capabilities` JSON 与实时证据唯一决定：
+
+| 入口 | 适用对象 | 用法 |
+| --- | --- | --- |
+| `SKILL.md` | 支持 Agent Skills 的客户端（TRAE、Claude Code、opencode 等） | 将本目录放入对应 skills 目录；frontmatter 符合 Agent Skills 规范 |
+| `AGENTS.md` | 读取仓库/项目说明的 Agent（Codex CLI、Cursor、Gemini CLI、opencode、自研 Agent 等） | 直接读取仓库根目录 `AGENTS.md`（最小硬约束 + 续做流程） |
+| `node scripts/run.js --capabilities` | 任意模型/Agent（含非中文、上下文受限模型） | 离线输出英文键 + 中英双语说明的 JSON 能力清单，作为参数与决策点的唯一事实来源 |
+| `result.json#nextSteps` | 任意模型/Agent | 每次运行返回的机器可读后续步骤数组（`[]` 表示结束）；按 `kind`/`command`/`instruction` 执行，`requiresUserAuthorization=true` 时必须先获用户明确授权 |
+
+模型仅在有限决策点做判断（标题栏候选约定选择、密集布局残余处置或布局计划生成、BOM 搭配复核），证据均为结构化 JSON，脚本侧对模型选择做结构硬校验；已校准标题栏无需模型判断。授权边界与多轮闭环伪代码见 [Agent 协议](references/agent-protocol.md)。
 
 ## 回归测试
 
@@ -79,24 +94,26 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **79 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 79 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟与 `--help` 离线冒烟。
+套件共 **82 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 82 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
 ```
 jlc-eda-live/
-├── SKILL.md                    # 技能定义、执行流程与完整行为口径
+├── SKILL.md                    # 技能定义、执行流程与完整行为口径（Agent Skills frontmatter）
+├── AGENTS.md                   # 通用 Agent 入口（模型/框架无关的最小硬约束与续做流程）
 ├── package.json
-├── references/                 # 设计规则、实时操作约束、报告格式、标题栏校准
+├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 79 项回归套件与脱敏 esch2 夹具
+└── test/                       # 82 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境
 
-- 嘉立创 EDA 专业版 V4.1+（CLI 最低 4.1.83，功能在 4.1.93 实测）
-- Node.js 18+
-- TRAE 客户端（作为 Skill 加载）
+- 嘉立创 EDA 专业版 V4.1+（CLI 最低 4.1.83，功能在 4.1.93 实测）；可用 `--cli <path>` 或环境变量 `JLC_EDA_CLI`（兼容 `LCEDA_PRO_CLI` / `EASYEDA_PRO_CLI`）指定
+- Node.js 18+（零第三方依赖）
+- 任意可执行 shell 命令的 Agent / 大模型客户端（TRAE、Claude Code、Codex、Cursor、Gemini CLI、opencode、自研 Agent 等；本技能不绑定特定模型）
+- Windows / macOS / Linux；命令兼容 PowerShell、cmd、bash、sh
 
 ## 产物与备份
 

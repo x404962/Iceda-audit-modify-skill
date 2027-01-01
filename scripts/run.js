@@ -19,27 +19,61 @@ const bomQuoteLib = require('./bom-quote');
 const routingOpt = require('./routing-opt');
 
 const RUN_SCHEMA = 'jlc-eda-live/run/1';
+const CAPABILITIES_SCHEMA = 'jlc-eda-live/capabilities/1';
 const READBACK_TOLERANCE = 0.01;
 const ALLOWED_MODES = new Set(['inspect', 'modify', 'apply', 'preflight']);
 const TERMINAL_SESSION_STATUSES = new Set(['closed', 'dead', 'stopped', 'exited']);
 
-// 2027-01-01：主入口 CLI 参数白名单（未知参数/非法模式在进入任何快照/修改链路前以退出码 2 拒绝）。
-const RUN_FLAGS = new Set([
-  'mode', 'out', 'report', 'backup', 'cli', 'plan', 'baseline',
-  'history-dir', 'history-artifacts', 'keep-history', 'repair-existing-frames',
-  'silk-moves-per-run', 'pcb-relayout', 'pcb-layout-plan', 'sch-layout-plan', 'sch-grid-align',
-  'pcb-copper-pour', 'copper-pour-net', 'copper-pour-layers', 'copper-pour-inset-mil',
-  'designator-align', 'bom-quote', 'bom-quote-file', 'bom-quote-timeout', 'bom-quote-concurrency', 'bom-quote-alt',
-  'pcb-routing-optimize', 'routing-rewrites-per-run', 'pcb-layout-optimize',
-  'layout-suggestions-max', 'layout-moves-max', 'layout-max-displacement-mil',
-  'title-block-geometry-file', 'title-block-calibration-file', 'title-block-model-convention', 'title-block-template-derivation',
-  'help'
-]);
+// 2027-01-01：跨模型兼容——能力清单单一数据源（--capabilities 输出与 RUN_FLAGS 白名单同源，避免漂移）。
+// 描述采用中英双语短句，任意大模型/Agent 无需依赖特定产品协议即可发现模式、参数、退出码、产物与授权边界。
+const RUN_FLAG_SPECS = [
+  { name: 'mode', kind: 'enum', values: ['inspect', 'preflight', 'modify', 'apply'], default: 'modify', env: null, description: '运行模式 / Run mode。inspect=只读巡检 read-only；preflight=只读预检 read-only gates；modify=备份→审计→受控修改→回读→报告 guarded modification（默认 default）；apply=执行外部计划 run external plan。' },
+  { name: 'out', kind: 'path', default: null, env: null, description: '固定产物目录（默认系统临时目录 jlc-eda-live/runs/<工程名>/<mode>）/ Fixed artifact directory.' },
+  { name: 'report', kind: 'path', default: null, env: null, description: 'Markdown 报告输出路径 / Markdown report output path.' },
+  { name: 'backup', kind: 'path', default: null, env: null, description: '备份目录（默认工程父目录 .jlc-eda-live-backups/<工程名>-<时间戳>）/ Backup directory.' },
+  { name: 'cli', kind: 'path', default: null, env: ['JLC_EDA_CLI', 'LCEDA_PRO_CLI', 'EASYEDA_PRO_CLI'], description: '显式指定嘉立创 EDA CLI 可执行文件 / Explicit path to the JLCEDA Pro CLI executable.' },
+  { name: 'plan', kind: 'path', default: null, env: null, description: '外部计划文件（apply 模式必填）/ External plan.json (required in apply mode).' },
+  { name: 'baseline', kind: 'path', default: null, env: null, description: '基线快照文件（apply 模式必填）/ Baseline snapshot.json (required in apply mode).' },
+  { name: 'history-dir', kind: 'list', default: null, env: null, description: '额外历史产物目录，供旧框来源闭环与续做判断 / Extra history artifact directories.' },
+  { name: 'history-artifacts', kind: 'list', default: null, env: null, description: '--history-dir 的兼容别名 / Alias of --history-dir.' },
+  { name: 'keep-history', kind: 'boolean', default: false, env: null, description: '归档历史产物而非覆盖 / Archive previous run artifacts.' },
+  { name: 'repair-existing-frames', kind: 'boolean', default: false, env: null, description: '显式启用旧框受控修复（默认仅在来源闭环时自动升级）/ Explicit controlled old-frame repair.' },
+  { name: 'silk-moves-per-run', kind: 'number', min: 0, max: 40, default: 1, env: ['JLC_SILK_MOVES_PER_RUN'], description: '每轮丝印碰撞逃逸移动上限 / Max silk-collision escape moves per run.' },
+  { name: 'pcb-relayout', kind: 'enum', values: ['auto', 'native', 'off'], default: 'auto', env: ['JLC_PCB_RELAYOUT'], description: 'PCB 全局重布局策略；native 为原生盲排，需用户显式授权 / Global PCB relayout policy; native is blind auto-layout and requires explicit user authorization.' },
+  { name: 'pcb-layout-plan', kind: 'path', default: null, env: ['JLC_PCB_LAYOUT_PLAN'], description: '回灌 Agent 生成的 jlc-eda-live/pcb-layout-plan/v1 布局计划 / Feed an agent-generated PCB layout plan.' },
+  { name: 'sch-layout-plan', kind: 'path', default: null, env: null, description: '回灌 Agent 生成的 jlc-eda-live/sch-layout-plan/v1 原理图布局计划 / Feed an agent-generated schematic layout plan.' },
+  { name: 'sch-grid-align', kind: 'boolean', default: false, env: ['JLC_SCH_GRID_ALIGN'], description: '显式启用原理图 100mil 网格吸附 / Enable schematic 100mil grid snapping (off by default).' },
+  { name: 'pcb-copper-pour', kind: 'enum', values: ['advise', 'on', 'off'], default: 'advise', env: ['JLC_PCB_COPPER_POUR'], description: '铺铜策略；advise 仅建议，on 需用户显式授权后按硬条件创建 / Copper pour policy; advise only advises, on requires explicit user authorization.' },
+  { name: 'copper-pour-net', kind: 'string', default: 'GND', env: ['JLC_COPPER_POUR_NET'], description: '铺铜网络名（none 允许无网络铜皮）/ Copper pour net name (none = no-net pour).' },
+  { name: 'copper-pour-layers', kind: 'list', default: '1,2', env: ['JLC_COPPER_POUR_LAYERS'], description: '铺铜层（1=顶层，2=底层）/ Copper pour layers.' },
+  { name: 'copper-pour-inset-mil', kind: 'number', min: 0, default: 20, env: null, description: '矩形兜底轮廓内缩（mil）/ Inset in mil for the fallback rectangle outline.' },
+  { name: 'designator-align', kind: 'enum', values: ['auto', 'advise', 'off'], default: 'auto', env: ['JLC_DESIGNATOR_ALIGN'], description: '位号远离所属器件时的就近归位策略（仅平移位号文本）/ Near-owner designator alignment policy (moves designator text only).' },
+  { name: 'bom-quote', kind: 'enum', values: ['online', 'file', 'off'], default: 'online', env: ['JLC_BOM_QUOTE'], description: 'BOM 价格/库存询价策略（只读建议，不改 BOM）/ BOM price & stock quoting policy (advice-only, never edits BOM).' },
+  { name: 'bom-quote-file', kind: 'path', default: null, env: ['JLC_BOM_QUOTE_FILE'], description: '离线 BOM 报价输入文件 / Offline BOM quote input file.' },
+  { name: 'bom-quote-timeout', kind: 'number', min: 1000, default: 8000, env: null, description: '单次询价超时（ms）/ Per-query timeout in ms.' },
+  { name: 'bom-quote-concurrency', kind: 'number', min: 1, max: 8, default: 3, env: null, description: '询价并发数 / Quote query concurrency.' },
+  { name: 'bom-quote-alt', kind: 'enum', values: ['on', 'off'], default: 'on', env: ['JLC_BOM_QUOTE_ALT'], description: '是否检索等效替代料 / Enable equivalent alternative search.' },
+  { name: 'pcb-routing-optimize', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_ROUTING_OPTIMIZE'], description: '走线 45°/90° 最短精简策略；auto 需用户显式授权 / Routing beautify policy; auto requires explicit user authorization.' },
+  { name: 'routing-rewrites-per-run', kind: 'number', min: 0, max: 40, default: 12, env: ['JLC_ROUTING_REWRITES_PER_RUN'], description: '每轮走线精简上限 / Max routing rewrites per run.' },
+  { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局策略；auto/on 需用户显式授权 / Routing-aware layout policy; auto/on require explicit user authorization.' },
+  { name: 'layout-suggestions-max', kind: 'number', min: 1, max: 40, default: 12, env: null, description: '布局建议上限 / Max layout suggestions.' },
+  { name: 'layout-moves-max', kind: 'number', min: 1, max: 30, default: 8, env: null, description: '每轮布局移动上限 / Max layout moves per run.' },
+  { name: 'layout-max-displacement-mil', kind: 'number', min: 10, max: 1000, default: 200, env: null, description: '单器件最大平移（mil）/ Max per-component displacement in mil.' },
+  { name: 'title-block-geometry-file', kind: 'path', default: null, env: null, description: '显式标题栏 BBox 证据文件（源哈希校验）/ Explicit title-block BBox evidence file.' },
+  { name: 'title-block-calibration-file', kind: 'path', default: null, env: null, description: '覆盖内置标题栏校准规则 / Override built-in title-block calibration.' },
+  { name: 'title-block-model-convention', kind: 'string', default: null, env: null, description: '由调用模型从候选证据中选定的标题栏行列方向约定（如 positive-x/negative-y）/ Convention chosen by the calling model from candidate evidence.' },
+  { name: 'title-block-template-derivation', kind: 'boolean', default: null, env: null, description: '是否启用内嵌模板标题栏推导（true/false）/ Enable embedded-template title-block derivation.' },
+  { name: 'help', kind: 'boolean', default: false, env: null, description: '输出用法与退出码后退出 0 / Print usage with exit codes and exit 0.' },
+  { name: 'capabilities', kind: 'boolean', default: false, env: null, description: '输出机器可读能力清单 JSON 后退出 0 / Print this machine-readable capability manifest as JSON and exit 0.' }
+];
+
+const RUN_FLAGS = new Set(RUN_FLAG_SPECS.map((spec) => spec.name));
 
 const RUN_USAGE = [
   '用法:',
   '  node scripts/run.js <工程.eprj3> --mode <inspect|preflight|modify|apply> [选项]',
   '  node scripts/run.js --help',
+  '  node scripts/run.js --capabilities',
   '',
   '模式:',
   '  inspect    只读巡检（不修改工程）',
@@ -60,19 +94,25 @@ const RUN_USAGE = [
   '  --repair-existing-frames --keep-history --history-dir <dir> --history-artifacts <dir>',
   '  --title-block-geometry-file <json> --title-block-calibration-file <json> --title-block-model-convention <id> --title-block-template-derivation true|false',
   '',
+  '自描述与跨模型兼容:',
+  '  --help          输出本用法与退出码',
+  '  --capabilities  输出机器可读 JSON 能力清单（模式/参数/退出码/产物/决策点/授权边界/nextSteps 契约）',
+  '  result.json     含 nextSteps 数组（空数组=无脚本化后续），任意大模型依其指令继续执行',
+  '',
   '退出码: 0 成功；1 运行/审计/执行失败；2 用法错误（未知参数、非法 --mode 等）。'
 ].join('\n');
 
 function validateRunCli(parsed) {
   const flags = parsed && parsed.flags || {};
   const errors = [];
-  if (Object.prototype.hasOwnProperty.call(flags, 'help')) return { help: true, errors };
+  if (Object.prototype.hasOwnProperty.call(flags, 'help')) return { help: true, capabilities: false, errors };
+  if (Object.prototype.hasOwnProperty.call(flags, 'capabilities')) return { help: false, capabilities: true, errors };
   const unknown = Object.keys(flags).filter((key) => !RUN_FLAGS.has(key));
   if (unknown.length) errors.push(`未知参数: ${unknown.map((key) => `--${key}`).join(', ')}`);
   if (flags.mode !== undefined && !ALLOWED_MODES.has(String(flags.mode))) {
     errors.push(`不支持的 --mode: ${String(flags.mode)}（允许 inspect、preflight、modify、apply）`);
   }
-  return { help: false, errors };
+  return { help: false, capabilities: false, errors };
 }
 
 const PCB_STRING_FIELDS = [
@@ -1630,6 +1670,398 @@ function outcomeStage(state) {
   return state.currentStage || 'unknown';
 }
 
+// 2027-01-01：跨模型兼容——机器可读能力清单（--capabilities）。
+function packageVersion() {
+  try {
+    const pkg = require('../package.json');
+    return common.text(pkg && pkg.version) || null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function buildCapabilities() {
+  return {
+    schema: CAPABILITIES_SCHEMA,
+    name: 'jlc-eda-live',
+    version: packageVersion(),
+    protocol: {
+      skill: 'Agent Skills (SKILL.md YAML frontmatter)',
+      modelAgnostic: true,
+      languages: ['zh-CN', 'en'],
+      canonicalInstructions: 'SKILL.md',
+      genericAgentEntry: 'AGENTS.md',
+      protocolReference: 'references/agent-protocol.md'
+    },
+    description: {
+      zh: '通过本机嘉立创 EDA CLI 实时读取、审计并修改 .eprj3 原理图和 PCB，生成带完整证据的 Markdown 报告。',
+      en: 'Live inspection, rule audit, and guarded modification of JLCEDA/EasyEDA Pro .eprj3 schematic and PCB projects through the local CLI, with evidence-backed Markdown/JSON reports.'
+    },
+    entrypoint: 'scripts/run.js',
+    invocation: {
+      command: 'node scripts/run.js <project.eprj3> --mode <inspect|preflight|modify|apply> [options]',
+      flagSyntax: ['--key value', '--key=value'],
+      defaultMode: 'modify',
+      positional: ['<project.eprj3> (or a directory containing exactly one .eprj3)'],
+      selfDescription: ['node scripts/run.js --capabilities', 'node scripts/run.js --help']
+    },
+    runtime: {
+      node: '>=18',
+      external: 'JLCEDA Pro CLI (minimum 4.1.83, verified 4.1.93)',
+      cliEnv: ['JLC_EDA_CLI', 'LCEDA_PRO_CLI', 'EASYEDA_PRO_CLI'],
+      cliFlag: '--cli <path-to-lceda-pro>',
+      platforms: ['win32', 'darwin', 'linux'],
+      shell: 'any shell able to execute node (PowerShell, cmd, bash, sh)'
+    },
+    modes: [
+      { name: 'inspect', default: false, mutatesProject: false, summary: '只读巡检：强制新会话快照 + 40 条规则审计 + BOM 只读询价 + 报告 / Read-only snapshot, 40-rule audit, read-only BOM quote, report.' },
+      { name: 'preflight', default: false, mutatesProject: false, summary: '只读预检：复用快照/审计/指纹校验备份、旧框来源闭环与计划 6 项门禁，输出 preflight.json / Read-only preflight gates and preflight.json.' },
+      { name: 'modify', default: true, mutatesProject: true, summary: '默认：备份→快照→审计→白名单计划→实时修改/保存→全新会话回读→报告 / Default guarded modify with backup, plan, apply, fresh-session readback, report.' },
+      { name: 'apply', default: false, mutatesProject: true, summary: '执行 --plan 与 --baseline 指定的外部计划并强制新会话回读 / Execute an external plan against its baseline and verify by fresh-session readback.' }
+    ],
+    flags: RUN_FLAG_SPECS.map((spec) => Object.assign({}, spec)),
+    exitCodes: {
+      '0': 'success: report and result.json written (ok=true)',
+      '1': 'runtime/audit/apply failure: inspect result.json failures and report.md, fix the cause before retrying',
+      '2': 'usage error: unknown flag or invalid --mode; rejected before any snapshot or modification'
+    },
+    artifacts: {
+      defaultRunDir: '<os.tmpdir>/jlc-eda-live/runs/<projectName>/<mode>/',
+      backupDir: '<projectParent>/.jlc-eda-live-backups/<projectName>-<timestamp>/',
+      files: [
+        { name: 'result.json', schema: RUN_SCHEMA, description: '运行摘要；含 ok/stage/failures/artifacts/summaries/readback/nextSteps / Run summary with machine-readable nextSteps.' },
+        { name: 'report.md', schema: 'jlc-eda-live/report/1', description: '带证据链的 Markdown 报告 / Evidence-backed Markdown report.' },
+        { name: 'before-snapshot.json', schema: 'jlc-eda-live/snapshot/1', description: '修改前实时快照 / Pre-change live snapshot.' },
+        { name: 'before-audit.json', schema: 'jlc-eda-live/audit/1', description: '修改前审计（40 条规则）/ Pre-change audit.' },
+        { name: 'plan.json', schema: 'jlc-eda-live/plan/1', description: '白名单受限计划与建议 / Whitelisted plan and advice.' },
+        { name: 'layout-manifest.json', schema: 'jlc-eda-live/layout-manifest/v1', description: '供模型生成布局计划的 PCB 清单（mil）/ PCB layout manifest for model-generated plans.' },
+        { name: 'pcb-layout-suggestion.json', schema: 'jlc-eda-live/pcb-layout-plan/v1', description: '可直接经 --pcb-layout-plan 回灌的布局建议 / Directly feedable layout suggestion plan.' },
+        { name: 'bom-quote.json', schema: 'jlc-eda-live/bom-quote/v1', description: 'BOM 价格/库存与最优搭配只读建议 / Read-only BOM quote and recommendation.' },
+        { name: 'preflight.json', schema: null, description: '预检门禁结论（readyForRealExecution）/ Preflight gate result.' },
+        { name: 'auto-repair.json', schema: null, description: '自动旧框修复与来源闭环证据 / Auto-repair evidence.' },
+        { name: 'apply-result.json', schema: 'jlc-eda-live/apply/1', description: '执行端逐动作结果与回滚证据 / Per-action apply result and rollback evidence.' },
+        { name: 'after-snapshot.json', schema: 'jlc-eda-live/snapshot/1', description: '修改后强制新会话快照 / Post-change fresh-session snapshot.' },
+        { name: 'after-audit.json', schema: 'jlc-eda-live/audit/1', description: '修改后审计 / Post-change audit.' },
+        { name: 'readback.json', schema: null, description: '逐项回读核对结果 / Itemized readback verification.' },
+        { name: 'before-fingerprint.json', schema: null, description: '修改前设计文件 SHA-256 指纹 / Pre-change file fingerprints.' },
+        { name: 'after-fingerprint.json', schema: null, description: '修改后设计文件 SHA-256 指纹 / Post-change file fingerprints.' }
+      ]
+    },
+    nextSteps: {
+      location: 'result.json#nextSteps (also mirrored in the stdout summary)',
+      emptyMeans: 'No scripted continuation remains; review report.md and summarize to the user.',
+      kinds: ['failure', 'model-decision', 'rerun', 'explicit-authorization', 'suggestion'],
+      commonFields: ['id', 'kind', 'requiresUserAuthorization', 'requiresModelDecision', 'instruction'],
+      semantics: {
+        failure: 'Read stage/message/reportPath, fix the cause, then retry.',
+        'model-decision': 'Use the structured evidence in the step (candidates/values/manifestPath) to choose, then rerun with the suggested flag or plan file.',
+        rerun: 'Run the provided command as-is to continue the bounded iteration (each round uses a fresh snapshot).',
+        'explicit-authorization': 'Contains flag/value that must only be used after explicit user request or authorization.',
+        suggestion: 'Optional next action offered for user consideration.'
+      }
+    },
+    authorization: {
+      defaultSafe: [
+        '--mode inspect (read-only)',
+        '--mode preflight (read-only)',
+        '--mode modify with default flags (copper pour/routing/layout stay advise-only; backup + DRC gates + rollback enforced)'
+      ],
+      requiresExplicitUserAuthorization: [
+        { flag: '--pcb-copper-pour on', reason: 'Creates copper pours on the board.' },
+        { flag: '--pcb-routing-optimize auto', reason: 'Deletes and re-creates routing segments.' },
+        { flag: '--pcb-layout-optimize auto|on', reason: 'Moves components and reroutes the whole board.' },
+        { flag: '--pcb-relayout native', reason: 'Blind native auto-layout moves/rotates mechanical anchors.' },
+        { flag: '--pcb-layout-plan <file>', reason: 'Applies an agent-generated whole-board layout plan.' },
+        { flag: '--sch-layout-plan <file>', reason: 'Moves schematic components and attached wires.' },
+        { flag: '--mode modify', reason: 'When the user only requested read-only inspection; never escalate an inspection request into a mutation.' }
+      ],
+      never: [
+        'Do not modify a project without real-time baseline re-validation and a pre-change backup.',
+        'Do not prefill primitive IDs, coordinates, attributes or text without a live snapshot baseline.',
+        'Do not change thresholds or classifications to fake zero collisions.',
+        'Do not treat manual/unknown/blocked as pass.',
+        'Do not edit the BOM or component attributes automatically from BOM advice.',
+        'Do not use legacy static skill results as evidence.'
+      ]
+    },
+    workflows: [
+      { id: 'inspect', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode inspect', summary: 'Read-only inspection and report.' },
+      { id: 'preflight', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode preflight', summary: 'Read-only gates before real execution.' },
+      { id: 'modify-default', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode modify', summary: 'Default guarded modify; high-impact optimizations stay advice-only.' },
+      { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify and interference-driven layout moves.' },
+      { id: 'modify-copper-pour', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-copper-pour on --copper-pour-net GND --copper-pour-layers 1,2', summary: 'Create top+bottom GND copper pours when hard gates pass.' },
+      { id: 'modify-layout-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-layout-plan <pcb-layout-plan.json>', summary: 'Apply an agent-generated PCB layout plan with DRC=0 gate and rollback.' },
+      { id: 'apply-external-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode apply --plan plan.json --baseline before-snapshot.json', summary: 'Execute a previously generated plan against its baseline.' }
+    ],
+    decisionPoints: [
+      {
+        id: 'title-block-convention-selection',
+        evidencePath: 'before-snapshot.json#schematic.pages[].titleBlockGeometry.candidateTitleBlockBoxes',
+        trigger: 'page titleBlockGeometry.status is manual/blocked and in-page candidates exist',
+        action: 'Pick exactly one in-page convention from the evidence and rerun the same command with --title-block-model-convention <convention>.',
+        automaticFallback: 'Built-in reference calibration (references/title-block-calibration.json) resolves calibrated templates without any model decision.',
+        requiresModelDecision: true,
+        requiresUserAuthorization: false
+      },
+      {
+        id: 'silk-collision-iteration',
+        evidencePath: 'plan.json#skipped[target=silk-residual-deferred-next-run]',
+        trigger: 'deferred next-run silk/pad groups remain after this run',
+        action: 'Rerun the same modify command; repeat until no deferred groups remain.',
+        limits: 'Default 1 move per run (--silk-moves-per-run 0-40); every move runs clearRouting→autoRouting→DRC=0 gate with isolated rollback.',
+        requiresModelDecision: false,
+        requiresUserAuthorization: false
+      },
+      {
+        id: 'dense-layout-resolution',
+        evidencePath: 'plan.json#skipped[target=silk-residual-dense-layout] + layout-manifest.json',
+        trigger: 'a collision group cannot be separated within the safe offset limit',
+        action: 'Read layout-manifest.json, produce jlc-eda-live/pcb-layout-plan/v1 and rerun with --pcb-layout-plan <file>; or request explicit user authorization for --pcb-relayout native; or accept the documented residual.',
+        requiresModelDecision: true,
+        requiresUserAuthorization: true
+      },
+      {
+        id: 'layout-advice-application',
+        evidencePath: 'plan.json#pcbLayoutAdvice + pcb-layout-suggestion.json',
+        trigger: 'pcbLayoutAdvice.suggestionCount > 0 in advise mode',
+        action: 'With explicit user authorization use --pcb-layout-optimize auto|on, or feed pcb-layout-suggestion.json via --pcb-layout-plan.',
+        requiresModelDecision: false,
+        requiresUserAuthorization: true
+      },
+      {
+        id: 'routing-beautify-application',
+        evidencePath: 'plan.json#routingBeautify',
+        trigger: 'routingBeautify.mode=advise and summary.candidateCount > 0',
+        action: 'With explicit user authorization rerun with --pcb-routing-optimize auto.',
+        requiresModelDecision: false,
+        requiresUserAuthorization: true
+      },
+      {
+        id: 'copper-pour-application',
+        evidencePath: 'plan.json#copperPourAdvice',
+        trigger: 'copperPourAdvice.mode=advise and ready=true',
+        action: 'With explicit user authorization rerun with --pcb-copper-pour on (net/layers configurable).',
+        requiresModelDecision: false,
+        requiresUserAuthorization: true
+      },
+      {
+        id: 'bom-recommendation-review',
+        evidencePath: 'bom-quote.json',
+        trigger: 'BOM quoting runs by default (online/file)',
+        action: 'Present keep/replace-* recommendations to the engineer; advice-only, never edit the BOM automatically.',
+        requiresModelDecision: true,
+        requiresUserAuthorization: true
+      }
+    ]
+  };
+}
+
+// 2027-01-01：跨模型兼容——按状态机生成机器可读后续步骤，任意模型无需理解长文档即可续做。
+function buildRerunCommand(state, options) {
+  const o = options || {};
+  const project = state.projectInfo && state.projectInfo.projectIndex;
+  if (!project) return null;
+  const parts = [
+    'node scripts/run.js',
+    `"${String(project).replace(/"/g, '')}"`,
+    '--mode',
+    o.mode || state.mode || 'modify'
+  ];
+  if (state.maxSilkMovesPerRun !== undefined && state.maxSilkMovesPerRun !== null
+    && (state.silkMovesExplicit || state.maxSilkMovesPerRun !== 1)) {
+    parts.push('--silk-moves-per-run', String(state.maxSilkMovesPerRun));
+  }
+  if (state.copperPourMode === 'on') {
+    parts.push('--pcb-copper-pour', 'on');
+    if (state.copperPourNet && state.copperPourNet !== 'GND') parts.push('--copper-pour-net', String(state.copperPourNet));
+  }
+  if (state.routingOptimizeMode === 'auto') parts.push('--pcb-routing-optimize', 'auto');
+  if (state.layoutOptimizeMode === 'auto' || state.layoutOptimizeMode === 'on') parts.push('--pcb-layout-optimize', state.layoutOptimizeMode);
+  if (state.designatorAlignMode && state.designatorAlignMode !== 'auto') parts.push('--designator-align', state.designatorAlignMode);
+  if (state.bomQuoteMode && state.bomQuoteMode !== 'online') parts.push('--bom-quote', state.bomQuoteMode);
+  if (Array.isArray(o.extra) && o.extra.length) parts.push(...o.extra);
+  return parts.join(' ');
+}
+
+function computeNextSteps(state) {
+  const steps = [];
+  const failure = firstFailure(state);
+  if (failure) {
+    steps.push({
+      id: 'resolve-failure',
+      kind: 'failure',
+      requiresUserAuthorization: false,
+      requiresModelDecision: false,
+      stage: failure.stage || null,
+      message: failure.message || null,
+      reportPath: state.reportPath || null,
+      instruction: 'Read report.md and result.json failures, fix the cause, then retry. Do not bypass safety gates or fabricate evidence.'
+    });
+    return steps;
+  }
+  const artifactsDir = state.artifactsDir || null;
+
+  // 1) 标题栏候选约定选择：仅当页面未 ready 且存在页面内候选时由调用模型判定。
+  const snapshot = state.beforeSnapshot || state.afterSnapshot || null;
+  const pages = snapshot && snapshot.schematic && Array.isArray(snapshot.schematic.pages)
+    ? snapshot.schematic.pages
+    : [];
+  const titleBlockPages = [];
+  for (const page of pages) {
+    const tb = page && page.titleBlockGeometry;
+    if (!tb || tb.status === 'ready' || tb.status === 'not_applicable') continue;
+    const candidates = Array.isArray(tb.candidateTitleBlockBoxes) ? tb.candidateTitleBlockBoxes : [];
+    const inside = candidates.filter((item) => item && item.insidePage === true && typeof item.convention === 'string');
+    if (!inside.length) continue;
+    titleBlockPages.push({
+      schematicName: page.schematicName || null,
+      pageName: page.name || null,
+      status: tb.status || null,
+      failureReasons: Array.isArray(tb.failureReasons) ? tb.failureReasons : [],
+      candidates: inside.map((item) => ({
+        convention: item.convention,
+        box: item.box || null,
+        deviation: item.deviation || null
+      }))
+    });
+  }
+  if (titleBlockPages.length) {
+    const conventions = [...new Set(titleBlockPages.flatMap((item) => item.candidates.map((c) => c.convention)))];
+    steps.push({
+      id: 'title-block-convention-selection',
+      kind: 'model-decision',
+      requiresUserAuthorization: false,
+      requiresModelDecision: true,
+      flag: '--title-block-model-convention',
+      values: conventions,
+      pages: titleBlockPages.slice(0, 12),
+      command: buildRerunCommand(state, { extra: ['--title-block-model-convention', '<convention>'] }),
+      instruction: 'Inspect the candidate boxes and pick ONE in-page convention per page layout, then rerun the same command with --title-block-model-convention <convention>. The script still hard-checks page fingerprint, template/placement uniqueness, inside-page bounds and 0.5mm tolerance.'
+    });
+  }
+
+  // 2) 丝印碰撞迭代与密集布局残余。
+  const plan = state.plan || null;
+  const skipped = plan && Array.isArray(plan.skipped) ? plan.skipped : [];
+  const deferred = skipped.filter((item) => item && item.target === 'silk-residual-deferred-next-run');
+  const dense = skipped.filter((item) => item && item.target === 'silk-residual-dense-layout');
+  if (deferred.length && (state.mode === 'modify' || state.mode === 'apply')) {
+    steps.push({
+      id: 'continue-silk-iteration',
+      kind: 'rerun',
+      requiresUserAuthorization: false,
+      requiresModelDecision: false,
+      deferredCount: deferred.length,
+      command: buildRerunCommand(state, { mode: 'modify' }),
+      instruction: 'Silk/pad collision escape moves are rate-limited per run. Rerun the same modify command to process the next group against a fresh snapshot; repeat until deferredCount is 0.'
+    });
+  }
+  if (dense.length) {
+    const manifestPath = state.artifacts && state.artifacts.layoutManifest
+      ? state.artifacts.layoutManifest
+      : (artifactsDir ? path.join(artifactsDir, 'layout-manifest.json') : null);
+    steps.push({
+      id: 'dense-layout-decision',
+      kind: 'model-decision',
+      requiresUserAuthorization: true,
+      requiresModelDecision: true,
+      residualCount: dense.length,
+      designators: [...new Set(dense.map((item) => item.evidence && item.evidence.designator).filter(Boolean))],
+      manifestPath,
+      layoutPlanSchema: 'jlc-eda-live/pcb-layout-plan/v1',
+      flag: '--pcb-layout-plan',
+      command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-layout-plan', '<pcb-layout-plan.json>'] }),
+      options: [
+        { id: 'generate-layout-plan', requiresUserAuthorization: true, description: 'Read layout-manifest.json, produce jlc-eda-live/pcb-layout-plan/v1, rerun with --pcb-layout-plan <file>.' },
+        { id: 'native-auto-layout', requiresUserAuthorization: true, flag: '--pcb-relayout native', description: 'Blind native autoLayout; moves/rotates mechanical anchors and may increase silk collisions.' },
+        { id: 'accept-residual', requiresUserAuthorization: true, description: 'Keep the documented residual (DRC=0 with manufacturing silk clipping).' }
+      ],
+      instruction: 'A collision group cannot be separated within the safe offset limit. Use the structured evidence and obtain explicit user authorization before applying any dense-layout option.'
+    });
+  }
+
+  // 3) 建议式开关（默认 advise，仅用户显式授权后执行）。
+  const pour = plan && plan.copperPourAdvice ? plan.copperPourAdvice : null;
+  if (pour && pour.mode === 'advise' && pour.ready === true) {
+    const extra = ['--pcb-copper-pour', 'on'];
+    if (pour.net && pour.net !== 'GND') extra.push('--copper-pour-net', String(pour.net));
+    if (Array.isArray(pour.layers) && pour.layers.length) extra.push('--copper-pour-layers', pour.layers.join(','));
+    steps.push({
+      id: 'copper-pour-enable',
+      kind: 'explicit-authorization',
+      requiresUserAuthorization: true,
+      requiresModelDecision: false,
+      flag: '--pcb-copper-pour',
+      value: 'on',
+      command: buildRerunCommand(state, { mode: 'modify', extra }),
+      instruction: 'Copper pour hard gates are all satisfied but the default policy is advise-only. Only run this command when the user explicitly requests or authorizes copper pour creation.'
+    });
+  }
+  const routing = plan && plan.routingBeautify ? plan.routingBeautify : null;
+  if (routing && routing.mode === 'advise' && routing.summary && Number(routing.summary.candidateCount) > 0) {
+    steps.push({
+      id: 'routing-optimize-enable',
+      kind: 'explicit-authorization',
+      requiresUserAuthorization: true,
+      requiresModelDecision: false,
+      flag: '--pcb-routing-optimize',
+      value: 'auto',
+      candidateCount: routing.summary.candidateCount,
+      command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-routing-optimize', 'auto'] }),
+      instruction: 'Routing beautify candidates are ready but the default policy is advise-only. Only enable auto after explicit user authorization; each rewrite passes an incremental DRC gate with rollback.'
+    });
+  }
+  const layoutAdvice = plan && plan.pcbLayoutAdvice ? plan.pcbLayoutAdvice : null;
+  if (layoutAdvice && layoutAdvice.mode === 'advise' && Number(layoutAdvice.suggestionCount) > 0) {
+    steps.push({
+      id: 'layout-optimize-enable',
+      kind: 'explicit-authorization',
+      requiresUserAuthorization: true,
+      requiresModelDecision: false,
+      flag: '--pcb-layout-optimize',
+      values: ['auto', 'on'],
+      suggestionCount: layoutAdvice.suggestionCount,
+      suggestionPath: state.artifacts && state.artifacts.layoutSuggestion || (artifactsDir ? path.join(artifactsDir, 'pcb-layout-suggestion.json') : null),
+      command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-layout-optimize', 'auto'] }),
+      instruction: 'Routing-aware layout suggestions are ready but the default policy is advise-only. With explicit user authorization use --pcb-layout-optimize auto (interference only) or on (all suggestions), or feed pcb-layout-suggestion.json via --pcb-layout-plan.'
+    });
+  }
+
+  // 4) 只读模式下的后续建议。
+  if (state.mode === 'inspect') {
+    const statusCounts = state.beforeAudit && state.beforeAudit.summary && state.beforeAudit.summary.statusCounts || {};
+    const findings = Number(statusCounts.error || 0) + Number(statusCounts.warning || 0);
+    if (findings > 0) {
+      steps.push({
+        id: 'guarded-modify-available',
+        kind: 'suggestion',
+        requiresUserAuthorization: true,
+        requiresModelDecision: false,
+        issueCounts: { error: Number(statusCounts.error || 0), warning: Number(statusCounts.warning || 0) },
+        command: buildRerunCommand(state, { mode: 'modify' }),
+        instruction: 'Inspection mode is read-only. Only if the user asks to fix issues, run the guarded modify command (backup, whitelisted actions, fresh-session readback, report).'
+      });
+    }
+  }
+  if (state.mode === 'preflight' && state.preflight && state.preflight.readyForRealExecution === true) {
+    steps.push({
+      id: 'execute-guarded-modify',
+      kind: 'rerun',
+      requiresUserAuthorization: false,
+      requiresModelDecision: true,
+      command: buildRerunCommand(state, { mode: 'modify' }),
+      instruction: 'All preflight gates passed (preflight.json readyForRealExecution=true). Following the user intent, proceed with the guarded modify command; backup, isolated drill, readback and rollback gates still apply.'
+    });
+  }
+
+  if (state.reportPath) {
+    for (const step of steps) {
+      if (!step.reportPath) step.reportPath = state.reportPath;
+    }
+  }
+  return steps;
+}
+
 function reportPayload(state) {
   const failure = firstFailure(state);
   return {
@@ -1717,6 +2149,7 @@ function resultSummary(state) {
       } : null
     },
     readback: state.readback,
+    nextSteps: computeNextSteps(state),
     sessions: {
       createdSessionIds: state.createdSessionIds,
       finalSessionAudit: state.finalSessionAudit
@@ -2810,7 +3243,8 @@ function publicSummary(state) {
     artifactsDir: state.artifactsDir,
     reportPath: state.reportPath,
     reportWritten: state.reportWritten,
-    error: failure ? failure.message : null
+    error: failure ? failure.message : null,
+    nextSteps: computeNextSteps(state)
   };
 }
 
@@ -2819,6 +3253,10 @@ async function main() {
   const parsed = jlc.parseArgs(argv);
   if ((parsed.args || []).includes('-h')) parsed.flags.help = true;
   const cli = validateRunCli(parsed);
+  if (cli.capabilities) {
+    process.stdout.write(`${JSON.stringify(buildCapabilities(), null, 2)}\n`);
+    return;
+  }
   if (cli.help) {
     process.stdout.write(`${RUN_USAGE}\n`);
     return;
@@ -2837,10 +3275,14 @@ if (require.main === module) main();
 
 module.exports = {
   RUN_SCHEMA,
+  CAPABILITIES_SCHEMA,
   ALLOWED_MODES,
+  RUN_FLAG_SPECS,
   RUN_FLAGS,
   RUN_USAGE,
   validateRunCli,
+  buildCapabilities,
+  computeNextSteps,
   canonicalJson,
   sameValue,
   evaluateReadback,

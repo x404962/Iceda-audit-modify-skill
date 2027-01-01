@@ -87,7 +87,7 @@ function uniquePath(base) {
 function candidateCli(explicit) {
   const list = [];
   if (explicit) list.push(explicit);
-  for (const key of ['LCEDA_PRO_CLI', 'EASYEDA_PRO_CLI']) {
+  for (const key of ['JLC_EDA_CLI', 'LCEDA_PRO_CLI', 'EASYEDA_PRO_CLI']) {
     if (process.env[key]) list.push(process.env[key]);
   }
   if (process.platform === 'win32') {
@@ -101,8 +101,13 @@ function candidateCli(explicit) {
       list.push(path.join(root, 'EasyEDA Pro', 'easyeda-pro.exe'));
       list.push(path.join(root, 'easyeda-pro', 'easyeda-pro.exe'));
     }
-    // 兼容未写入 PATH 的绿色版或自定义安装目录。
-    list.push('D:\\新安装软件\\lceda-pro\\lceda-pro.exe');
+  } else if (process.platform === 'darwin') {
+    // 非 Windows 平台常见安装位置；缺失时继续走 PATH 探测或 --cli/JLC_EDA_CLI 显式指定。
+    list.push('/Applications/lceda-pro.app/Contents/MacOS/lceda-pro');
+    list.push('/Applications/EasyEDA Pro.app/Contents/MacOS/easyeda-pro');
+  } else {
+    list.push('/opt/lceda-pro/lceda-pro');
+    list.push('/opt/EasyEDA Pro/easyeda-pro');
   }
   for (const name of ['lceda-pro', 'easyeda-pro', 'easyeda', 'lceda']) {
     list.push(name);
