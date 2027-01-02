@@ -1108,15 +1108,25 @@ test('重布线质量保持：自动补回 GND 缝合/散热过孔且约束输�
     'async function __restoreGndStitchingVias',
     'async function __routingAcuteStats',
     'async function __enforceRerouteQualityGate',
-    'async function __restoreBaselineCopper'
+    'async function __restoreBaselineCopper',
+    'function __evaluateMovedNetPlan',
+    'async function __collectMovedNetPlan',
+    'async function __deleteAffectedCopper',
+    'function __routeResultClean',
+    'async function __runLocalRerouteAfterMove',
+    'async function __fallbackFullReroute',
+    'async function __runMovedReroute'
   ]) {
     assert.ok(body.includes(fn), '缺少重布线质量保持助手: ' + fn);
   }
-  // 四个清线重布分支：重布前抓基线 → 重布 → 质量门禁（补 GND 过孔 + 锐角不超基线）→ 回滚精确恢复。
+  assert.ok(body.includes('const __LOCAL_REROUTE_MAX_ATTEMPTS = 3;'), '局部重布必须限制重试次数（autoRouting 非确定性）');
+  assert.ok(/for \(let attempt = 1; attempt <= __LOCAL_REROUTE_MAX_ATTEMPTS; attempt \+= 1\)[\s\S]{0,500}?__deleteAffectedCopper\(localPlan\.nets\)[\s\S]{0,300}?__restoreGndStitchingVias\(copperBaseline\.vias\)[\s\S]{0,400}?__runLocalRerouteAfterMove/.test(body), '局部重试必须先清理受影响网络并恢复 GND 过孔再重布');
+  // 四个清线重布分支：重布前抓基线 → 重布（局部优先，不干净回退整板）→ 质量门禁（补 GND 过孔 + 锐角不超基线）→ 回滚精确恢复。
   assert.strictEqual((body.match(/const copperBaseline = await __captureCopperBaseline\(\);/g) || []).length, 4, '四个清线重布分支都必须先抓取铜箔基线');
-  assert.strictEqual((body.match(/await __enforceRerouteQualityGate\(copperBaseline(?:,\s*p\.acuteAllowance)?\)/g) || []).length, 4, '四个清线重布分支都必须执行质量门禁并传入动作级 acuteAllowance');
-  assert.strictEqual((body.match(/if \(!rerouteQuality\.guard\.ok\)/g) || []).length, 4, '锐角超基线必须拒绝落盘');
-  assert.strictEqual((body.match(/autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline(?:,\s*p\.acuteAllowance)?\)/g) || []).length, 4, '锐角门禁必须在 autoRouting 之后、重建铺铜之前执行');
+  assert.ok((body.match(/if \(!rerouteQuality\.guard\.ok\)/g) || []).length >= 4, '四个清线重布分支都必须校验锐角门禁并拒绝落盘');
+  assert.strictEqual((body.match(/const rerouteRun = await __runMovedReroute\(copperBaseline,/g) || []).length, 3, 'move_component / modify_silk 降级 / apply_layout_plan 必须走局部优先重布助手');
+  assert.ok(/await eda\.pcb_Document\.autoRouting\(\{ cornerStyle: 0, optimization: 1 \}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline, acuteAllowance\)/.test(body), '整板路径的锐角门禁必须在 autoRouting 之后、重建铺铜之前执行');
+  assert.ok(/await eda\.pcb_Document\.autoRouting\(\{ RoutingNets: localPlan\.nets, cornerStyle: 0, optimization: 1 \}\)[\s\S]{0,420}?__enforceRerouteQualityGate\(copperBaseline, acuteAllowance\)/.test(body), '局部重布必须显式指定 RoutingNets（保留其余网络铜箔）并在之后执行质量门禁');
   assert.ok((body.match(/__restoreBaselineCopper\(copperBaseline\)/g) || []).length >= 4, '回滚路径必须优先按基线精确恢复走线与 GND 过孔');
   assert.ok(body.includes('__restoreGndStitchingVias(copperBaseline.vias)'), '兜底重布路径必须补回 GND 缝合/散热过孔');
   // 与 audit pcb_corner_45deg 同口径的锐角判定函数（去外部依赖后单元测试）。
@@ -1161,9 +1171,72 @@ test('重布线前恢复 GND 过孔（方案一）：四个清线重布分支均
   const preRouteCall = /(?:const )?preRouteViaRestore = await __restoreGndStitchingVias\(copperBaseline\.vias\);/g;
   assert.strictEqual((body.match(preRouteCall) || []).length, 4, '四个清线重布分支（apply_layout_plan/auto_relayout/move_component/modify_silk 降级）都必须在 autoRouting 前恢复基线 GND 过孔');
   const preRouteBeforeRouting = /(?:const )?preRouteViaRestore = await __restoreGndStitchingVias\(copperBaseline\.vias\);[\s\S]{0,320}?autoRouting\(\s*\{\s*cornerStyle:\s*0,\s*optimization:\s*1\s*\}\)/g;
-  assert.strictEqual((body.match(preRouteBeforeRouting) || []).length, 4, 'GND 过孔恢复必须发生在 autoRouting 之前（四个分支逐一匹配）');
+  assert.strictEqual((body.match(preRouteBeforeRouting) || []).length, 1, 'auto_relayout 分支的 GND 过孔恢复必须发生在 autoRouting 之前');
+  const preRouteBeforeLocalHelper = /(?:const )?preRouteViaRestore = await __restoreGndStitchingVias\(copperBaseline\.vias\);[\s\S]{0,600}?const rerouteRun = await __runMovedReroute\(copperBaseline,/g;
+  assert.strictEqual((body.match(preRouteBeforeLocalHelper) || []).length, 3, '其余三个分支必须先恢复 GND 过孔再调用局部优先重布助手（局部/整板两条路径均在恢复之后布线）');
+  assert.ok(/async function __runLocalRerouteAfterMove[\s\S]{0,700}?eda\.pcb_Document\.autoRouting\(\{ RoutingNets: localPlan\.nets, cornerStyle: 0, optimization: 1 \}\)/.test(body), '局部重布局部阶段必须先恢复 GND 过孔再 autoRouting(RoutingNets)');
+  assert.ok(/async function __fallbackFullReroute[\s\S]{0,700}?__restoreGndStitchingVias\(copperBaseline && copperBaseline\.vias\)[\s\S]{0,300}?eda\.pcb_Document\.autoRouting\(\{ cornerStyle: 0, optimization: 1 \}\)/.test(body), '整板回退路径必须先补回 GND 过孔再整板 autoRouting');
   assert.ok((body.match(/preRouteViaRestore:/g) || []).length >= 6, '成功/回滚 returnValue 必须输出 preRouteViaRestore 证据（含恢复数量/错误）');
   assert.ok(body.includes('const gndViaRestore = await __restoreGndStitchingVias(copperBaseline && copperBaseline.vias);'), '后置质量门禁仍须幂等复核 GND 过孔齐全');
+});
+
+test('布局移动局部重布：受影响网络判定（比例/锁定/全覆盖兜底）与路由完整性判据', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = 'const LIVE_APPLIER = `';
+  const start = src.indexOf(marker);
+  const ends = [src.indexOf('\n`;', start), src.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
+  const body = src.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
+  const constStart = body.indexOf('const __LOCAL_REROUTE_MAX_LINE_SHARE');
+  const evalStart = body.indexOf('function __evaluateMovedNetPlan(copperBaseline, componentIds, padRows) {');
+  const evalEnd = body.indexOf('\nasync function __collectMovedNetPlan', evalStart);
+  assert.ok(constStart > 0 && evalStart > constStart && evalEnd > evalStart, '必须存在局部重布占比常量与纯函数 __evaluateMovedNetPlan');
+  const cleanStart = body.indexOf('function __routeResultClean(route) {');
+  const cleanEnd = body.indexOf('\nasync function __runLocalRerouteAfterMove', cleanStart);
+  assert.ok(cleanStart > 0 && cleanEnd > cleanStart, '必须存在 __routeResultClean');
+  const factory = new Function(
+    'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + 'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
+    + 'function __errorText(e){ return String(e && e.message || e); }\n'
+    + body.slice(constStart, evalStart) + '\n'
+    + body.slice(evalStart, evalEnd) + '\n'
+    + body.slice(cleanStart, cleanEnd) + '\n'
+    + 'return { __evaluateMovedNetPlan, __routeResultClean };'
+  );
+  const { __evaluateMovedNetPlan, __routeResultClean } = factory();
+  const padRows = [
+    { id: 'U5e1', compId: '', net: 'GND' },
+    { id: 'U5e2', compId: '', net: 'D12' },
+    { id: 'U5e3', compId: '', net: 'GND' },
+    { id: 'C1e1', compId: '', net: 'VCC' }
+  ];
+  const makeBaseline = (lines, vias) => ({
+    ok: true,
+    lines: lines.map((l) => (typeof l === 'string' ? { net: l, primitiveLock: false } : l)),
+    vias: (vias || []).map((v) => ({ net: v, primitiveLock: false }))
+  });
+  const okLines = ['GND', 'GND', 'D12', 'SIG1', 'SIG2', 'SIG3', 'SIG4', 'SIG5', 'SIG6', 'SIG7'];
+  const eligible = __evaluateMovedNetPlan(makeBaseline(okLines, ['GND', 'SIG1']), ['U5'], padRows);
+  assert.strictEqual(eligible.eligible, true, '受影响网络走线 3/10=30% 且无锁定 → 应启用局部重布: ' + eligible.reason);
+  assert.deepStrictEqual(eligible.nets, ['D12', 'GND'], '受影响网络必须是移动器件焊盘所属网络并排序');
+  assert.strictEqual(eligible.affectedLines, 3);
+  assert.strictEqual(eligible.affectedVias, 1);
+  const tooHigh = __evaluateMovedNetPlan(makeBaseline(['GND', 'GND', 'D12', 'S1']), ['U5'], padRows);
+  assert.strictEqual(tooHigh.eligible, false, '受影响网络走线占比 75% > 60% → 不启用局部，回退整板');
+  assert.strictEqual(tooHigh.reason, 'affected-share-too-high');
+  const locked = __evaluateMovedNetPlan(makeBaseline(['GND', { net: 'D12', primitiveLock: true }, 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8']), ['U5'], padRows);
+  assert.strictEqual(locked.eligible, false, '锁定铜箔不得局部删除');
+  assert.strictEqual(locked.reason, 'locked-affected-copper');
+  const all = __evaluateMovedNetPlan(makeBaseline(['GND', 'GND', 'D12']), ['U5'], padRows);
+  assert.strictEqual(all.eligible, false, '受影响网络覆盖全部走线时走整板路径');
+  assert.strictEqual(all.reason, 'affected-covers-all-lines');
+  const none = __evaluateMovedNetPlan(makeBaseline(okLines), ['Z9'], padRows);
+  assert.strictEqual(none.eligible, false, '无焊盘网络匹配 → 不启用局部');
+  assert.strictEqual(none.reason, 'no-affected-nets');
+  assert.strictEqual(__routeResultClean({ success: true, totalNetsCount: 5, successNetsCount: 5, failedNets: [] }), true, '全部网络布通才算局部重布成功');
+  assert.strictEqual(__routeResultClean({ success: true, totalNetsCount: 4, successNetsCount: 3, failedNets: ['OD'] }), false, '存在 failedNets 必须回退整板');
+  assert.strictEqual(__routeResultClean({ success: true, totalNetsCount: 4, successNetsCount: 2, failedNets: [] }), false, '布通数小于总数不得视为完成');
+  assert.strictEqual(__routeResultClean({ success: false, totalNetsCount: 0, successNetsCount: 0, failedNets: [] }), false, '路由调用失败不得视为完成');
+  assert.strictEqual(__routeResultClean(null), false, '缺少返回结构不得视为完成');
 });
 
 test('PCB 布局回读：run.js 对 isolated+rolledBack+干净 DRC 判通过（与 move_component 同口径）', () => {
@@ -2418,7 +2491,8 @@ test('布线精简：审计规则 pcb_routing_clean 自动给出几何指标/候
   const execStart = applySrc.indexOf('async function __executeAction');
   const moveBranch = branchBetween("action.type === 'pcb.move_component'", "} else if (action.type === 'pcb.modify_silk')", execStart);
   assert.ok((moveBranch.match(/__rebuildPcbPours\(\)/g) || []).length >= 2, 'pcb.move_component 重布线后与回滚后都必须重建既有铺铜成品');
-  const moveGateIdx = moveBranch.indexOf('const drc = await eda.pcb_Drc.checkDetailed');
+  const moveGateMatch = /(?:const|let) drc = await eda\.pcb_Drc\.checkDetailed/.exec(moveBranch);
+  const moveGateIdx = moveGateMatch ? moveGateMatch.index : -1;
   assert.ok(moveGateIdx > 0 && moveBranch.indexOf('__rebuildPcbPours()') < moveGateIdx, 'move_component 必须在 DRC 门禁前重建铺铜');
   const silkBranch = branchBetween("action.type === 'pcb.modify_silk'", "} else if (action.type === 'pcb.modify_line')", execStart);
   assert.ok((silkBranch.match(/__rebuildPcbPours\(\)/g) || []).length >= 2, 'modify_silk 降级移动路径与回滚都必须重建既有铺铜成品');

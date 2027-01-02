@@ -902,11 +902,21 @@ function renderRoutingOptimizeSection(d, push) {
     push('', `### 路由感知器件布局建议（pcb-layout-advice/v1）`, '');
     push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
     push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；同侧铜层异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
-    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
+    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端优先“受影响网络局部重布”：只清移动器件焊盘所属网络并调用 autoRouting({ RoutingNets }) 保留其余网络铜箔；不满足条件或局部结果不干净时自动回退整板 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
     if (layoutActions.length) {
       push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);
       const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
       for (const action of layoutActions) {
+        const applied = appliedById.get(action.id) || {};
+        const rv = applied.returnValue || null;
+        if (rv && (rv.rerouteScope || rv.localReroute)) {
+          const lr = rv.localReroute || {};
+          const scope = show(rv.rerouteScope);
+          const detail = lr && lr.attempted
+            ? `局部重布${lr.ok === true ? '已采用' : '未采用并回退整板'}（尝试 ${show(lr.attempts || 1)} 次）：受影响网络 ${show((lr.nets || []).length)} 个${(lr.nets || []).length ? `（${(lr.nets || []).map(code).join('、')}）` : ''}，清理旧走线 ${show(lr.deletedLines)} 段/过孔 ${show(lr.deletedVias)} 个，布通 ${show(lr.route && lr.route.successNetsCount)}/${show(lr.route && lr.route.totalNetsCount)} 个网络，锐角 ${show(lr.acuteCount)} 个（基线 ${show(lr.acuteBaselineCount)} 个）${lr.fallbackReason ? `，回退原因=${code(lr.fallbackReason)}` : ''}`
+            : '整板清线重布（受影响网络占比超限/锁定/无焊盘网络或重布关闭，未启用局部重布）';
+          push(`- 重布范围（${code(action.id || '动作')}）：${code(scope)}；${detail}。`);
+        }
         const allowance = Number(action.params && action.params.acuteAllowance);
         if (Number.isFinite(allowance) && allowance > 0) {
           const guard = appliedById.get(action.id) && appliedById.get(action.id).returnValue && appliedById.get(action.id).returnValue.acuteGuard;

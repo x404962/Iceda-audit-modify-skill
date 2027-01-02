@@ -3530,6 +3530,215 @@ async function __enforceRerouteQualityGate(copperBaseline, acuteAllowanceValue) 
   };
 }
 
+// 2027-01-02：布局移动后的局部重布优先（不新增规则/动作/开关）。
+// 实测：整板 clearRouting('all') + autoRouting 会重写全部网络，布局微调（如 U5 +20mil）反复产生锐角 2~3 个被门禁拒绝，
+// 且重布线副作用会引入异网走线穿越器件 / 弯折增加。仅重布“被移动器件焊盘所属网络”，其余网络保留基线铜箔：
+// 555 锂电呼吸灯 U5 +20mil 实测 5/5 网络布通（82.5s）、锐角 0（基线 0）、DRC=0、新会话回读通过，C8 位号内建丝印重叠与归属示警消除。
+// API 依据：autoRouting({ RoutingNets }) 默认 existingPrimitiveMode='keep'，保留其余网络走线/过孔。
+// 适用条件：受影响网络走线数 > 0 且 <= 总走线 60%、无锁定铜箔；局部阶段布不通/锐角超限/DRC 不干净时自动回退整板清线重布（原有安全路径）。
+const __LOCAL_REROUTE_MAX_LINE_SHARE = 0.6;
+// autoRouting 非确定性（同一 U5 +20mil 局部重布实测锐角 0/1 交替），局部阶段最多尝试 3 次，仍不干净才回退整板重布。
+const __LOCAL_REROUTE_MAX_ATTEMPTS = 3;
+
+function __evaluateMovedNetPlan(copperBaseline, componentIds, padRows) {
+  const out = { eligible: false, reason: null, componentIds: [], nets: [], affectedLines: 0, affectedVias: 0, totalLines: 0, totalVias: 0, padCount: 0, deletedLines: 0, deletedVias: 0 };
+  try {
+    const ids = (Array.isArray(componentIds) ? componentIds : []).map(__text).filter(Boolean);
+    out.componentIds = ids;
+    if (!ids.length) { out.reason = 'no-moved-component'; return out; }
+    if (!copperBaseline || copperBaseline.ok !== true) { out.reason = 'no-copper-baseline'; return out; }
+    out.totalLines = Array.isArray(copperBaseline.lines) ? copperBaseline.lines.length : 0;
+    out.totalVias = Array.isArray(copperBaseline.vias) ? copperBaseline.vias.length : 0;
+    const rows = Array.isArray(padRows) ? padRows : [];
+    const nets = new Set();
+    for (const pad of rows) {
+      if (!pad || !pad.net) continue;
+      const owner = pad.compId || ids.find((id) => pad.id && pad.id.startsWith(id)) || '';
+      if (!owner || !ids.includes(owner)) continue;
+      out.padCount += 1;
+      nets.add(pad.net);
+    }
+    out.nets = Array.from(nets).sort();
+    if (!out.nets.length) { out.reason = 'no-affected-nets'; return out; }
+    const netSet = new Set(out.nets);
+    let lockedCount = 0;
+    for (const line of copperBaseline.lines || []) {
+      if (!netSet.has(__text(line && line.net))) continue;
+      out.affectedLines += 1;
+      if (line && line.primitiveLock === true) lockedCount += 1;
+    }
+    for (const via of copperBaseline.vias || []) {
+      if (!netSet.has(__text(via && via.net))) continue;
+      out.affectedVias += 1;
+      if (via && via.primitiveLock === true) lockedCount += 1;
+    }
+    if (!out.affectedLines) { out.reason = 'no-affected-lines'; return out; }
+    if (lockedCount > 0) { out.reason = 'locked-affected-copper'; return out; }
+    if (out.affectedLines >= out.totalLines) { out.reason = 'affected-covers-all-lines'; return out; }
+    if (out.affectedLines > Math.floor(out.totalLines * __LOCAL_REROUTE_MAX_LINE_SHARE)) { out.reason = 'affected-share-too-high'; return out; }
+    out.eligible = true;
+    out.reason = 'eligible';
+    return out;
+  } catch (error) {
+    out.reason = 'collect-error:' + __errorText(error);
+    return out;
+  }
+}
+
+async function __collectMovedNetPlan(copperBaseline, componentIds) {
+  const ids = (Array.isArray(componentIds) ? componentIds : []).map(__text).filter(Boolean);
+  if (!ids.length || !copperBaseline || copperBaseline.ok !== true) return __evaluateMovedNetPlan(copperBaseline, ids, []);
+  const basePads = __baseline && __baseline.pcb && Array.isArray(__baseline.pcb.pads) ? __baseline.pcb.pads : [];
+  let padRows = basePads.map((pad) => ({
+    id: __text(pad && (pad.PrimitiveId !== undefined ? pad.PrimitiveId : pad.primitiveId)),
+    compId: __text(pad && pad.ComponentPrimitiveId),
+    net: __text(pad && (pad.Net !== undefined ? pad.Net : pad.net))
+  }));
+  const hasBaselineMatch = padRows.some((pad) => pad.net && ids.some((id) => pad.compId === id || (pad.id && pad.id.startsWith(id))));
+  if (!hasBaselineMatch) {
+    try {
+      const livePads = await __getAll(() => eda.pcb_PrimitivePad.getAll(), 3);
+      padRows = (Array.isArray(livePads) ? livePads : []).map((item) => {
+        const st = __state(item);
+        return { id: __text(st.PrimitiveId), compId: __text(st.ComponentPrimitiveId), net: __text(st.Net) };
+      });
+    } catch (padError) {
+      const failed = __evaluateMovedNetPlan(copperBaseline, ids, []);
+      failed.reason = 'pad-read-error';
+      return failed;
+    }
+  }
+  return __evaluateMovedNetPlan(copperBaseline, ids, padRows);
+}
+
+async function __deleteAffectedCopper(nets) {
+  const netSet = new Set((Array.isArray(nets) ? nets : []).map(__text).filter(Boolean));
+  const out = { deletedLines: 0, deletedVias: 0, errors: [] };
+  if (!netSet.size) return out;
+  try {
+    const lineObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
+    const lineIds = (Array.isArray(lineObjects) ? lineObjects : []).map((item) => __state(item))
+      .filter((st) => st && netSet.has(__text(st.Net)) && st.PrimitiveLock !== true)
+      .map((st) => __text(st.PrimitiveId)).filter(Boolean);
+    for (let i = 0; i < lineIds.length; i += 100) {
+      const chunk = lineIds.slice(i, i + 100);
+      try { await eda.pcb_PrimitiveLine.delete(chunk); out.deletedLines += chunk.length; } catch (e) { out.errors.push('删除局部走线失败: ' + __errorText(e)); }
+      await __sleep(120);
+    }
+    const viaObjects = await __getAll(() => eda.pcb_PrimitiveVia.getAll(), 3);
+    const viaIds = (Array.isArray(viaObjects) ? viaObjects : []).map((item) => __state(item))
+      .filter((st) => st && netSet.has(__text(st.Net)) && st.PrimitiveLock !== true)
+      .map((st) => __text(st.PrimitiveId)).filter(Boolean);
+    for (let i = 0; i < viaIds.length; i += 100) {
+      const chunk = viaIds.slice(i, i + 100);
+      try { await eda.pcb_PrimitiveVia.delete(chunk); out.deletedVias += chunk.length; } catch (e) { out.errors.push('删除局部过孔失败: ' + __errorText(e)); }
+      await __sleep(120);
+    }
+  } catch (error) { out.errors.push(__errorText(error)); }
+  await __sleep(300);
+  return out;
+}
+
+function __routeResultClean(route) {
+  if (!route || typeof route !== 'object') return false;
+  if (route.success === false) return false;
+  if (Array.isArray(route.failedNets) && route.failedNets.length) return false;
+  const total = __finite(route.totalNetsCount);
+  const okNets = __finite(route.successNetsCount);
+  if (total !== null && okNets !== null) return okNets >= total;
+  return Array.isArray(route.failedNets);
+}
+
+async function __runLocalRerouteAfterMove(copperBaseline, localPlan, acuteAllowance, sleepMs) {
+  const out = { route: null, routeError: null, rerouteQuality: null, localReroute: null };
+  try { out.route = await eda.pcb_Document.autoRouting({ RoutingNets: localPlan.nets, cornerStyle: 0, optimization: 1 }); } catch (e) { out.routeError = __errorText(e); }
+  await __sleep(sleepMs || 3000);
+  out.rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, acuteAllowance);
+  const routeClean = !out.routeError && __routeResultClean(out.route);
+  out.localReroute = {
+    attempted: true,
+    ok: false,
+    candidateClean: false,
+    attempts: 0,
+    nets: localPlan.nets.slice(),
+    affectedLines: localPlan.affectedLines,
+    affectedVias: localPlan.affectedVias,
+    totalLines: localPlan.totalLines,
+    deletedLines: localPlan.deletedLines || 0,
+    deletedVias: localPlan.deletedVias || 0,
+    route: out.route ? { success: out.route.success, totalNetsCount: out.route.totalNetsCount, successNetsCount: out.route.successNetsCount, failedNets: out.route.failedNets } : null,
+    routeError: out.routeError,
+    acuteCount: out.rerouteQuality.guard.acuteCount,
+    acuteBaselineCount: out.rerouteQuality.guard.baselineAcuteCount,
+    fallbackReason: null
+  };
+  out.localReroute.candidateClean = routeClean && out.rerouteQuality.guard.ok === true;
+  if (!routeClean) out.localReroute.fallbackReason = 'route-incomplete';
+  else if (out.rerouteQuality.guard.ok !== true) out.localReroute.fallbackReason = 'acute-over-baseline';
+  return out;
+}
+
+async function __fallbackFullReroute(copperBaseline, acuteAllowance, sleepMs) {
+  const out = { route: null, routeError: null, rerouteQuality: null, viaRestore: null };
+  try { await eda.pcb_Document.clearRouting('all'); } catch (e) { /* 清线失败不阻断 */ }
+  await __sleep(1200);
+  out.viaRestore = await __restoreGndStitchingVias(copperBaseline && copperBaseline.vias);
+  await __sleep(400);
+  try { out.route = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (e) { out.routeError = __errorText(e); }
+  await __sleep(sleepMs || 3000);
+  out.rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, acuteAllowance);
+  return out;
+}
+
+async function __runMovedReroute(copperBaseline, localPlan, acuteAllowance, sleepMs) {
+  const out = { scope: 'full', route: null, routeError: null, rerouteQuality: null, localReroute: null, fallbackViaRestore: null };
+  if (localPlan && localPlan.eligible === true) {
+    let lastRoute = null;
+    let lastRouteError = null;
+    let lastQuality = null;
+    let lastLocal = null;
+    for (let attempt = 1; attempt <= __LOCAL_REROUTE_MAX_ATTEMPTS; attempt += 1) {
+      if (attempt > 1) {
+        // 清理上一次局部结果后重试同一受影响网络集合（避免重复走线叠加）。
+        await __deleteAffectedCopper(localPlan.nets);
+        await __sleep(300);
+        await __restoreGndStitchingVias(copperBaseline.vias);
+        await __sleep(400);
+      }
+      const localRun = await __runLocalRerouteAfterMove(copperBaseline, localPlan, acuteAllowance, sleepMs);
+      lastRoute = localRun.route;
+      lastRouteError = localRun.routeError;
+      lastQuality = localRun.rerouteQuality;
+      lastLocal = localRun.localReroute;
+      if (lastLocal) lastLocal.attempts = attempt;
+      if (lastLocal && lastLocal.candidateClean === true) {
+        lastLocal.ok = true;
+        out.route = lastRoute;
+        out.routeError = lastRouteError;
+        out.rerouteQuality = lastQuality;
+        out.localReroute = lastLocal;
+        out.scope = 'local';
+        return out;
+      }
+    }
+    out.route = lastRoute;
+    out.routeError = lastRouteError;
+    out.rerouteQuality = lastQuality;
+    out.localReroute = lastLocal;
+    out.scope = 'local-fallback-full';
+    const fallback = await __fallbackFullReroute(copperBaseline, acuteAllowance, sleepMs);
+    out.route = fallback.route;
+    out.routeError = fallback.routeError;
+    out.rerouteQuality = fallback.rerouteQuality;
+    out.fallbackViaRestore = fallback.viaRestore;
+    return out;
+  }
+  try { out.route = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 }); } catch (e) { out.routeError = __errorText(e); }
+  await __sleep(sleepMs || 3000);
+  out.rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, acuteAllowance);
+  return out;
+}
+
 // 精确恢复基线铜箔：删除当前全部走线/过孔并按基线几何重建（保留 GND 缝合/散热过孔与 0 锐角原始走线）。
 async function __restoreBaselineCopper(baseline) {
   const baseLines = baseline && Array.isArray(baseline.lines) ? baseline.lines : [];
@@ -3952,9 +4161,27 @@ async function __executeAction(action, precheck) {
       let routingBefore = null;
       let preRouteViaRestore = null;
       const copperBaseline = await __captureCopperBaseline();
+      let localPlan = { eligible: false, reason: 'reroute-disabled', nets: [] };
+      let localCleared = false;
+      let localReroute = null;
+      let rerouteScope = 'full';
       try {
-        // 1. clearRouting 清旧走线（避免撞新焊盘）
-        try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+        // 1. 2027-01-02：局部重布优先——只清受影响网络（移动器件焊盘所属网络），其余网络保留基线铜箔；不满足条件时仍整板清线。
+        localPlan = await __collectMovedNetPlan(copperBaseline, [p.primitiveId]);
+        if (localPlan.eligible === true) {
+          const deleted = await __deleteAffectedCopper(localPlan.nets);
+          if (deleted.errors.length) {
+            localPlan.eligible = false;
+            localPlan.reason = 'delete-error';
+          } else {
+            localCleared = true;
+            localPlan.deletedLines = deleted.deletedLines;
+            localPlan.deletedVias = deleted.deletedVias;
+          }
+        }
+        if (!localCleared) {
+          try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+        }
         await __sleep(1000);
         // 2. 移器件
         const modified = await eda.pcb_PrimitiveComponent.modify(p.primitiveId, props);
@@ -3963,30 +4190,44 @@ async function __executeAction(action, precheck) {
         // 3. 2027-01-01 方案一：autoRouting 前先恢复基线 GND 缝合/散热过孔，让布线器把它们作为通孔障碍避让。
         preRouteViaRestore = await __restoreGndStitchingVias(copperBaseline.vias);
         await __sleep(400);
-        // 3.1 autoRouting 自动重布线
-        try {
-          routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
-          await __sleep(3000);
-        } catch (e) { routingBefore = { error: e.message }; }
-        // 3.2 2027-01-01：重布后复核基线 GND 缝合/散热过孔齐全，并约束输出不新增锐角拐角（与 pcb_corner_45deg 同口径）。
-        const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
+        // 3.1 2027-01-02：局部重布优先（仅受影响网络），不干净时自动回退整板清线重布；随后复核 GND 过孔与锐角门禁。
+        const rerouteRun = await __runMovedReroute(copperBaseline, localCleared ? localPlan : { eligible: false }, p.acuteAllowance, 3000);
+        routingBefore = rerouteRun.route ? rerouteRun.route : { error: rerouteRun.routeError };
+        let rerouteQuality = rerouteRun.rerouteQuality;
+        localReroute = rerouteRun.localReroute;
+        rerouteScope = rerouteRun.scope;
         if (!rerouteQuality.guard.ok) {
           throw new Error('重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + p.primitiveId);
         }
         // 3.5 2027-01-01：器件位移+重布线后既有铺铜成品不会自动跟随（新走线/焊盘与旧填充区重叠），
         // 必须先重建铺铜成品再做 DRC 门禁，否则保存后新会话报 copperThickness1oz Safe Spacing。
-        const pourRebuild = await __rebuildPcbPours();
+        let pourRebuild = await __rebuildPcbPours();
         if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
           throw new Error('移动器件后重建铺铜失败: ' + pourRebuild.errors.join('；'));
         }
-        // 4. DRC 验证
-        const drc = await eda.pcb_Drc.checkDetailed();
+        // 4. DRC 验证（局部重布后 DRC 不干净时自动回退整板清线重布再验一次）
+        let drc = await eda.pcb_Drc.checkDetailed();
+        if (drc && drc.state === 'failed' && drc.totalCount > 0 && rerouteScope === 'local') {
+          rerouteScope = 'local-fallback-full';
+          if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
+          const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
+          routingBefore = fallback.route ? fallback.route : { error: fallback.routeError };
+          rerouteQuality = fallback.rerouteQuality;
+          if (!rerouteQuality.guard.ok) {
+            throw new Error('重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + p.primitiveId);
+          }
+          pourRebuild = await __rebuildPcbPours();
+          if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+            throw new Error('移动器件后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+          }
+          drc = await eda.pcb_Drc.checkDetailed();
+        }
         if (drc && drc.state === 'failed' && drc.totalCount > 0) {
           throw new Error('移动器件后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + p.primitiveId);
         }
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
-        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetLimitUnits: maxOffset, coordinateUnit, offsetLimitMm: coordinateUnit === 'mil' ? __round(maxOffset / MIL_PER_MM, 3) : maxOffset, routing: routingBefore, preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null, gndViaRestore: __clean(rerouteQuality.gndViaRestore, 0), acuteGuard: __clean(rerouteQuality.guard, 0), pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+        result.returnValue = { primitiveId: p.primitiveId, object: __state(modified), offsetLimitUnits: maxOffset, coordinateUnit, offsetLimitMm: coordinateUnit === 'mil' ? __round(maxOffset / MIL_PER_MM, 3) : maxOffset, routing: routingBefore, rerouteScope, affectedNets: localPlan.eligible === true ? localPlan.nets.slice() : null, localReroute: localReroute ? __clean(localReroute, 0) : null, preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null, gndViaRestore: __clean(rerouteQuality.gndViaRestore, 0), acuteGuard: __clean(rerouteQuality.guard, 0), pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
       } catch (e) {
         // 回滚：优先按基线精确恢复走线/过孔（含 GND 缝合/散热过孔）；不可用时退回“清线重布+补回 GND 过孔”→ 重建铺铜成品
         try {
@@ -4058,8 +4299,27 @@ async function __executeAction(action, precheck) {
         result.degradeReason = modifyError ? modifyError.message : (needDegrade ? 'pcb_PrimitiveAttribute.modify 返回 undefined（builtin silk 子记录不生效）' : '丝印图元回读不匹配: ' + silkId);
         // 内联事务链路
         const copperBaseline = await __captureCopperBaseline();
+        let localPlan = { eligible: false, reason: 'reroute-disabled', nets: [] };
+        let localCleared = false;
+        let localReroute = null;
+        let rerouteScope = 'full';
         try {
-          try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+          // 2027-01-02：局部重布优先——只清受影响网络，其余网络保留基线铜箔；不满足条件时仍整板清线。
+          localPlan = await __collectMovedNetPlan(copperBaseline, [compId]);
+          if (localPlan.eligible === true) {
+            const deleted = await __deleteAffectedCopper(localPlan.nets);
+            if (deleted.errors.length) {
+              localPlan.eligible = false;
+              localPlan.reason = 'delete-error';
+            } else {
+              localCleared = true;
+              localPlan.deletedLines = deleted.deletedLines;
+              localPlan.deletedVias = deleted.deletedVias;
+            }
+          }
+          if (!localCleared) {
+            try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+          }
           await __sleep(1000);
           const moved = await eda.pcb_PrimitiveComponent.modify(compId, moveProps);
           if (!moved) throw new Error('降级 move_component: PCB_PrimitiveComponent.modify 返回 undefined: ' + compId);
@@ -4068,27 +4328,42 @@ async function __executeAction(action, precheck) {
           const preRouteViaRestore = await __restoreGndStitchingVias(copperBaseline.vias);
           await __sleep(400);
           let routingBefore = null;
-          try {
-            routingBefore = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
-            await __sleep(3000);
-          } catch (e) { routingBefore = { error: e.message }; }
-          // 2027-01-01：重布后复核基线 GND 缝合/散热过孔齐全，并约束输出不新增锐角拐角。
-          const rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
+          // 2027-01-02：局部重布优先（仅受影响网络），不干净时自动回退整板清线重布；随后复核 GND 过孔与锐角门禁。
+          const rerouteRun = await __runMovedReroute(copperBaseline, localCleared ? localPlan : { eligible: false }, p.acuteAllowance, 3000);
+          routingBefore = rerouteRun.route ? rerouteRun.route : { error: rerouteRun.routeError };
+          let rerouteQuality = rerouteRun.rerouteQuality;
+          localReroute = rerouteRun.localReroute;
+          rerouteScope = rerouteRun.scope;
           if (!rerouteQuality.guard.ok) {
             throw new Error('降级重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + compId);
           }
           // 2027-01-01：与 move_component 同口径，重布线后先重建既有铺铜成品再做 DRC 门禁。
-          const pourRebuild = await __rebuildPcbPours();
+          let pourRebuild = await __rebuildPcbPours();
           if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
             throw new Error('降级 move_component 后重建铺铜失败: ' + pourRebuild.errors.join('；'));
           }
-          const drc = await eda.pcb_Drc.checkDetailed();
+          let drc = await eda.pcb_Drc.checkDetailed();
+          if (drc && drc.state === 'failed' && drc.totalCount > 0 && rerouteScope === 'local') {
+            rerouteScope = 'local-fallback-full';
+            if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
+            const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
+            routingBefore = fallback.route ? fallback.route : { error: fallback.routeError };
+            rerouteQuality = fallback.rerouteQuality;
+            if (!rerouteQuality.guard.ok) {
+              throw new Error('降级重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + compId);
+            }
+            pourRebuild = await __rebuildPcbPours();
+            if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+              throw new Error('降级 move_component 后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+            }
+            drc = await eda.pcb_Drc.checkDetailed();
+          }
           if (drc && drc.state === 'failed' && drc.totalCount > 0) {
             throw new Error('降级 move_component 后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + compId);
           }
           result.mutated = true;
           result.modifiedScopes = ['pcb'];
-          result.returnValue = { primitiveId: compId, degradedFromSilk: silkId, object: __state(moved), routing: routingBefore, preRouteViaRestore: __clean(preRouteViaRestore, 0), gndViaRestore: __clean(rerouteQuality.gndViaRestore, 0), acuteGuard: __clean(rerouteQuality.guard, 0), pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
+          result.returnValue = { primitiveId: compId, degradedFromSilk: silkId, object: __state(moved), routing: routingBefore, rerouteScope, affectedNets: localPlan.eligible === true ? localPlan.nets.slice() : null, localReroute: localReroute ? __clean(localReroute, 0) : null, preRouteViaRestore: __clean(preRouteViaRestore, 0), gndViaRestore: __clean(rerouteQuality.gndViaRestore, 0), acuteGuard: __clean(rerouteQuality.guard, 0), pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, drc: drc && { state: drc.state, totalCount: drc.totalCount } };
         } catch (e) {
           // 回滚：优先按基线精确恢复走线/过孔，失败再清线重布+补回 GND 过孔
           try {
@@ -5146,7 +5421,7 @@ async function __executeAction(action, precheck) {
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
         result.rolledBack = true;
-        result.returnValue = { layout: layoutResult, route: routeResult, preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null, copperRestore: __clean(copperRestore, 0), gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null, acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null, pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, postRestorePourRebuild: __clean(postRestorePourRebuild, 0), drc: drc && { state: drc.state, totalCount: drc.totalCount }, baselineCount: baselinePositions.length };
+        result.returnValue = { layout: layoutResult, route: routeResult, rerouteScope: p.reroute === false ? 'none' : 'full', affectedNets: null, localReroute: null, preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null, copperRestore: __clean(copperRestore, 0), gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null, acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null, pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null, postRestorePourRebuild: __clean(postRestorePourRebuild, 0), drc: drc && { state: drc.state, totalCount: drc.totalCount }, baselineCount: baselinePositions.length };
         throw gateError;
       }
       result.mutated = true;
@@ -5155,6 +5430,9 @@ async function __executeAction(action, precheck) {
         engine: 'native',
         layout: layoutResult ? { success: layoutResult.success, totalComponentsCount: layoutResult.totalComponentsCount, successComponentsCount: layoutResult.successComponentsCount, failedComponents: layoutResult.failedComponents, duration: layoutResult.duration } : null,
         route: routeResult ? { success: routeResult.success, totalNetsCount: routeResult.totalNetsCount, successNetsCount: routeResult.successNetsCount, failedNets: routeResult.failedNets, duration: routeResult.duration } : null,
+        rerouteScope: p.reroute === false ? 'none' : 'full',
+        affectedNets: null,
+        localReroute: null,
         preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null,
         gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null,
         acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null,
@@ -5202,9 +5480,31 @@ async function __executeAction(action, precheck) {
       let drc = null;
       let rerouteQuality = null;
       let preRouteViaRestore = null;
+      let localPlan = { eligible: false, reason: 'reroute-disabled', nets: [] };
+      let localCleared = false;
+      let localReroute = null;
+      let rerouteScope = p.reroute === false ? 'none' : 'full';
       const copperBaseline = await __captureCopperBaseline();
       try {
-        try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+        // 2027-01-02：局部重布优先——计划移动器件的焊盘所属网络若未覆盖整板（<=60% 走线且无锁定），
+        // 只清受影响网络、保留其余网络铜箔，降低整板重布副作用与耗时；否则仍整板清线。
+        if (p.reroute !== false) {
+          localPlan = await __collectMovedNetPlan(copperBaseline, resolved.map((item) => item.id));
+          if (localPlan.eligible === true) {
+            const deleted = await __deleteAffectedCopper(localPlan.nets);
+            if (deleted.errors.length) {
+              localPlan.eligible = false;
+              localPlan.reason = 'delete-error';
+            } else {
+              localCleared = true;
+              localPlan.deletedLines = deleted.deletedLines;
+              localPlan.deletedVias = deleted.deletedVias;
+            }
+          }
+        }
+        if (!localCleared) {
+          try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+        }
         await __sleep(1200);
         for (const item of resolved) {
           await eda.pcb_PrimitiveComponent.modify(item.id, item.target);
@@ -5217,10 +5517,13 @@ async function __executeAction(action, precheck) {
           // 因此在 autoRouting 之前先恢复基线 GND 过孔，让布线器主动避让；后置门禁仍做幂等复核。
           preRouteViaRestore = await __restoreGndStitchingVias(copperBaseline.vias);
           await __sleep(400);
-          routeResult = await eda.pcb_Document.autoRouting({ cornerStyle: 0, optimization: 1 });
-          await __sleep(4000);
-          // 2027-01-01：重布后复核基线 GND 缝合/散热过孔齐全，并约束输出不新增锐角拐角。
-          rerouteQuality = await __enforceRerouteQualityGate(copperBaseline, p.acuteAllowance);
+          // 2027-01-02：局部重布优先（仅受影响网络），不干净时自动回退整板清线重布；随后复核 GND 过孔与锐角门禁。
+          const rerouteRun = await __runMovedReroute(copperBaseline, localCleared ? localPlan : { eligible: false }, p.acuteAllowance, 4000);
+          if (rerouteRun.routeError) throw new Error('布局计划自动布线失败: ' + rerouteRun.routeError);
+          routeResult = rerouteRun.route;
+          rerouteQuality = rerouteRun.rerouteQuality;
+          localReroute = rerouteRun.localReroute;
+          rerouteScope = rerouteRun.scope;
           if (!rerouteQuality.guard.ok) {
             throw new Error('布局计划重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘并恢复基线布线');
           }
@@ -5246,6 +5549,25 @@ async function __executeAction(action, precheck) {
           await __sleep(400);
         }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        const localDrcFailed = p.drcGate !== false && rerouteScope === 'local'
+          && drc && (__text(drc.state) === 'failed' || (__finite(drc.totalCount) || 0) > (__finite(p.maxDrcViolations) || 0));
+        if (localDrcFailed) {
+          // 2027-01-02：局部重布后 DRC 不干净 → 自动回退整板清线重布再验一次。
+          rerouteScope = 'local-fallback-full';
+          if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) }; }
+          const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 4000);
+          if (fallback.routeError) throw new Error('布局计划回退整板自动布线失败: ' + fallback.routeError);
+          routeResult = fallback.route;
+          rerouteQuality = fallback.rerouteQuality;
+          if (!rerouteQuality.guard.ok) {
+            throw new Error('布局计划重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘并恢复基线布线');
+          }
+          pourRebuild = await __rebuildPcbPours();
+          if (pourRebuild && pourRebuild.pourCount > 0 && !pourRebuild.ok) {
+            throw new Error('布局计划执行后重建铺铜失败: ' + pourRebuild.errors.join('；'));
+          }
+          drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+        }
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
         const drcFailed = drc && __text(drc.state) === 'failed';
         if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
@@ -5275,6 +5597,9 @@ async function __executeAction(action, precheck) {
           groupCommit: groupId ? (groupCommitted ? 'committed' : 'failed') : 'unavailable',
           groupError,
           route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
+          rerouteScope,
+          affectedNets: localPlan.eligible === true ? localPlan.nets.slice() : null,
+          localReroute: localReroute ? __clean(localReroute, 0) : null,
           gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null,
           acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null,
           copperRestore: rb.copperRestore ? __clean(rb.copperRestore, 0) : null,
@@ -5306,6 +5631,9 @@ async function __executeAction(action, precheck) {
       result.returnValue = {
         moveCount: resolved.length,
         route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
+        rerouteScope,
+        affectedNets: localPlan.eligible === true ? localPlan.nets.slice() : null,
+        localReroute: localReroute ? __clean(localReroute, 0) : null,
         preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null,
         gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null,
         acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null,
