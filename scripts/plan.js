@@ -5436,6 +5436,7 @@ function buildRoutingBeautifyActions(context) {
           : `同一计划包含会清线重布的器件移动/布局动作（pcb.move_component / apply_layout_plan / auto_relayout），本轮先执行重布线；已识别的 ${result.candidates.length} 处布线精简候选不基于旧线 ID 执行，留待下一轮基于新快照重跑 modify 自动续做。`,
         evidence: {
           kind: 'routing-beautify-deferred-reroute',
+          deferredCount: result.candidates.length,
           summary: result.summary,
           candidates: result.candidates.slice(0, 20).map(routingCandidateBrief)
         }

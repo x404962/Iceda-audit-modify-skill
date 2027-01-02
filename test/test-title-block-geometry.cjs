@@ -2268,7 +2268,7 @@ test('模型兼容：nextSteps 覆盖失败、标题栏候选选择、丝印续�
     maxRoutingRewrites: 5,
     maxLayoutSuggestions: 12,
     maxLayoutMoves: 3,
-    maxLayoutDisplacementMil: 200,
+    maxLayoutDisplacementMil: 150,
     applyResult: { actions: [] },
     plan: {
       skipped: [
@@ -2298,11 +2298,37 @@ test('模型兼容：nextSteps 覆盖失败、标题栏候选选择、丝印续�
   assert.ok(/--pcb-board-fit auto/.test(loopById['continue-board-fit'].command), '续做命令必须保留显式 board-fit auto 授权');
   assert.ok(/--routing-rewrites-per-run 5/.test(loopById['continue-routing-optimize'].command), '续做命令必须保留显式每轮上限');
   assert.ok(/--layout-moves-max 3/.test(loopById['continue-layout-optimization'].command), '续做命令必须保留显式布局移动上限');
+  assert.ok(/--layout-max-displacement-mil 150/.test(loopById['continue-layout-optimization'].command), '续做命令必须保留显式布局位移上限');
   assert.ok(!/--layout-suggestions-max/.test(loopById['continue-layout-optimization'].command), '默认上限无需写入重跑命令');
+  const loopIds = ['continue-routing-optimize', 'continue-layout-optimization', 'continue-designator-align', 'continue-board-fit'];
   const rolledLoop = runLib.computeNextSteps(Object.assign({}, closedLoopState, {
     applyResult: { actions: [{ rolledBack: true }] }
   }));
-  assert.ok(!rolledLoop.some((s) => ['continue-routing-optimize', 'continue-layout-optimization', 'continue-designator-align', 'continue-board-fit'].includes(s.id)), '上一轮发生回滚时不得自动重跑同一批动作');
+  assert.ok(!rolledLoop.some((s) => loopIds.includes(s.id)), '上一轮发生回滚时不得自动重跑同一批动作');
+  for (const failedAction of [
+    { isolatedFailure: true }, { skipped: true }, { ok: false }, { status: 'failed' },
+    { readbackValid: false }, { failureStage: 'execute' }, { error: 'apply failed' }
+  ]) {
+    const unsafeLoop = runLib.computeNextSteps(Object.assign({}, closedLoopState, {
+      applyResult: { actions: [failedAction] }
+    }));
+    assert.ok(!unsafeLoop.some((s) => loopIds.includes(s.id)), '上一轮存在失败动作时必须停止自动续做: ' + JSON.stringify(failedAction));
+  }
+  // 2027-01-02 修复：严格同轮清线重布会产出 routing-beautify-deferred-reroute（无 deferredCount 字段时按 candidates 计数）
+  const rerouteLoopState = Object.assign({}, closedLoopState, {
+    plan: {
+      skipped: [{
+        target: 'pcb.beautify_routing',
+        evidence: { kind: 'routing-beautify-deferred-reroute', candidates: [{ net: 'N1' }, { net: 'GND' }, { net: 'VCC' }] }
+      }],
+      routingBeautify: { mode: 'auto', summary: { candidateCount: 3 } },
+      copperPourAdvice: { mode: 'advise', ready: false }
+    }
+  });
+  const rerouteLoop = runLib.computeNextSteps(rerouteLoopState);
+  const rerouteStep = rerouteLoop.find((s) => s.id === 'continue-routing-optimize');
+  assert.ok(rerouteStep && rerouteStep.kind === 'rerun' && rerouteStep.deferredCount === 3, '布局/板框同轮顺延的走线候选必须产出自动续做步骤');
+  assert.ok(/--pcb-routing-optimize auto/.test(rerouteStep.command), '顺延续做命令必须保留显式 routing auto 授权');
 
   const inspectState = Object.assign({}, base, {
     mode: 'inspect',
@@ -2424,6 +2450,30 @@ test('布线整洁度：微倒角绕行链被识别并可重写为更短、更�
   assert.ok(Math.abs(cand.createLines[0].startX - 0) < 1e-6 && Math.abs(cand.createLines[cand.createLines.length - 1].endX - 303.5) < 1e-6, '保留两端锚点坐标');
   const corridor = cand.createLines.some((seg) => Math.abs(seg.startY - 153.5) < 0.01 && Math.abs(seg.endY - 153.5) < 0.01);
   assert.ok(corridor, '应沿原走廊 y=153.5 做 45° 梯形斜切而不是穿过异网焊盘');
+  // 2027-01-02 闭环修复：布局/板框同轮清线重布会把可精简候选顺延为 routing-beautify-deferred-reroute，
+  // 必须记录 deferredCount 并产出自动续做 rerun 步骤。
+  const planLib = require('../scripts/plan.js');
+  const runLib = require('../scripts/run.js');
+  const routed = planLib.buildRoutingBeautifyActions({ pcb, routingOptimizeMode: 'auto', suppressedByReroute: true });
+  assert.strictEqual(routed.actions.length, 0, '同轮重布时不得基于旧线 ID 生成走线精简动作');
+  const routedSkip = routed.skipped.find((s) => s.evidence && s.evidence.kind === 'routing-beautify-deferred-reroute');
+  assert.ok(routedSkip && routedSkip.evidence.deferredCount >= 1 && routedSkip.evidence.deferredCount >= routedSkip.evidence.candidates.length, '走线顺延证据必须记录 deferredCount 且不小于截断后的候选列表长度');
+  const routedLoopState = {
+    mode: 'modify',
+    projectInfo: { projectIndex: 'C:/tmp/layout-loop.eprj3' },
+    routingOptimizeMode: 'auto',
+    layoutOptimizeMode: 'auto',
+    designatorAlignMode: 'auto',
+    boardFitMode: 'advise',
+    copperPourMode: 'advise',
+    applyResult: { actions: [{ type: 'pcb.apply_layout_plan', rolledBack: false, readbackValid: true, failureStage: null, error: null }] },
+    failures: [],
+    plan: { skipped: routed.skipped, routingBeautify: routed.routingBeautify, copperPourAdvice: { mode: 'advise', ready: false } }
+  };
+  const routedLoopSteps = runLib.computeNextSteps(routedLoopState);
+  const routedContinue = routedLoopSteps.find((s) => s.id === 'continue-routing-optimize');
+  assert.ok(routedContinue && routedContinue.kind === 'rerun' && routedContinue.deferredCount === routedSkip.evidence.deferredCount, '布局同轮顺延的真实走线候选必须自动续做');
+  assert.ok(/--pcb-routing-optimize auto/.test(routedContinue.command), '真实顺延续做命令必须保留显式 routing auto 授权');
 });
 
 test('布线精简：pcb.beautify_routing 合法动作通过 validatePlan，非法 45°/变长/改锚点/锁定线被拒绝', () => {

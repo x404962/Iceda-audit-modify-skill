@@ -2377,18 +2377,33 @@ function computeNextSteps(state) {
   // 2b) 已显式授权的自动迭代续做：仅当上一轮 apply 无失败/回滚时自动续做下一批，
   // 避免重复执行同一回滚动作形成死循环；未授权开关仍保持 explicit-authorization 步骤等待用户。
   const applyActions = state.applyResult && Array.isArray(state.applyResult.actions) ? state.applyResult.actions : [];
-  const applyRerunSafe = !applyActions.some((item) => item && (item.rolledBack === true || item.ok === false || item.status === 'failed'));
+  const applyActionFailed = (item) => Boolean(item && (
+    item.rolledBack === true
+    || item.isolatedFailure === true
+    || item.skipped === true
+    || item.ok === false
+    || item.status === 'failed'
+    || item.readbackValid === false
+    || item.failureStage !== undefined && item.failureStage !== null
+    || item.error !== undefined && item.error !== null
+  ));
+  const applyRerunSafe = !applyActions.some(applyActionFailed);
   if (applyRerunSafe && (state.mode === 'modify' || state.mode === 'apply')) {
-    const deferredRouting = skipped.find((item) => item && item.evidence && item.evidence.kind === 'routing-beautify-deferred');
+    const deferredRouting = skipped.find((item) => item && item.evidence
+      && (item.evidence.kind === 'routing-beautify-deferred' || item.evidence.kind === 'routing-beautify-deferred-reroute'));
     if (state.routingOptimizeMode === 'auto' && deferredRouting) {
+      const routingDeferredCount = Number(deferredRouting.evidence.deferredCount)
+        || (Array.isArray(deferredRouting.evidence.candidates) ? deferredRouting.evidence.candidates.length : 0);
       steps.push({
         id: 'continue-routing-optimize',
         kind: 'rerun',
         requiresUserAuthorization: false,
         requiresModelDecision: false,
-        deferredCount: Number(deferredRouting.evidence.deferredCount) || 0,
+        deferredCount: routingDeferredCount,
         command: buildRerunCommand(state, { mode: 'modify' }),
-        instruction: 'Routing beautify auto left deferred safe candidates. Rerun the same modify command to process the next batch against a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
+        instruction: deferredRouting.evidence.kind === 'routing-beautify-deferred-reroute'
+          ? 'Routing beautify auto was deferred because this round applied geometry/layout changes. Rerun the same modify command on a fresh snapshot to process the deferred candidates; repeat until no deferred candidates remain. Stop on any failure or rollback and report the evidence.'
+          : 'Routing beautify auto left deferred safe candidates. Rerun the same modify command to process the next batch against a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
       });
     }
     const deferredLayout = skipped.find((item) => item && item.evidence && item.evidence.kind === 'pcb-layout-deferred');
