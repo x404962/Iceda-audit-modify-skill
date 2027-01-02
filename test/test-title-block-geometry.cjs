@@ -2259,6 +2259,51 @@ test('模型兼容：nextSteps 覆盖失败、标题栏候选选择、丝印续�
   assert.ok(/--pcb-routing-optimize auto/.test(byId['routing-optimize-enable'].command));
   assert.ok(/--pcb-layout-optimize/.test(byId['layout-optimize-enable'].command));
 
+  // 2027-01-02（自动化闭环微调）：已授权的自动迭代在无回滚时自动续做下一批，并保留显式每轮上限
+  const closedLoopState = Object.assign({}, base, {
+    routingOptimizeMode: 'auto',
+    layoutOptimizeMode: 'auto',
+    designatorAlignMode: 'auto',
+    boardFitMode: 'auto',
+    maxRoutingRewrites: 5,
+    maxLayoutSuggestions: 12,
+    maxLayoutMoves: 3,
+    maxLayoutDisplacementMil: 200,
+    applyResult: { actions: [] },
+    plan: {
+      skipped: [
+        { target: 'pcb.beautify_routing', evidence: { kind: 'routing-beautify-deferred', deferredCount: 4 } },
+        { target: 'pcb.apply_layout_plan', evidence: { kind: 'pcb-layout-deferred', deferredCount: 2 } },
+        { target: 'pcb.modify_attribute', evidence: { remainingCount: 3 } },
+        { target: 'pcb.modify_board_outline', evidence: { kind: 'board-fit-deferred-geometry' } }
+      ],
+      routingBeautify: { mode: 'auto', summary: { candidateCount: 0 } },
+      pcbLayoutAdvice: { mode: 'auto', suggestionCount: 5, deferredCount: 2 },
+      copperPourAdvice: { mode: 'advise', ready: false }
+    }
+  });
+  const loopSteps = runLib.computeNextSteps(closedLoopState);
+  const loopById = Object.fromEntries(loopSteps.map((s) => [s.id, s]));
+  for (const [id, count] of [['continue-routing-optimize', 4], ['continue-layout-optimization', 2], ['continue-designator-align', 3]]) {
+    assert.ok(loopById[id], '缺少自动续做步骤 ' + id);
+    assert.strictEqual(loopById[id].kind, 'rerun');
+    assert.strictEqual(loopById[id].requiresUserAuthorization, false);
+    assert.strictEqual(loopById[id].requiresModelDecision, false);
+    assert.strictEqual(loopById[id].deferredCount, count);
+    assert.ok(/--mode modify/.test(loopById[id].command));
+  }
+  assert.ok(loopById['continue-board-fit'] && loopById['continue-board-fit'].kind === 'rerun', '延迟板框适配应输出自动续做步骤');
+  assert.ok(/--pcb-routing-optimize auto/.test(loopById['continue-routing-optimize'].command), '续做命令必须保留显式 routing auto 授权');
+  assert.ok(/--pcb-layout-optimize auto/.test(loopById['continue-layout-optimization'].command), '续做命令必须保留显式 layout auto 授权');
+  assert.ok(/--pcb-board-fit auto/.test(loopById['continue-board-fit'].command), '续做命令必须保留显式 board-fit auto 授权');
+  assert.ok(/--routing-rewrites-per-run 5/.test(loopById['continue-routing-optimize'].command), '续做命令必须保留显式每轮上限');
+  assert.ok(/--layout-moves-max 3/.test(loopById['continue-layout-optimization'].command), '续做命令必须保留显式布局移动上限');
+  assert.ok(!/--layout-suggestions-max/.test(loopById['continue-layout-optimization'].command), '默认上限无需写入重跑命令');
+  const rolledLoop = runLib.computeNextSteps(Object.assign({}, closedLoopState, {
+    applyResult: { actions: [{ rolledBack: true }] }
+  }));
+  assert.ok(!rolledLoop.some((s) => ['continue-routing-optimize', 'continue-layout-optimization', 'continue-designator-align', 'continue-board-fit'].includes(s.id)), '上一轮发生回滚时不得自动重跑同一批动作');
+
   const inspectState = Object.assign({}, base, {
     mode: 'inspect',
     beforeAudit: { summary: { statusCounts: { error: 1, warning: 3 } } }
@@ -3917,6 +3962,8 @@ test('第四轮 F4：旋转建议共享 --layout-suggestions-max 预算，auto �
   assert.ok(autoMoves2.action && autoMoves2.action.params.moves.length === 2, 'auto maxMoves=2 应选 2 个动作');
   assert.ok(autoMoves2.action.params.moves.some((m) => m.designator === 'R1' && m.rotation === 180)
     && autoMoves2.action.params.moves.some((m) => m.designator === 'U1'), '旋转数量≥moves 上限时 auto 仍必须含干扰平移 U1: ' + JSON.stringify(autoMoves2.action.params.moves));
+  assert.ok(autoMoves2.skipped && autoMoves2.skipped.some((s) => s.evidence && s.evidence.kind === 'pcb-layout-deferred' && s.evidence.deferredCount === 1), 'auto 受 moves 上限截断时必须记录下一轮自动续做条目: ' + JSON.stringify(autoMoves2.skipped));
+  assert.ok(autoMoves2.layoutAdvice && autoMoves2.layoutAdvice.deferredCount === 1, 'layoutAdvice.deferredCount 应反映未发放可自动执行候选数');
   const onMoves1 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'on', maxLayoutMoves: 1, maxLayoutSuggestions: 12 });
   assert.ok(onMoves1.action && onMoves1.action.params.moves.length === 1, 'on maxMoves=1 应只选 1 个动作');
   assert.strictEqual(onMoves1.action.params.moves[0].designator, 'U1', 'on 也必须为干扰平移保留名额: ' + JSON.stringify(onMoves1.action.params.moves));

@@ -94,7 +94,7 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | `SKILL.md` | 支持 Agent Skills 的客户端（TRAE、Claude Code、opencode 等） | 将本目录放入对应 skills 目录；frontmatter 符合 Agent Skills 规范 |
 | `AGENTS.md` | 读取仓库/项目说明的 Agent（Codex CLI、Cursor、Gemini CLI、opencode、自研 Agent 等） | 直接读取仓库根目录 `AGENTS.md`（最小硬约束 + 续做流程） |
 | `node scripts/run.js --capabilities` | 任意模型/Agent（含非中文、上下文受限模型） | 离线输出英文键 + 中英双语说明的 JSON 能力清单，作为参数与决策点的唯一事实来源 |
-| `result.json#nextSteps` | 任意模型/Agent | 每次运行返回的机器可读后续步骤数组（`[]` 表示结束）；按 `kind`/`command`/`instruction` 执行，`requiresUserAuthorization=true` 时必须先获用户明确授权 |
+| `result.json#nextSteps` | 任意模型/Agent | 每次运行返回的机器可读后续步骤数组（`[]` 表示结束）；按 `kind`/`command`/`instruction` 执行，`requiresUserAuthorization=true` 时必须先获用户明确授权；`kind:"rerun"` 续做步骤（丝印/已授权走线·布局·位号·板框）可直接循环执行，重跑命令保留显式授权与每轮上限，上一轮 `rolledBack=true` 时不自动重跑 |
 
 模型仅在有限决策点做判断（标题栏候选约定选择、密集布局残余处置或布局计划生成、BOM 搭配复核），证据均为结构化 JSON，脚本侧对模型选择做结构硬校验；已校准标题栏无需模型判断。授权边界与多轮闭环伪代码见 [Agent 协议](references/agent-protocol.md)。
 

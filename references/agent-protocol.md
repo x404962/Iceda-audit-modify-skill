@@ -122,6 +122,8 @@ summarize(report.md, result)                        # never claim success withou
 
 Guardrails for loops: honor `--silk-moves-per-run`/`--routing-rewrites-per-run`/`--layout-moves-max` limits; never flip advise-only flags without authorization; re-read the report after every round.
 
+Automation-closed-loop notes: `kind:"rerun"` steps (including `continue-silk-iteration`, `continue-routing-optimize`, `continue-layout-optimization`, `continue-designator-align`, `continue-board-fit`) are safe to execute automatically without extra user confirmation; their commands already preserve explicit authorizations and per-run caps. Stop the loop and report evidence when `nextSteps` is empty, a failure occurs, or the previous apply reported `rolledBack=true` (the script suppresses auto-continuation reruns in that case). Only `requiresUserAuthorization=true` or `requiresModelDecision=true` steps pause for caller/user judgment; keep the final summary concise (key changes, gates/readback, residuals, next command).
+
 ---
 
 ## 6. Authorization matrix

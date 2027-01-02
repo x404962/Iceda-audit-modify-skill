@@ -48,6 +48,13 @@ metadata:
 
 完整流程统一通过 `scripts/run.js` 执行，不要跳过脚本手工拼接修改步骤。
 
+### 自动化闭环处理（默认约定）
+
+- **一次命令完成安全闭环**：默认 `modify` 单次调用即完成“备份→快照/审计→计划→前置复核→执行→保存→强制新会话回读→报告”，无需逐步询问或手工拼接阶段。
+- **自动消费 `nextSteps`**：`result.json.nextSteps` 中 `kind:"rerun"`（丝印续做、已授权走线/布局/位号/板框续做）直接执行 `step.command`，循环直到 `nextSteps=[]`；重跑命令复用固定产物路径与显式授权/每轮上限参数；上一轮出现失败或回滚（`rolledBack=true`）时停止自动重跑并报告证据。
+- **只在必要时停顿**：仅 `requiresUserAuthorization=true`（显式授权开关）或 `requiresModelDecision=true`（标题栏候选、密集布局、BOM 复核等有限决策）需要调用方判断；其余安全动作自动完成。
+- **简洁汇报**：闭环结束后只汇报关键结论（审计变化、已落盘动作、门禁/回读结果、残余与下一步命令入口），不粘贴整份报告大段原文。
+
 ```powershell
 node scripts/run.js <工程.eprj3> --mode inspect
 node scripts/run.js <工程.eprj3> --mode preflight

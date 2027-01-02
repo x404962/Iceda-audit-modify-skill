@@ -2254,6 +2254,11 @@ function buildRerunCommand(state, options) {
   }
   if (state.routingOptimizeMode === 'auto') parts.push('--pcb-routing-optimize', 'auto');
   if (state.layoutOptimizeMode === 'auto' || state.layoutOptimizeMode === 'on') parts.push('--pcb-layout-optimize', state.layoutOptimizeMode);
+  // 2027-01-02（自动化闭环微调）：保留显式传入的每轮迭代上限，避免 nextSteps 重跑退回过大的默认预算。
+  if (Number.isFinite(Number(state.maxRoutingRewrites)) && Number(state.maxRoutingRewrites) !== 12) parts.push('--routing-rewrites-per-run', String(state.maxRoutingRewrites));
+  if (Number.isFinite(Number(state.maxLayoutSuggestions)) && Number(state.maxLayoutSuggestions) !== 12) parts.push('--layout-suggestions-max', String(state.maxLayoutSuggestions));
+  if (Number.isFinite(Number(state.maxLayoutMoves)) && Number(state.maxLayoutMoves) !== 8) parts.push('--layout-moves-max', String(state.maxLayoutMoves));
+  if (Number.isFinite(Number(state.maxLayoutDisplacementMil)) && Number(state.maxLayoutDisplacementMil) !== 200) parts.push('--layout-max-displacement-mil', String(state.maxLayoutDisplacementMil));
   if (state.designatorAlignMode && state.designatorAlignMode !== 'auto') parts.push('--designator-align', state.designatorAlignMode);
   if (state.boardFitMode === 'auto') {
     parts.push('--pcb-board-fit', 'auto');
@@ -2367,6 +2372,61 @@ function computeNextSteps(state) {
       ],
       instruction: 'A collision group cannot be separated within the safe offset limit. Use the structured evidence and obtain explicit user authorization before applying any dense-layout option.'
     });
+  }
+
+  // 2b) 已显式授权的自动迭代续做：仅当上一轮 apply 无失败/回滚时自动续做下一批，
+  // 避免重复执行同一回滚动作形成死循环；未授权开关仍保持 explicit-authorization 步骤等待用户。
+  const applyActions = state.applyResult && Array.isArray(state.applyResult.actions) ? state.applyResult.actions : [];
+  const applyRerunSafe = !applyActions.some((item) => item && (item.rolledBack === true || item.ok === false || item.status === 'failed'));
+  if (applyRerunSafe && (state.mode === 'modify' || state.mode === 'apply')) {
+    const deferredRouting = skipped.find((item) => item && item.evidence && item.evidence.kind === 'routing-beautify-deferred');
+    if (state.routingOptimizeMode === 'auto' && deferredRouting) {
+      steps.push({
+        id: 'continue-routing-optimize',
+        kind: 'rerun',
+        requiresUserAuthorization: false,
+        requiresModelDecision: false,
+        deferredCount: Number(deferredRouting.evidence.deferredCount) || 0,
+        command: buildRerunCommand(state, { mode: 'modify' }),
+        instruction: 'Routing beautify auto left deferred safe candidates. Rerun the same modify command to process the next batch against a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
+      });
+    }
+    const deferredLayout = skipped.find((item) => item && item.evidence && item.evidence.kind === 'pcb-layout-deferred');
+    if ((state.layoutOptimizeMode === 'auto' || state.layoutOptimizeMode === 'on') && deferredLayout) {
+      steps.push({
+        id: 'continue-layout-optimization',
+        kind: 'rerun',
+        requiresUserAuthorization: false,
+        requiresModelDecision: false,
+        deferredCount: Number(deferredLayout.evidence.deferredCount) || 0,
+        command: buildRerunCommand(state, { mode: 'modify' }),
+        instruction: 'Authorized layout optimization left deferred candidates due to the per-run move cap. Rerun the same modify command on a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
+      });
+    }
+    const deferredDesignator = skipped.find((item) => item && item.target === 'pcb.modify_attribute'
+      && item.evidence && Number(item.evidence.remainingCount) > 0);
+    if (state.designatorAlignMode === 'auto' && deferredDesignator) {
+      steps.push({
+        id: 'continue-designator-align',
+        kind: 'rerun',
+        requiresUserAuthorization: false,
+        requiresModelDecision: false,
+        deferredCount: Number(deferredDesignator.evidence.remainingCount) || 0,
+        command: buildRerunCommand(state, { mode: 'modify' }),
+        instruction: 'Default auto designator alignment hit the per-run automatic move cap. Rerun the same modify command on a fresh snapshot; repeat until no deferred designators remain. Stop on any failure or rollback.'
+      });
+    }
+    const deferredBoardFit = skipped.find((item) => item && item.evidence && item.evidence.kind === 'board-fit-deferred-geometry');
+    if (state.boardFitMode === 'auto' && deferredBoardFit) {
+      steps.push({
+        id: 'continue-board-fit',
+        kind: 'rerun',
+        requiresUserAuthorization: false,
+        requiresModelDecision: false,
+        command: buildRerunCommand(state, { mode: 'modify' }),
+        instruction: 'Authorized board-fit was deferred because another geometry action ran in this round. Rerun the same modify command on a fresh snapshot to evaluate/apply board-fit; stop on any failure or rollback.'
+      });
+    }
   }
 
   // 3) 建议式开关（默认 advise，仅用户显式授权后执行）。

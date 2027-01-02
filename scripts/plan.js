@@ -5616,6 +5616,21 @@ function buildPcbLayoutOptimize(context) {
       ? `平移 ${translationSelected.length} 个器件（预估缩短相关网络连线 ${translationSelected.reduce((sum, s) => sum + s.hpwlImprovementMil, 0).toFixed(1)} mil）`
       : '';
     const changeText = [rotationText, translationText].filter(Boolean).join('；');
+    // 2027-01-02（自动化闭环微调）：本轮只发放 maxMoves 个动作时记录剩余可自动执行候选，
+    // nextSteps 据此生成同参数 rerun 步骤，由调用方基于新快照自动续做直到 deferredCount=0。
+    const deferredCount = Math.max(0, pool.length - selected.length);
+    advice.deferredCount = deferredCount;
+    const layoutSkipped = deferredCount > 0 ? [{
+      target: 'pcb.apply_layout_plan',
+      reason: `路由感知布局本轮按名额上限发放 ${selected.length} 个动作，另有 ${deferredCount} 个可自动执行候选留待下一轮：基于新快照重跑 modify 即自动续做。`,
+      evidence: {
+        kind: 'pcb-layout-deferred',
+        deferredCount,
+        selectedCount: selected.length,
+        poolCount: pool.length,
+        totalSuggestionCount: advice.suggestionCount
+      }
+    }] : [];
     return {
       action: {
         type: 'pcb.apply_layout_plan',
@@ -5642,7 +5657,7 @@ function buildPcbLayoutOptimize(context) {
         sourceRuleIds: ['pcb_routing_clean', 'pcb_placement_rational'],
         expectedChange: `${changeText}并仅重布受影响网络（其余网络保留基线铜箔，必要时自动回退整板重布线），DRC 必须为 0；失败自动恢复全部基线位置/旋转与干净布线。`
       },
-      skipped: [],
+      skipped: layoutSkipped,
       layoutAdvice: advice
     };
   }
