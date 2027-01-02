@@ -60,7 +60,7 @@ const RUN_FLAG_SPECS = [
   { name: 'bom-quote-alt', kind: 'enum', values: ['on', 'off', 'true', 'false', '1', '0', 'yes', 'no'], default: 'on', env: ['JLC_BOM_QUOTE_ALT'], description: '是否检索等效替代料（off/false/0/no 关闭，on/true/1/yes 开启）/ Enable equivalent alternative search.' },
   { name: 'pcb-routing-optimize', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_ROUTING_OPTIMIZE'], description: '走线 45°/90° 最短精简策略；auto 需用户显式授权 / Routing beautify policy; auto requires explicit user authorization.' },
   { name: 'routing-rewrites-per-run', kind: 'number', min: 0, max: 40, default: 12, env: ['JLC_ROUTING_REWRITES_PER_RUN'], description: '每轮走线精简上限 / Max routing rewrites per run.' },
-  { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局与元器件 180° 旋转精简策略（auto 应用旋转精简与异网穿越干扰平移；on 在全量建议池内按同规则选满每轮名额）；auto/on 需用户显式授权 / Routing-aware layout with 180-degree rotation simplification; auto/on require explicit user authorization.' },
+  { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局与元器件 180° 旋转精简策略（auto 应用旋转精简与异网穿越干扰平移；on 在全量建议池内按同规则选满每轮名额，并按局部重布份额≤60%受影响走线分批、旋转精简独立成批优先落盘，其余候选顺延下一轮）；auto/on 需用户显式授权 / Routing-aware layout with 180-degree rotation simplification; auto/on require explicit user authorization. Batches keep affected copper lines within the local-reroute share (<=60%) and apply rotation-only moves first; remaining candidates are deferred to the next round.' },
   { name: 'layout-suggestions-max', kind: 'number', min: 1, max: 40, default: 12, env: null, description: '布局建议上限 / Max layout suggestions.' },
   { name: 'layout-moves-max', kind: 'number', min: 1, max: 30, default: 8, env: null, description: '每轮布局移动上限 / Max layout moves per run.' },
   { name: 'layout-max-displacement-mil', kind: 'number', min: 10, max: 1000, default: 200, env: null, description: '单器件最大平移（mil）/ Max per-component displacement in mil.' },
@@ -2414,8 +2414,9 @@ function computeNextSteps(state) {
         requiresUserAuthorization: false,
         requiresModelDecision: false,
         deferredCount: Number(deferredLayout.evidence.deferredCount) || 0,
+        deferredReason: deferredLayout.evidence.deferredReason || 'move-cap',
         command: buildRerunCommand(state, { mode: 'modify' }),
-        instruction: 'Authorized layout optimization left deferred candidates due to the per-run move cap. Rerun the same modify command on a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
+        instruction: 'Authorized layout optimization left deferred candidates (per-run move cap, rotation-first staging, or local-reroute affected-line share budget >60%). Rerun the same modify command on a fresh snapshot; repeat until deferredCount is 0. Stop on any failure or rollback and report the evidence.'
       });
     }
     const deferredDesignator = skipped.find((item) => item && item.target === 'pcb.modify_attribute'

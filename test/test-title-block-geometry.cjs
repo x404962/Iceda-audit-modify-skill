@@ -3177,7 +3177,9 @@ test('元器件旋转精简：2 引脚对称非铺铜器件 180° 换向进入�
   assert.deepStrictEqual(planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-rotation-test' }, actions: [built.action] }, snapshot), [], '旋转布局动作应通过 validatePlan');
   const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
   assert.ok(planSrc.includes("item.kind === 'rotation'") && planSrc.includes('rotationSelected'), 'plan.js 的 auto 池必须纳入 rotation 并在理由/变化证据中区分旋转与平移');
+  assert.ok(planSrc.includes('PCB_LAYOUT_LOCAL_REROUTE_MAX_LINE_SHARE = 0.6') && planSrc.includes('layoutCopperBudgetModel') && planSrc.includes('rotation-first-staging') && planSrc.includes('local-reroute-share-budget'), 'plan.js 必须按局部重布份额分批并让旋转精简独立成批优先落盘: 防止 on 全量批次被整板重布连带回滚');
   const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(applySrc.includes('__LOCAL_REROUTE_MAX_LINE_SHARE = 0.6'), '规划侧局部重布份额必须与执行端 __LOCAL_REROUTE_MAX_LINE_SHARE=0.6 同口径');
   assert.ok(applySrc.includes('__restoreRotatedDesignators') && applySrc.includes('designatorNormalize'), 'apply-plan.js 必须在旋转后按基线恢复位号朝向/位置并留证，回滚路径同步恢复');
   const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
   assert.ok(runSrc.includes('component-rotation') && runSrc.includes('designator-orientation') && runSrc.includes('rollback.componentPositions'), 'run.js 强制新会话回读必须核对器件坐标/旋转、位号朝向恢复与回滚坐标');
@@ -4373,8 +4375,32 @@ test('第五轮 O1/O2/O4：E2E3 快照离线回放（12=3+9、auto R1/R4/C10+R13
   const names = auto.action ? auto.action.params.moves.map((m) => m.designator) : [];
   assert.deepStrictEqual(names.slice(0, 4), ['R1', 'R4', 'C10', 'R13'], 'auto 默认应选 R1/R4/C10(180°)+R13: ' + JSON.stringify(names));
   assert.ok(auto.action.params.moves.slice(0, 3).every((m) => m.rotation === 180), '前 3 步应为 180° 旋转');
+  // 2027-01-02：on 全量批次若把 3 旋转 + 5 平移捆为一批（215/267=80.5% 走线 >60%）会被迫整板重布并因锐角门禁整体回滚；
+  // 规划侧改为旋转精简独立成批优先落盘，平移按局部重布份额分批/顺延下一轮。
   const on = planLib.buildPcbLayoutOptimize({ pcb: snapshot.pcb, layoutOptimizeMode: 'on', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200 });
-  assert.strictEqual(on.action && on.action.params.moves.length, 8, 'on 默认动作数应为 8');
+  assert.ok(on.action && on.action.params.moves.length === 3, 'on 首轮应仅落盘旋转精简批次（3 个），避免与平移同批触发整板重布整批回滚: ' + JSON.stringify(on.action && on.action.params.moves));
+  assert.ok(on.action.params.moves.every((m) => m.rotation === 180), 'on 首轮批次必须全部为 180° 旋转');
+  assert.deepStrictEqual(on.action.params.moves.map((m) => m.designator), ['R1', 'R4', 'C10']);
+  const onBudget = on.action.placement && on.action.placement.localRerouteBudget;
+  assert.ok(onBudget && onBudget.eligible === true && onBudget.affectedLines === 62 && onBudget.maxAffectedLines === 160, '旋转批次必须处于局部重布份额内（62/267 ≤ 160）: ' + JSON.stringify(onBudget));
+  const onDeferred = (on.skipped || []).find((s) => s.evidence && s.evidence.kind === 'pcb-layout-deferred');
+  assert.ok(onDeferred && onDeferred.evidence.deferredReason === 'rotation-first-staging' && onDeferred.evidence.deferredCount === 9, '平移候选应顺延下一轮并记录 rotation-first-staging: ' + JSON.stringify(onDeferred));
+  assert.ok((onDeferred.evidence.stagedOutDesignators || []).includes('U3') && (onDeferred.evidence.stagedOutDesignators || []).includes('R13'), '顺延清单必须包含被拆出的平移候选');
+  // 平移批预算：模拟旋转已落盘后（使用旋转批 E2E 的 after 快照），on 选择平移时应在 ≤60% 份额内贪心组批并顺延超份额候选
+  const afterRotationPath = path.join(E2E_ROOT, 'rotation-auto-e2e3-20270102', 'out', 'after-snapshot.json');
+  if (fs.existsSync(afterRotationPath)) {
+    const afterRot = JSON.parse(fs.readFileSync(afterRotationPath, 'utf8'));
+    const transOnly = planLib.buildPcbLayoutOptimize({ pcb: afterRot.pcb, layoutOptimizeMode: 'on', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200 });
+    if (transOnly.action && transOnly.action.params.moves.length) {
+      const tb = transOnly.action.placement && transOnly.action.placement.localRerouteBudget;
+      assert.ok(tb && tb.affectedLines <= tb.maxAffectedLines, '平移批必须控制在局部重布份额内: ' + JSON.stringify(tb));
+      assert.ok(tb.eligible === true, '平移批应可走局部重布: ' + JSON.stringify(tb));
+      const transDeferred = (transOnly.skipped || []).find((s) => s.evidence && s.evidence.kind === 'pcb-layout-deferred');
+      if (transOnly.layoutAdvice && transOnly.layoutAdvice.suggestionCount > transOnly.action.params.moves.length) {
+        assert.ok(transDeferred && ['local-reroute-share-budget', 'move-cap', 'rotation-first-staging'].includes(transDeferred.evidence.deferredReason), '平移批若裁剪候选必须记录顺延原因: ' + JSON.stringify(transDeferred));
+      }
+    }
+  }
   // 2027-01-02（第五轮 O2 E2E3 离线回放）：R13 仍被接受，且所有被接受平移的随迁位号盒与其他可见位号无 4mil 内重叠
   const r13 = advice.suggestions.find((s) => s.designator === 'R13' && s.kind !== 'rotation');
   assert.ok(r13 && r13.dx === -40 && r13.dy === 5, 'R13 应保持 (-40,+5) 干扰驱动平移: ' + JSON.stringify(r13));

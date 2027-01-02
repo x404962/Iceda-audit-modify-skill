@@ -5524,6 +5524,87 @@ function buildRoutingBeautifyActions(context) {
   return { actions, skipped, routingBeautify: advice };
 }
 
+// 2027-01-02：布局分批规划——与执行端 __LOCAL_REROUTE_MAX_LINE_SHARE=0.6 同口径预判“局部重布优先”是否可用。
+// 根因：--pcb-layout-optimize on 把 3 个旋转 + 5 个平移捆成一个 pcb.apply_layout_plan，受影响网络覆盖 215/267 条走线（80.5%）>60%，
+// 被迫整板 clearRouting+autoRouting，产出 4 个锐角被门禁拒绝并整体回滚，旋转精简随之丢失。
+// 规划侧改为：旋转精简优先独立成批（影响局部、可证明收益）；其余批次按受影响走线份额 ≤60% 贪心组批，超出份额或未入选的候选顺延下一轮（pcb-layout-deferred）。
+const PCB_LAYOUT_LOCAL_REROUTE_MAX_LINE_SHARE = 0.6;
+
+function layoutCopperBudgetModel(pcb) {
+  const lines = Array.isArray(pcb && pcb.lines) ? pcb.lines : [];
+  const vias = Array.isArray(pcb && pcb.vias) ? pcb.vias : [];
+  const totalLines = lines.length;
+  const padOwner = new Map();
+  const componentPins = pcb && pcb.componentPins && typeof pcb.componentPins === 'object' ? pcb.componentPins : {};
+  for (const cid of Object.keys(componentPins)) {
+    const list = Array.isArray(componentPins[cid]) ? componentPins[cid] : [];
+    for (const pin of list) {
+      const pid = common.text(pin && (pin.PrimitiveId !== undefined ? pin.PrimitiveId : pin.primitiveId));
+      if (pid) padOwner.set(pid, common.text(cid));
+    }
+  }
+  const componentIds = (Array.isArray(pcb && pcb.components) ? pcb.components : [])
+    .map((c) => common.text(c && (c.PrimitiveId !== undefined ? c.PrimitiveId : c.primitiveId)))
+    .filter(Boolean);
+  const netsByComponent = new Map();
+  for (const pad of (Array.isArray(pcb && pcb.pads) ? pcb.pads : [])) {
+    const pid = common.text(pad && (pad.PrimitiveId !== undefined ? pad.PrimitiveId : pad.primitiveId));
+    let owner = common.text(pad && (pad.ComponentPrimitiveId !== undefined ? pad.ComponentPrimitiveId : pad.componentPrimitiveId))
+      || padOwner.get(pid)
+      || '';
+    if (!owner && pid) {
+      for (const cid of componentIds) {
+        if (pid.startsWith(cid)) { owner = cid; break; }
+      }
+    }
+    const net = common.text(pad && (pad.Net !== undefined ? pad.Net : pad.net));
+    if (!owner || !net) continue;
+    if (!netsByComponent.has(owner)) netsByComponent.set(owner, new Set());
+    netsByComponent.get(owner).add(net);
+  }
+  const statsFor = (componentIdsInput) => {
+    const nets = new Set();
+    for (const id of (Array.isArray(componentIdsInput) ? componentIdsInput : [])) {
+      const set = netsByComponent.get(id);
+      if (set) for (const net of set) nets.add(net);
+    }
+    let affectedLines = 0;
+    let affectedVias = 0;
+    let locked = 0;
+    for (const line of lines) {
+      const net = common.text(line && (line.Net !== undefined ? line.Net : line.net));
+      if (!net || !nets.has(net)) continue;
+      affectedLines += 1;
+      if (line && (line.PrimitiveLock === true || line.primitiveLock === true)) locked += 1;
+    }
+    for (const via of vias) {
+      const net = common.text(via && (via.Net !== undefined ? via.Net : via.net));
+      if (!net || !nets.has(net)) continue;
+      affectedVias += 1;
+      if (via && (via.PrimitiveLock === true || via.primitiveLock === true)) locked += 1;
+    }
+    const maxAffectedLines = Math.floor(totalLines * PCB_LAYOUT_LOCAL_REROUTE_MAX_LINE_SHARE);
+    const hasCopper = affectedLines > 0;
+    const eligible = hasCopper && locked === 0 && affectedLines < totalLines && affectedLines <= maxAffectedLines;
+    return {
+      nets: [...nets].sort(),
+      affectedLines,
+      affectedVias,
+      locked,
+      totalLines,
+      totalVias: vias.length,
+      maxAffectedLines,
+      hasCopper,
+      eligible,
+      reason: !hasCopper ? 'no-affected-lines'
+        : locked > 0 ? 'locked-affected-copper'
+          : affectedLines >= totalLines ? 'affected-covers-all-lines'
+            : affectedLines > maxAffectedLines ? 'affected-share-too-high' : 'eligible'
+    };
+  };
+  return { totalLines, statsFor };
+}
+
 function buildPcbLayoutOptimize(context) {
   const o = context || {};
   const pcb = o.pcb;
@@ -5598,9 +5679,47 @@ function buildPcbLayoutOptimize(context) {
         selected.push(...remaining.slice(0, maxMoves - selected.length));
       }
     }
-    const rotationSelected = selected.filter((item) => item.kind === 'rotation');
-    const translationSelected = selected.filter((item) => item.kind !== 'rotation');
-    const moves = selected.map((item) => {
+    // 2027-01-02：按执行端局部重布份额（≤60% 走线）分批；旋转精简优先独立成批落盘，
+    // 避免旋转与大批平移捆在同一事务里被整板重布/锐角门禁连同回滚（仅在受影响网络确有铜箔时分批）。
+    const budgetModel = layoutCopperBudgetModel(pcb);
+    const selectedStats = budgetModel.statsFor(selected.map((item) => item.primitiveId));
+    let emitted = selected.slice();
+    let batchReason = null;
+    let stagedOut = [];
+    const rotationSelectedAll = selected.filter((item) => item.kind === 'rotation');
+    if (selectedStats.hasCopper && !selectedStats.eligible) {
+      if (rotationSelectedAll.length) {
+        const rotStats = budgetModel.statsFor(rotationSelectedAll.map((item) => item.primitiveId));
+        if (!rotStats.hasCopper || rotStats.eligible) {
+          emitted = rotationSelectedAll.slice();
+          batchReason = 'rotation-first-staging';
+          stagedOut = selected.filter((item) => item.kind !== 'rotation');
+        }
+      }
+      if (!batchReason) {
+        const picked = [];
+        const pickedIds = new Set();
+        for (const item of selected) {
+          const trial = budgetModel.statsFor([...pickedIds, item.primitiveId]);
+          if (trial.hasCopper && !trial.eligible) continue;
+          picked.push(item);
+          pickedIds.add(item.primitiveId);
+        }
+        if (picked.length) {
+          emitted = picked;
+          batchReason = 'local-reroute-share-budget';
+          stagedOut = selected.filter((item) => !pickedIds.has(item.primitiveId));
+        } else {
+          emitted = selected.slice(0, 1);
+          batchReason = 'local-reroute-share-exceeded-single';
+          stagedOut = selected.slice(1);
+        }
+      }
+    }
+    const emittedStats = budgetModel.statsFor(emitted.map((item) => item.primitiveId));
+    const rotationSelected = emitted.filter((item) => item.kind === 'rotation');
+    const translationSelected = emitted.filter((item) => item.kind !== 'rotation');
+    const moves = emitted.map((item) => {
       const move = {
         primitiveId: item.primitiveId,
         designator: item.designator,
@@ -5617,19 +5736,46 @@ function buildPcbLayoutOptimize(context) {
       ? `平移 ${translationSelected.length} 个器件（预估缩短相关网络连线 ${translationSelected.reduce((sum, s) => sum + s.hpwlImprovementMil, 0).toFixed(1)} mil）`
       : '';
     const changeText = [rotationText, translationText].filter(Boolean).join('；');
-    // 2027-01-02（自动化闭环微调）：本轮只发放 maxMoves 个动作时记录剩余可自动执行候选，
+    // 2027-01-02（自动化闭环微调）：本轮只发放部分可自动执行候选时记录剩余数量，
     // nextSteps 据此生成同参数 rerun 步骤，由调用方基于新快照自动续做直到 deferredCount=0。
-    const deferredCount = Math.max(0, pool.length - selected.length);
+    const deferredCount = Math.max(0, pool.length - emitted.length);
     advice.deferredCount = deferredCount;
+    advice.localRerouteBudget = {
+      totalLines: emittedStats.totalLines,
+      affectedLines: emittedStats.affectedLines,
+      maxAffectedLines: emittedStats.maxAffectedLines,
+      nets: emittedStats.nets,
+      eligible: emittedStats.eligible,
+      reason: emittedStats.reason,
+      batchReason: batchReason || 'all-selected-local-eligible'
+    };
+    const deferText = batchReason === 'rotation-first-staging'
+      ? `本轮先独立落盘旋转精简批次 ${emitted.length} 个（受影响走线 ${emittedStats.affectedLines}/${emittedStats.totalLines}，局部重布上限 ${emittedStats.maxAffectedLines} 条），平移候选 ${stagedOut.length} 个顺延下一轮（避免与旋转同批时因整板重布满板回滚连带丢失旋转）`
+      : batchReason === 'local-reroute-share-budget'
+        ? `本轮按局部重布份额（受影响走线 ${emittedStats.affectedLines}/${emittedStats.totalLines} ≤ 上限 ${emittedStats.maxAffectedLines} 条）发放 ${emitted.length} 个动作，超出份额的候选 ${stagedOut.length} 个顺延下一轮`
+        : batchReason === 'local-reroute-share-exceeded-single'
+          ? `本轮仅发放优先级最高 1 个动作（其受影响走线已超局部重布份额，走整板重布+锐角/DRC 门禁），其余候选顺延下一轮`
+          : `本轮按名额上限发放 ${emitted.length} 个动作`;
     const layoutSkipped = deferredCount > 0 ? [{
       target: 'pcb.apply_layout_plan',
-      reason: `路由感知布局本轮按名额上限发放 ${selected.length} 个动作，另有 ${deferredCount} 个可自动执行候选留待下一轮：基于新快照重跑 modify 即自动续做。`,
+      reason: `路由感知布局${deferText}，另有 ${deferredCount} 个可自动执行候选留待下一轮：基于新快照重跑 modify 即自动续做。`,
       evidence: {
         kind: 'pcb-layout-deferred',
         deferredCount,
-        selectedCount: selected.length,
+        selectedCount: emitted.length,
         poolCount: pool.length,
-        totalSuggestionCount: advice.suggestionCount
+        totalSuggestionCount: advice.suggestionCount,
+        deferredReason: batchReason || 'move-cap',
+        emittedDesignators: emitted.map((item) => item.designator),
+        stagedOutDesignators: stagedOut.map((item) => item.designator),
+        localRerouteBudget: {
+          totalLines: emittedStats.totalLines,
+          affectedLines: emittedStats.affectedLines,
+          maxAffectedLines: emittedStats.maxAffectedLines,
+          nets: emittedStats.nets,
+          eligible: emittedStats.eligible,
+          reason: emittedStats.reason
+        }
       }
     }] : [];
     return {
@@ -5652,9 +5798,10 @@ function buildPcbLayoutOptimize(context) {
           initialTotalHpwlMil: advice.initialTotalHpwlMil,
           postRotationTotalHpwlMil: advice.postRotationTotalHpwlMil,
           totalHpwlMil: advice.totalHpwlMil,
-          suggestions: selected
+          localRerouteBudget: advice.localRerouteBudget,
+          suggestions: emitted
         },
-        reason: `路由感知布局优化（--pcb-layout-optimize ${mode}）：${changeText || `选取 ${moves.length} 个非固定器件`}；旋转按“受影响网络焊盘到最近同网锚点曼哈顿距离”降幅评分（仅 2 引脚对称非铺铜网络器件 180° 换向且封装包络不变），平移按“总连线半周长 HPWL + 异网走线穿越本体干扰 + 位移惩罚”评分${mode === 'auto' ? '（auto 处理旋转精简与检测到异网走线穿越器件本体的平移）' : ''}；连接器/开关/锁定/贴边器件保持在 fixedDesignators，受影响网络局部重布优先，官方 DRC=0 硬门禁，失败自动回滚。`,
+        reason: `路由感知布局优化（--pcb-layout-optimize ${mode}）：${changeText || `选取 ${moves.length} 个非固定器件`}${batchReason === 'rotation-first-staging' ? '；旋转精简独立成批优先落盘，平移顺延下一轮' : batchReason === 'local-reroute-share-budget' ? '；按局部重布份额预算分批落盘' : ''}；旋转按“受影响网络焊盘到最近同网锚点曼哈顿距离”降幅评分（仅 2 引脚对称非铺铜网络器件 180° 换向且封装包络不变），平移按“总连线半周长 HPWL + 异网走线穿越本体干扰 + 位移惩罚”评分${mode === 'auto' ? '（auto 处理旋转精简与检测到异网走线穿越器件本体的平移）' : ''}；连接器/开关/锁定/贴边器件保持在 fixedDesignators，受影响网络局部重布优先，官方 DRC=0 硬门禁，失败自动回滚。`,
         sourceRuleIds: ['pcb_routing_clean', 'pcb_placement_rational'],
         expectedChange: `${changeText}并仅重布受影响网络（其余网络保留基线铜箔，必要时自动回退整板重布线），DRC 必须为 0；失败自动恢复全部基线位置/旋转与干净布线。`
       },

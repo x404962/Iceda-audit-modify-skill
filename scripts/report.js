@@ -905,9 +905,15 @@ function renderRoutingOptimizeSection(d, push) {
     if (layout.rotationAdvice) {
       push(`- 元器件旋转精简：候选 ${show(layout.rotationAdvice.candidateCount)} 个，建议 ${show(layout.rotationAdvice.suggestionCount)} 个，预估同网焊盘连线距离合计缩短 ${show(layout.rotationAdvice.totalGainMil)} mil；旋转后由执行端恢复所属位号原位/朝向（避免 EDA 随器件旋转位号导致倒置文本），只重布受影响网络。`);
     }
-    push(`- 布局建议 ${show(layout.suggestionCount)} 条（平移 ${show(layout.translationSuggestionCount === undefined ? layout.suggestionCount : layout.translationSuggestionCount)} / 旋转 ${show(layout.rotationSuggestionCount || 0)}）；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“旋转精简”与“消除异网走线穿越器件本体”的安全建议；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端优先“受影响网络局部重布”：只清移动器件焊盘所属网络并调用 autoRouting({ RoutingNets }) 保留其余网络铜箔；不满足条件或局部结果不干净时自动回退整板 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
+    push(`- 布局建议 ${show(layout.suggestionCount)} 条（平移 ${show(layout.translationSuggestionCount === undefined ? layout.suggestionCount : layout.translationSuggestionCount)} / 旋转 ${show(layout.rotationSuggestionCount || 0)}）；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“旋转精简”与“消除异网走线穿越器件本体”的安全建议；on=应用全部靠前建议，但按局部重布份额≤60% 受影响走线分批、旋转精简独立成批优先落盘，其余顺延下一轮；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端优先“受影响网络局部重布”：只清移动器件焊盘所属网络并调用 autoRouting({ RoutingNets }) 保留其余网络铜箔；不满足条件或局部结果不干净时自动回退整板 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
     if (layoutActions.length) {
       push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);
+      for (const action of layoutActions) {
+        const budget = action.placement && action.placement.localRerouteBudget;
+        if (budget) {
+          push(`- 局部重布预算（${code(action.id || '动作')}）：受影响走线 ${show(budget.affectedLines)}/${show(budget.totalLines)}（局部重布上限 ${show(budget.maxAffectedLines)} 条），受影响网络 ${show((budget.nets || []).length)} 个${(budget.nets || []).length ? `（${budget.nets.map(code).join('、')}）` : ''}，批次原因=${code(budget.batchReason || '-')}，局部重布可用=${code(budget.eligible === true ? '是' : '否')}${budget.reason && budget.reason !== 'eligible' ? `（${code(budget.reason)}）` : ''}。`);
+        }
+      }
       const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
       for (const action of layoutActions) {
         const applied = appliedById.get(action.id) || {};
