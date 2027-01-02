@@ -1343,10 +1343,10 @@ function parseOutlinePolylinePoints(source) {
   const normalized = allNumeric
     ? source
     : [source[0], source[1], ...source.slice(2).map((value) => (
-      typeof value === 'string' ? value.toUpperCase() : value
+      typeof value === 'string' ? text(value).toUpperCase() : value
     ))];
-  // 2027-01-02（第五轮 O5）：旧实现把 Z 当无副作用 token（只校验无参，不闭合、不重置当前点），
-  // 而 parsePolyPath 的 Z 会闭合且重置 current 导致 Z 后接 ARC 起点不同；故先在旧式入口剔除 Z 再解析。
+  // 2027-01-02（第五轮 O5/NB-1）：旧实现把 Z 当无副作用 token（只校验无参，不闭合、不重置当前点），
+  // 而 parsePolyPath 的 Z 会闭合且重置 current 导致 Z 后接 ARC 起点不同；故先 trim+转大写归一化再剔除 Z 后解析。
   const legacyTokens = allNumeric
     ? normalized
     : normalized.filter((value, index) => index < 2 || value !== 'Z');

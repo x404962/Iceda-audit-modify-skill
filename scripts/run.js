@@ -57,7 +57,7 @@ const RUN_FLAG_SPECS = [
   { name: 'bom-quote-file', kind: 'path', default: null, env: ['JLC_BOM_QUOTE_FILE'], description: '离线 BOM 报价输入文件 / Offline BOM quote input file.' },
   { name: 'bom-quote-timeout', kind: 'number', min: 1000, default: 8000, env: null, description: '单次询价超时（ms）/ Per-query timeout in ms.' },
   { name: 'bom-quote-concurrency', kind: 'number', min: 1, max: 8, default: 3, env: null, description: '询价并发数 / Quote query concurrency.' },
-  { name: 'bom-quote-alt', kind: 'enum', values: ['on', 'off'], default: 'on', env: ['JLC_BOM_QUOTE_ALT'], description: '是否检索等效替代料 / Enable equivalent alternative search.' },
+  { name: 'bom-quote-alt', kind: 'enum', values: ['on', 'off', 'true', 'false', '1', '0', 'yes', 'no'], default: 'on', env: ['JLC_BOM_QUOTE_ALT'], description: '是否检索等效替代料（off/false/0/no 关闭，on/true/1/yes 开启）/ Enable equivalent alternative search.' },
   { name: 'pcb-routing-optimize', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_ROUTING_OPTIMIZE'], description: '走线 45°/90° 最短精简策略；auto 需用户显式授权 / Routing beautify policy; auto requires explicit user authorization.' },
   { name: 'routing-rewrites-per-run', kind: 'number', min: 0, max: 40, default: 12, env: ['JLC_ROUTING_REWRITES_PER_RUN'], description: '每轮走线精简上限 / Max routing rewrites per run.' },
   { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局与元器件 180° 旋转精简策略（auto 应用旋转精简与异网穿越干扰平移；on 在全量建议池内按同规则选满每轮名额）；auto/on 需用户显式授权 / Routing-aware layout with 180-degree rotation simplification; auto/on require explicit user authorization.' },
@@ -608,7 +608,12 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
   const baselineDesignators = designatorsOf(baselineSnapshot);
   const verifyMovedPositions = () => {
     const issues = [];
-    if (!moves.length || !afterComps.length) return issues;
+    if (!moves.length) return issues;
+    // 2027-01-02（第五轮 NB-8）：有移动动作但回读缺失器件集合时不得静默跳过位置核对。
+    if (!afterComps.length) {
+      issues.push('after-components-missing');
+      return issues;
+    }
     for (const move of moves) {
       const afterComp = findComp(afterComps, move);
       if (!afterComp) {
@@ -670,7 +675,10 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
   if (rolledBack && isolated && applyOk) {
     compared.push({ param: 'rollback.restoredClean', expected: true, actual: drcOk, ok: drcOk });
     const restoreIssues = [];
-    if (moves.length && baselineComps.length && afterComps.length) {
+    if (moves.length && !afterComps.length) {
+      restoreIssues.push('rollback-after-components-missing');
+      compared.push({ param: 'rollback.componentPositions', expected: 'baseline', actual: restoreIssues.join(','), ok: false });
+    } else if (moves.length && baselineComps.length && afterComps.length) {
       for (const move of moves) {
         const baseComp = findComp(baselineComps, move);
         const afterComp = findComp(afterComps, move);
@@ -2666,14 +2674,15 @@ function inspectSnapshotHealth(snapshot) {
     check('原理图列表', status.schematics);
     check('原理图页面列表', status.schematicPages);
     check('PCB 列表', pcbStatus.pcbs);
-    // 2027-01-02（第五轮 O6）：snapshot 仅在存在 PCB 时采集 components/pads；
+    // 2027-01-02（第五轮 O6/NB-2）：snapshot 仅在存在 PCB 时采集 components/pads；
     // 合法纯原理图工程（无 PCB）不得被误判不健康，仅当 PCB 存在时要求两项采集成功。
-    const pcbCount = pcbStatus.pcbs && pcbStatus.pcbs.ok === true
-      ? (Number.isFinite(Number(pcbStatus.pcbs.itemCount))
-        ? Number(pcbStatus.pcbs.itemCount)
-        : (Array.isArray(snapshot.pcb && snapshot.pcb.pcbs) ? snapshot.pcb.pcbs.length : 0))
+    // itemCount 为 0/null/''/false/-1 等异常值时回退 snapshot.pcb.pcbs 实际长度，避免跳过真实 PCB 的校验。
+    const pcbsOk = Boolean(pcbStatus.pcbs && pcbStatus.pcbs.ok === true);
+    const pcbCount = pcbsOk ? Number(pcbStatus.pcbs.itemCount) : 0;
+    const snapshotPcbCount = pcbsOk && Array.isArray(snapshot.pcb && snapshot.pcb.pcbs)
+      ? snapshot.pcb.pcbs.length
       : 0;
-    if (pcbCount > 0) {
+    if ((Number.isFinite(pcbCount) && pcbCount > 0) || snapshotPcbCount > 0) {
       check('PCB 器件列表', pcbStatus.components);
       check('PCB 焊盘列表', pcbStatus.pads);
     }
