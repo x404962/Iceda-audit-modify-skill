@@ -36,22 +36,40 @@ let passed = 0;
 let skipped = 0;
 let failed = 0;
 const failures = [];
+const pendingTests = [];
+
+function recordTestFailure(name, error) {
+  if (error instanceof TestSkip) {
+    skipped += 1;
+    process.stdout.write(`SKIP ${name} (${error.message})\n`);
+    return;
+  }
+  failed += 1;
+  failures.push({ name, message: String(error && error.message || error) });
+  process.stdout.write(`FAIL ${name}: ${error && error.message || error}\n`);
+}
 
 function test(name, fn) {
+  let result;
   try {
-    fn();
-    passed += 1;
-    process.stdout.write(`PASS ${name}\n`);
+    result = fn();
   } catch (error) {
-    if (error instanceof TestSkip) {
-      skipped += 1;
-      process.stdout.write(`SKIP ${name} (${error.message})\n`);
-      return;
-    }
-    failed += 1;
-    failures.push({ name, message: String(error && error.message || error) });
-    process.stdout.write(`FAIL ${name}: ${error && error.message || error}\n`);
+    recordTestFailure(name, error);
+    return;
   }
+  // 2027-01-02：故障注入行为用例可为 async（返回 Promise），统一收集后在汇总前结算。
+  if (result && typeof result.then === 'function') {
+    pendingTests.push(result.then(
+      () => {
+        passed += 1;
+        process.stdout.write(`PASS ${name}\n`);
+      },
+      (error) => recordTestFailure(name, error)
+    ));
+    return;
+  }
+  passed += 1;
+  process.stdout.write(`PASS ${name}\n`);
 }
 
 function makeProject(projectRoot, pageText) {
@@ -3306,10 +3324,187 @@ test('局部重布加固：回退整板清线失败显式失败进入回滚、gr
   assert.ok(applySrc.includes('fallbackClearError'), '局部重布证据必须记录回退清线错误');
   assert.ok(applySrc.includes('drc-not-clean') && applySrc.includes('stageDrc'), '局部重布后最终 DRC 不净触发整板回退的路径必须保留 stageDrc 证据');
   assert.ok(applySrc.includes("'not-attempted'") && applySrc.includes('groupCommitAttempted'), 'groupCommit 必须区分 not-attempted/failed/committed');
+  // N-L1 路径守卫：局部重布通过但最终 DRC 不净 → 已提交命令组之外整板 fallback；若随后失败，catch 必须以
+  // groupId=null + 基线铜箔精确恢复回滚（不依赖命令组回滚），该顺序与回滚参数不得回归。
+  const branchStart = applySrc.indexOf("} else if (action.type === 'pcb.apply_layout_plan') {");
+  const branchNext = applySrc.indexOf("} else if (action.type === 'pcb.modify_attribute') {", branchStart);
+  assert.ok(branchStart > 0 && branchNext > branchStart, '必须存在 pcb.apply_layout_plan 执行分支');
+  const branch = applySrc.slice(branchStart, branchNext);
+  assert.ok(/groupCommitAttempted = true;[\s\S]{0,500}?commitCommandGroup\(groupId\)[\s\S]{0,1400}?const localDrcFailed = p\.drcGate !== false && rerouteScope === 'local'/.test(branch), '局部 DRC 不净判定必须先提交命令组再执行最终 DRC');
+  assert.ok(/if \(localDrcFailed\)[\s\S]{0,600}?__fallbackFullReroute\(copperBaseline, p\.acuteAllowance/.test(branch), '局部重布通过但最终 DRC 不净必须触发整板 fallback');
+  assert.ok(/__pcbGateRollback\(baselinePositions, groupCommitted \? null : groupId, copperBaseline\)/.test(branch), '已提交命令组后回滚必须传 null groupId 并依赖基线铜箔精确恢复');
+  assert.ok(/fallbackClearError/.test(branch), '布局计划回退清线失败证据必须写入 localReroute');
 });
 
-process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
-if (failed) {
-  process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');
-  process.exitCode = 1;
-}
+test('镜像修正回读：顶层 Mirror true→false 与底层 false→true 经 evaluateReadback 通过，未生效必报错', () => {
+  const runLib = require('../scripts/run.js');
+  const baseAttr = (id, parent, layer, mirror) => ({
+    PrimitiveId: id, ParentPrimitiveId: parent, Layer: layer, Mirror: mirror,
+    Key: 'Designator', Value: id, X: 100, Y: 100
+  });
+  const mkSnapshot = (session, attrs) => ({
+    meta: { project: { projectId: 'pid-mirror-1' }, session },
+    pcb: { attributes: attrs, designators: attrs }
+  });
+  const baseline = mkSnapshot({ sessionId: 'sess-before', owned: true, reused: false }, [
+    baseAttr('attr-r1', 'comp-r1', 3, true),
+    baseAttr('attr-u2', 'comp-u2', 4, false)
+  ]);
+  const after = mkSnapshot({ sessionId: 'sess-after', owned: true, reused: false, forceNewRequested: true }, [
+    baseAttr('attr-r1', 'comp-r1', 3, false),
+    baseAttr('attr-u2', 'comp-u2', 4, true)
+  ]);
+  const plan = {
+    meta: { projectId: 'pid-mirror-1' },
+    actions: [
+      { id: 'ACT-1', type: 'pcb.modify_attribute', params: { primitiveId: 'attr-r1', mirror: false } },
+      { id: 'ACT-2', type: 'pcb.modify_attribute', params: { primitiveId: 'attr-u2', mirror: true } }
+    ]
+  };
+  const applyActionResult = (id, pid, parent, mirror) => ({
+    id, mutated: true, readbackValid: true, persisted: true, identityVerified: true,
+    getReadbackValid: true,
+    getReadback: { PrimitiveId: pid, ParentPrimitiveId: parent, Mirror: mirror },
+    after: { PrimitiveId: pid, ParentPrimitiveId: parent, Mirror: mirror }
+  });
+  const applyResult = {
+    projectId: 'pid-mirror-1',
+    session: { sessionId: 'sess-apply', owned: true, reused: false },
+    actions: [
+      applyActionResult('ACT-1', 'attr-r1', 'comp-r1', false),
+      applyActionResult('ACT-2', 'attr-u2', 'comp-u2', true)
+    ]
+  };
+  const readback = runLib.evaluateReadback({ plan, applyResult, baselineSnapshot: baseline, afterSnapshot: after });
+  assert.strictEqual(readback.ok, true, '顶层/底层镜像翻转回读应通过: ' + readback.error);
+  assert.strictEqual(readback.items.length, 2);
+  assert.ok(readback.items.every((item) => item.ok === true && item.mismatches.length === 0), '两项镜像回读必须全部无差异');
+  assert.ok(readback.items[0].compared.some((c) => c.param === 'mirror' && c.expected === false && c.actual === false && c.ok === true), '顶层 Mirror true→false 必须回读确认');
+  assert.ok(readback.items[1].compared.some((c) => c.param === 'mirror' && c.expected === true && c.actual === true && c.ok === true), '底层 Mirror false→true 必须回读确认');
+  // 反向：底层镜像未生效（快照与 apply getReadback 仍为 false）必须失败，不能放行
+  const staleAfter = mkSnapshot({ sessionId: 'sess-after', owned: true, reused: false, forceNewRequested: true }, [
+    baseAttr('attr-r1', 'comp-r1', 3, false),
+    baseAttr('attr-u2', 'comp-u2', 4, false)
+  ]);
+  const staleApply = JSON.parse(JSON.stringify(applyResult));
+  staleApply.actions[1].getReadback.Mirror = false;
+  staleApply.actions[1].after.Mirror = false;
+  const stale = runLib.evaluateReadback({ plan, applyResult: staleApply, baselineSnapshot: baseline, afterSnapshot: staleAfter });
+  assert.strictEqual(stale.ok, false, '底层 Mirror 未生效必须回读失败');
+  const badItem = stale.items.find((item) => item.actionId === 'ACT-2');
+  assert.ok(badItem && badItem.ok === false && badItem.mismatches.includes('Mirror'), '回读差异必须指出 Mirror 未生效: ' + JSON.stringify(badItem && badItem.mismatches));
+});
+
+test('故障注入：回退整板清线失败直接 failed 不进入 autoRouting；局部重布 3 次失败后清线失败证据贯通', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = 'const LIVE_APPLIER = `';
+  const start = src.indexOf(marker);
+  const ends = [src.indexOf('\n`;', start), src.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
+  assert.ok(start > 0 && ends.length > 0, 'LIVE_APPLIER 模板提取失败');
+  const body = src.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
+  const fallbackStart = body.indexOf('async function __fallbackFullReroute(');
+  const movedStart = body.indexOf('\nasync function __runMovedReroute(', fallbackStart);
+  const movedEnd = body.indexOf('\n// 精确恢复基线铜箔', movedStart);
+  assert.ok(fallbackStart > 0 && movedStart > fallbackStart && movedEnd > movedStart, '必须可提取回退与移动重布助手');
+  const fallbackSrc = body.slice(fallbackStart, movedStart);
+  const movedSrc = body.slice(movedStart, movedEnd);
+  const makeHarness = (opts) => new Function(
+    'eda', '__sleep', '__restoreGndStitchingVias', '__enforceRerouteQualityGate', '__runLocalRerouteAfterMove', '__deleteAffectedCopper', '__LOCAL_REROUTE_MAX_ATTEMPTS',
+    'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + 'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
+    + 'function __errorText(e){ return String(e && e.message || e); }\n'
+    + fallbackSrc + '\n' + movedSrc + '\nreturn { __fallbackFullReroute, __runMovedReroute };'
+  )(opts.eda, async () => {}, opts.restore, opts.gate, opts.localRun, async () => {}, 3);
+  const quality = (ok) => ({
+    guard: { ok, acuteCount: ok ? 0 : 2, baselineAcuteCount: 0, acuteAllowance: 0, allowedAcuteCount: 0 },
+    gndViaRestore: { ok: true, restoredCount: 0 }
+  });
+
+  // 1) 回退整板清线失败：直接 failed + clearError，且不得继续 autoRouting 叠线
+  let autoCalls = 0;
+  let clearCalls = 0;
+  const failEda = {
+    pcb_Document: {
+      clearRouting: async () => { clearCalls += 1; throw new Error('clear boom'); },
+      autoRouting: async () => { autoCalls += 1; return { success: true, totalNetsCount: 1, successNetsCount: 1, failedNets: [] }; }
+    }
+  };
+  const h1 = makeHarness({ eda: failEda, restore: async () => ({ ok: true, restoredCount: 0 }), gate: async () => quality(true), localRun: async () => { throw new Error('should not call local'); } });
+  const f1 = await h1.__fallbackFullReroute({ vias: [] }, 0, 1);
+  assert.strictEqual(f1.failed, true, '清线失败必须判 fallback 失败');
+  assert.strictEqual(f1.clearError, 'clear boom');
+  assert.ok(String(f1.routeError).startsWith('fallback-clear-routing-failed: '), 'routeError 必须带明确前缀: ' + f1.routeError);
+  assert.strictEqual(clearCalls, 1);
+  assert.strictEqual(autoCalls, 0, '清线失败后不得继续 autoRouting');
+
+  // 2) 回退成功路径：先恢复 GND 过孔再整板 autoRouting 并复查锐角门禁
+  let restoreCalled = 0;
+  let auto2 = 0;
+  let gate2 = 0;
+  const okEda = {
+    pcb_Document: {
+      clearRouting: async () => { clearCalls += 1; },
+      autoRouting: async () => { auto2 += 1; return { success: true, totalNetsCount: 2, successNetsCount: 2, failedNets: [] }; }
+    }
+  };
+  const h2 = makeHarness({ eda: okEda, restore: async () => { restoreCalled += 1; return { ok: true, restoredCount: 1 }; }, gate: async () => { gate2 += 1; return quality(true); }, localRun: async () => { throw new Error('should not call local'); } });
+  const f2 = await h2.__fallbackFullReroute({ vias: [{ net: 'GND' }] }, 0, 1);
+  assert.strictEqual(f2.failed, false);
+  assert.ok(f2.route && f2.route.success === true);
+  assert.strictEqual(restoreCalled, 1);
+  assert.strictEqual(auto2, 1);
+  assert.strictEqual(gate2, 1);
+  assert.strictEqual(f2.rerouteQuality.guard.ok, true);
+  assert.ok(f2.viaRestore && f2.viaRestore.ok === true);
+
+  // 3) 局部重布 3 次均不干净 → 回退整板；回退清线失败必须贯通 routeError/fallbackClearError 交由上层回滚
+  let localAttempts = 0;
+  const h3 = makeHarness({
+    eda: failEda,
+    restore: async () => ({ ok: true, restoredCount: 0 }),
+    gate: async () => quality(true),
+    localRun: async () => {
+      localAttempts += 1;
+      return {
+        route: { success: false, totalNetsCount: 2, successNetsCount: 0, failedNets: ['OD'] },
+        routeError: null,
+        rerouteQuality: quality(false),
+        localReroute: { attempted: true, ok: false, candidateClean: false, fallbackReason: 'route-incomplete' }
+      };
+    }
+  });
+  const m3 = await h3.__runMovedReroute({ vias: [] }, { eligible: true, nets: ['OD'], affectedLines: 1, affectedVias: 0, totalLines: 10 }, 0, 1);
+  assert.strictEqual(localAttempts, 3, '局部重布最多尝试 3 次后回退整板');
+  assert.strictEqual(m3.scope, 'local-fallback-full');
+  assert.strictEqual(m3.route, null);
+  assert.ok(String(m3.routeError).startsWith('fallback-clear-routing-failed: '), '回退清线失败必须向上传播 routeError: ' + m3.routeError);
+  assert.strictEqual(m3.fallbackClearError, 'clear boom');
+  assert.ok(m3.localReroute && m3.localReroute.fallbackClearError === 'clear boom', '局部重布证据必须记录 fallbackClearError');
+
+  // 4) 局部首次即干净：返回 local 且不得触发整板清线
+  const clearsBeforeLocal = clearCalls;
+  const h4 = makeHarness({
+    eda: okEda,
+    restore: async () => ({ ok: true }),
+    gate: async () => quality(true),
+    localRun: async () => ({
+      route: { success: true, totalNetsCount: 2, successNetsCount: 2, failedNets: [] },
+      routeError: null,
+      rerouteQuality: quality(true),
+      localReroute: { attempted: true, ok: false, candidateClean: true, fallbackReason: null }
+    })
+  });
+  const m4 = await h4.__runMovedReroute({ vias: [] }, { eligible: true, nets: ['OD'], affectedLines: 1, affectedVias: 0, totalLines: 10 }, 0, 1);
+  assert.strictEqual(m4.scope, 'local');
+  assert.strictEqual(m4.localReroute.ok, true);
+  assert.strictEqual(m4.localReroute.attempts, 1);
+  assert.strictEqual(clearCalls, clearsBeforeLocal, '局部成功不得触发整板清线');
+});
+
+Promise.all(pendingTests).then(() => {
+  process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
+  if (failed) {
+    process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');
+    process.exitCode = 1;
+  }
+});

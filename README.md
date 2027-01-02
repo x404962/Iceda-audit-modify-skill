@@ -106,7 +106,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **100 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS）。因此：**本机 LF 检出且 E2E 产物齐全时 100 项全部执行**；**CI 或缺少产物时 93 PASS / 7 SKIP**（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。仓库提供 `.gitattributes`（`* text=auto eol=lf`），Windows 默认 `core.autocrlf=true` 克隆也按 LF 检出，避免源码正则守卫误报。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 / 24 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **102 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS）。因此：**本机 LF 检出且 E2E 产物齐全时 102 项全部执行**；**CI 或缺少产物时 95 PASS / 7 SKIP**（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。仓库提供 `.gitattributes`（`* text=auto eol=lf`），Windows 默认 `core.autocrlf=true` 克隆也按 LF 检出，避免源码正则守卫误报。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约、故障注入行为用例与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 / 24 / 26 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
@@ -117,7 +117,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 100 项回归套件与脱敏 esch2 夹具
+└── test/                       # 102 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境
