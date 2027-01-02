@@ -1209,6 +1209,67 @@ function parsePolyPath(path, options) {
       continue;
     }
 
+    if (operation === 'ARC') {
+      // 2027-01-02（P11）：旧式板框轮廓 ARC 指令 [扫掠角, 终点X, 终点Y] 纳入统一解析器，
+      // 与既往 plan.parseOutlinePolylinePoints 同口径按 ≤6° 离散采样，供板框分析/审计复用。
+      if (!current || !validNumbers || numericValues.length < 3) {
+        unresolvedOperations.push({
+          operation: rawOperation || 'ARC',
+          index: operationIndex,
+          raw: values,
+          reason: 'ARC 参数必须为 [扫掠角, 终点X, 终点Y]'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      const sweep = numericValues[0];
+      const end = [numericValues[numericValues.length - 2], numericValues[numericValues.length - 1]];
+      const dx = end[0] - current[0];
+      const dy = end[1] - current[1];
+      const chord = Math.hypot(dx, dy);
+      const half = sweep * Math.PI / 360;
+      if (!Number.isFinite(sweep) || Math.abs(sweep) < 0.01 || chord < 1e-9
+        || Math.abs(Math.sin(half)) < 1e-9 || Math.abs(Math.tan(half)) < 1e-9) {
+        unresolvedOperations.push({
+          operation: rawOperation || 'ARC',
+          index: operationIndex,
+          raw: values,
+          reason: 'ARC 参数几何无效'
+        });
+        operations.push({ operation, index: operationIndex, resolved: false });
+        continue;
+      }
+      const radius = chord / (2 * Math.abs(Math.sin(half)));
+      const offset = chord / (2 * Math.tan(half));
+      const centerX = (current[0] + end[0]) / 2 + offset * (-dy / chord);
+      const centerY = (current[1] + end[1]) / 2 + offset * (dx / chord);
+      const startAngle = Math.atan2(current[1] - centerY, current[0] - centerX);
+      const sweepRad = sweep * Math.PI / 180;
+      const steps = Math.max(3, Math.ceil(Math.abs(sweep) / 6));
+      let addedSegments = 0;
+      for (let step = 1; step <= steps; step += 1) {
+        const angle = startAngle + sweepRad * (step / steps);
+        const next = step === steps
+          ? end.slice()
+          : [centerX + radius * Math.cos(angle), centerY + radius * Math.sin(angle)];
+        segments.push({
+          operation: 'ARC',
+          index: operationIndex,
+          startX: current[0],
+          startY: current[1],
+          endX: next[0],
+          endY: next[1],
+          start: current.slice(),
+          end: next.slice()
+        });
+        points.push(next.slice());
+        current = next;
+        addedSegments += 1;
+      }
+      operations.push({ operation, index: operationIndex, segmentCount: addedSegments });
+      continue;
+    }
+
     unresolvedOperations.push({
       operation: rawOperation || '<empty-operation>',
       index: operationIndex,
@@ -1244,6 +1305,91 @@ function parsePolyPath(path, options) {
       errors
     }
   };
+}
+
+// 2027-01-02（P11 去重）：板框旧式轮廓 token 解析统一基于 parsePolyPath 单一实现。
+// 只接受历史兼容形态（纯数字坐标对，或前两个数字为起点后跟 L/ARC/Z 指令），未知/非法指令返回 null。
+function parseOutlinePolylinePoints(source) {
+  if (!Array.isArray(source) || source.length < 2) return null;
+  const allNumeric = source.every((value) => typeof value === 'number' && Number.isFinite(value));
+  const leadingNumeric = typeof source[0] === 'number' && Number.isFinite(source[0])
+    && typeof source[1] === 'number' && Number.isFinite(source[1]);
+  if (!allNumeric && !leadingNumeric) return null;
+  const parsed = parsePolyPath(source);
+  if (!parsed || !parsed.parseStatus) return null;
+  if ((parsed.parseStatus.errors || []).length) return null;
+  if ((parsed.unresolvedOperations || []).length) return null;
+  if (!parsed.complete) return null;
+  const points = Array.isArray(parsed.points) ? parsed.points : [];
+  return points.length >= 3 ? points : null;
+}
+
+// 2027-01-02（P11 去重）：从 plan.js 迁移到 common 的板框轮廓源解析（R 矩形/圆角、L/ARC/Z 折线、旋转 R 近似）。
+function parseOutlineSource(source, fallbackBounds) {
+  if (!Array.isArray(source) || source.length < 3) return null;
+  const first = text(source[0]).toUpperCase();
+  if (first === 'R' && source.length >= 7) {
+    const left = Number(source[1]);
+    const top = Number(source[2]);
+    const width = Number(source[3]);
+    const height = Number(source[4]);
+    const rotation = Number(source[5]);
+    const radius = Number(source[6]);
+    if ([left, top, width, height, radius].every((value) => Number.isFinite(value)) && width > 0 && height > 0) {
+      const normalizedRotation = Number.isFinite(rotation) ? ((rotation % 360) + 360) % 360 : 0;
+      if (normalizedRotation > 1e-9 && Math.abs(normalizedRotation - 360) > 1e-9) {
+        // 非 0 旋转 R 源与 roundedRectPathPoints 同口径（中心旋转近似，仅用于板框分析）。
+        const rotatedPoints = roundedRectPathPoints(source);
+        const rotatedBounds = rotatedPoints ? boundsOfPoints(rotatedPoints) : null;
+        if (!rotatedBounds) return null;
+        return { kind: 'polygon', bounds: rotatedBounds, cornerRadius: 0, uniform: false, rotation: normalizedRotation };
+      }
+      return {
+        kind: radius > 0 ? 'rounded-rect' : 'rect',
+        bounds: {
+          minX: left,
+          minY: top - height,
+          maxX: left + width,
+          maxY: top,
+          width,
+          height
+        },
+        cornerRadius: Math.max(0, radius),
+        uniform: true
+      };
+    }
+  }
+  const points = parseOutlinePolylinePoints(source);
+  if (!points) return null;
+  const xs = points.map((point) => point[0]);
+  const ys = points.map((point) => point[1]);
+  const bounds = {
+    minX: Math.min(...xs),
+    maxX: Math.max(...xs),
+    minY: Math.min(...ys),
+    maxY: Math.max(...ys)
+  };
+  bounds.width = bounds.maxX - bounds.minX;
+  bounds.height = bounds.maxY - bounds.minY;
+  if (!(bounds.width > 0) || !(bounds.height > 0)) {
+    if (!fallbackBounds) return null;
+    bounds.minX = fallbackBounds.minX;
+    bounds.minY = fallbackBounds.minY;
+    bounds.maxX = fallbackBounds.maxX;
+    bounds.maxY = fallbackBounds.maxY;
+    bounds.width = fallbackBounds.width;
+    bounds.height = fallbackBounds.height;
+    return { kind: 'polygon', bounds, cornerRadius: 0, uniform: false };
+  }
+  // 检测轴对齐矩形（所有点都落在包围盒四角）
+  const corners = new Set(points.map((point) => (
+    (Math.abs(point[0] - bounds.minX) <= 0.05 || Math.abs(point[0] - bounds.maxX) <= 0.05)
+      && (Math.abs(point[1] - bounds.minY) <= 0.05 || Math.abs(point[1] - bounds.maxY) <= 0.05)
+      ? `${Math.abs(point[0] - bounds.minX) <= 0.05 ? '0' : '1'}${Math.abs(point[1] - bounds.minY) <= 0.05 ? '0' : '1'}`
+      : 'x'
+  )));
+  const isRect = points.length >= 4 && !corners.has('x');
+  return { kind: isRect ? 'rect' : 'polygon', bounds, cornerRadius: 0, uniform: true };
 }
 
 function transformPolyPath(parsed, transform) {
@@ -1815,6 +1961,8 @@ module.exports = {
   padsOfComponent,
   collectHeatViaCandidates,
   parsePolyPath,
+  parseOutlinePolylinePoints,
+  parseOutlineSource,
   transformPolyPath,
   boundsOfPoints,
   normalizeBox,

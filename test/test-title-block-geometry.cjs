@@ -3501,6 +3501,38 @@ test('故障注入：回退整板清线失败直接 failed 不进入 autoRouting
   assert.strictEqual(clearCalls, clearsBeforeLocal, '局部成功不得触发整板清线');
 });
 
+test('P11 去重：板框轮廓解析统一由 common.parsePolyPath 单一实现承担，ARC/R/未知指令保持等价', () => {
+  const commonLib = require('../scripts/common.js');
+  const planLib = require('../scripts/plan.js');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(!planSrc.includes('function parseOutlinePolylinePoints'), 'plan.js 不再保留重复的 parseOutlinePolylinePoints 实现');
+  assert.ok(planSrc.includes('return common.parseOutlineSource(source, fallbackBounds);'), 'plan.parseOutlineSource 必须委托 common 单一实现');
+  assert.strictEqual(typeof commonLib.parseOutlinePolylinePoints, 'function');
+  assert.strictEqual(typeof commonLib.parseOutlineSource, 'function');
+  const arcPath = commonLib.parsePolyPath([0, 0, 'L', 100, 0, 'ARC', 90, 100, 100]);
+  assert.strictEqual(arcPath.parseStatus.complete, true, '统一解析器必须支持旧式 ARC 指令');
+  assert.ok(arcPath.operations.some((op) => op.operation === 'ARC' && op.segmentCount >= 3), 'ARC 必须按 ≤6° 离散采样');
+  assert.ok(Math.abs(arcPath.BBox.maxX - 120.71) < 0.2, 'ARC 外凸 maxX 应≈120.71: ' + arcPath.BBox.maxX);
+  assert.ok(arcPath.points.length > 3, 'ARC 应产生离散顶点');
+  const arcOutline = planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'ARC', 90, 100, 100]);
+  assert.ok(arcOutline && arcOutline.kind === 'polygon');
+  assert.ok(Math.abs(arcOutline.bounds.maxX - 120.71) < 0.2 && Math.abs(arcOutline.bounds.maxY - 100) < 0.01);
+  assert.strictEqual(planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'BEZIER', 1, 2, 3, 4]), null, '未知指令仍必须返回 null');
+  assert.strictEqual(planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'ARC', 0, 100, 100]), null, '零扫掠角 ARC 仍必须拒绝');
+  const badArc = commonLib.parsePolyPath([0, 0, 'L', 100, 0, 'ARC', 0, 100, 100]);
+  assert.strictEqual(badArc.parseStatus.complete, false);
+  assert.ok(badArc.unresolvedOperations.length >= 1);
+  assert.deepStrictEqual(commonLib.parseOutlinePolylinePoints([0, 0, 10, 0, 10, 10]), [[0, 0], [10, 0], [10, 10]]);
+  assert.strictEqual(commonLib.parseOutlinePolylinePoints([0, 0, 10, 0]), null, '不足 3 点仍返回 null');
+  assert.strictEqual(commonLib.parseOutlinePolylinePoints(['M', 0, 0, 'L', 1, 1]), null, '非旧式 token 形态不接管');
+  // 注入 EDA 运行时的自包含脚本（snapshot/apply-plan）保持独立副本，不引入 common/require 依赖
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  const start = applySrc.indexOf('const LIVE_APPLIER = `');
+  const ends = [applySrc.indexOf('\n`;', start), applySrc.indexOf('\r\n`;', start)].filter((i) => i > 0);
+  const liveBody = applySrc.slice(start, Math.min.apply(null, ends));
+  assert.ok(liveBody.includes('function __polyParsePath') && !/\brequire\(/.test(liveBody), 'LIVE_APPLIER 注入脚本必须保持自包含解析副本');
+});
+
 Promise.all(pendingTests).then(() => {
   process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
   if (failed) {
