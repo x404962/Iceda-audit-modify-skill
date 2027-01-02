@@ -638,6 +638,16 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
               && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
             compared.push({ param: `designator.${id}.restored`, expected: { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror }, actual: { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror }, ok: attrOk });
             if (!attrOk) issues.push(`designator-orientation.${id}`);
+          } else {
+            const missing = !baseAttr ? 'baseline' : 'after';
+            compared.push({
+              param: `designator.${id}.restored`,
+              expected: baseAttr ? { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror } : 'baseline-designator-row',
+              actual: afterAttr ? { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror } : 'after-designator-row',
+              ok: false,
+              missing
+            });
+            issues.push(`designator-row-missing.${id}`);
           }
         }
       }
@@ -668,6 +678,8 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
               && degDiff(afterAttr.Rotation, baseAttr.Rotation) <= 0.5
               && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
             if (!attrSame) restoreIssues.push(`rollback-designator.${common.text(baseComp.Designator) || baseId}`);
+          } else {
+            restoreIssues.push(`rollback-designator-row-missing.${common.text(baseComp.Designator) || baseId}`);
           }
         }
       }
@@ -2558,7 +2570,7 @@ const FLAG_ENUM_ACCEPTED = {
   'pcb-thermal-via': ['advise', 'auto', 'off', 'on', 'apply', 'true', '1', 'yes', 'false', '0', 'no', 'disable'],
   'designator-align': ['auto', 'advise', 'off', 'plan', 'suggest', 'dry-run', 'false', '0', 'no', 'disable'],
   'bom-quote': ['online', 'file', 'off', 'offline', 'local', 'input', 'disabled', 'false', '0', 'no', 'none'],
-  'bom-quote-alt': ['on', 'off'],
+  'bom-quote-alt': ['on', 'off', 'true', '1', 'yes', 'false', '0', 'no'],
   'pcb-routing-optimize': ['advise', 'advice', 'dry-run', 'auto', 'apply', 'on', 'true', '1', 'yes', 'off', 'false', '0', 'no'],
   'pcb-layout-optimize': ['advise', 'advice', 'dry-run', 'auto', 'apply', 'on', 'true', '1', 'yes', 'off', 'false', '0', 'no']
 };
@@ -2626,13 +2638,17 @@ function inspectSnapshotHealth(snapshot) {
   const projectId = snapshot && snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null;
   if (!common.text(projectId)) reasons.push('缺少 projectId');
   const status = snapshot && snapshot.collectionStatus ? snapshot.collectionStatus : null;
-  if (status && typeof status === 'object') {
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    reasons.push('缺少 collectionStatus 采集状态');
+  } else {
     const check = (label, entry) => {
-      if (entry && typeof entry === 'object' && entry.ok !== true) reasons.push(`${label} 采集失败`);
+      if (!entry || typeof entry !== 'object' || entry.ok !== true) reasons.push(`${label} 采集失败`);
     };
     check('原理图列表', status.schematics);
     check('原理图页面列表', status.schematicPages);
     check('PCB 列表', status.pcb && status.pcb.pcbs);
+    check('PCB 器件列表', status.pcb && status.pcb.components);
+    check('PCB 焊盘列表', status.pcb && status.pcb.pads);
   }
   return { ok: reasons.length === 0, reasons };
 }

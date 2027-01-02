@@ -1309,13 +1309,43 @@ function parsePolyPath(path, options) {
 
 // 2027-01-02（P11 去重）：板框旧式轮廓 token 解析统一基于 parsePolyPath 单一实现。
 // 只接受历史兼容形态（纯数字坐标对，或前两个数字为起点后跟 L/ARC/Z 指令），未知/非法指令返回 null。
+// 2027-01-02（第四轮 F5）：旧实现与 snapshot.__parsePolyPath 均按绝对坐标处理，仅识别 L/ARC/Z（大小写不敏感）；
+// 此处先做 token 守卫并统一转大写，拒绝 M/m 与前导多组数字，避免落入 parsePolyPath 的相对坐标/M 语义。
 function parseOutlinePolylinePoints(source) {
   if (!Array.isArray(source) || source.length < 2) return null;
   const allNumeric = source.every((value) => typeof value === 'number' && Number.isFinite(value));
-  const leadingNumeric = typeof source[0] === 'number' && Number.isFinite(source[0])
-    && typeof source[1] === 'number' && Number.isFinite(source[1]);
-  if (!allNumeric && !leadingNumeric) return null;
-  const parsed = parsePolyPath(source);
+  if (!allNumeric) {
+    if (typeof source[0] !== 'number' || !Number.isFinite(source[0])
+      || typeof source[1] !== 'number' || !Number.isFinite(source[1])) return null;
+    let index = 2;
+    while (index < source.length) {
+      if (typeof source[index] !== 'string') return null;
+      const operation = text(source[index]).toUpperCase();
+      if (!['L', 'ARC', 'Z'].includes(operation)) return null;
+      index += 1;
+      const values = [];
+      while (index < source.length && typeof source[index] !== 'string') {
+        if (typeof source[index] !== 'number' || !Number.isFinite(source[index])) return null;
+        values.push(source[index]);
+        index += 1;
+      }
+      if (operation === 'L') {
+        if (values.length < 2 || values.length % 2 !== 0) return null;
+      } else if (operation === 'ARC') {
+        if (values.length < 3) return null;
+      } else if (values.length) {
+        return null;
+      }
+    }
+  } else if (source.length % 2 !== 0) {
+    return null;
+  }
+  const normalized = allNumeric
+    ? source
+    : [source[0], source[1], ...source.slice(2).map((value) => (
+      typeof value === 'string' ? value.toUpperCase() : value
+    ))];
+  const parsed = parsePolyPath(normalized);
   if (!parsed || !parsed.parseStatus) return null;
   if ((parsed.parseStatus.errors || []).length) return null;
   if ((parsed.unresolvedOperations || []).length) return null;

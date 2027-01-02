@@ -5533,6 +5533,7 @@ function buildPcbLayoutOptimize(context) {
   }
   const advice = routingOpt.optimizeLayout(pcb, {
     maxSuggestions: Number.isFinite(o.maxLayoutSuggestions) ? o.maxLayoutSuggestions : 12,
+    ...(Number.isFinite(o.maxRotationSuggestions) ? { maxRotationSuggestions: o.maxRotationSuggestions } : {}),
     maxDisplacementMil: Number.isFinite(o.maxLayoutDisplacementMil) ? o.maxLayoutDisplacementMil : 200
   });
   advice.mode = mode;
@@ -5572,7 +5573,27 @@ function buildPcbLayoutOptimize(context) {
       pool.length,
       60
     );
-    const selected = pool.slice(0, maxMoves);
+    // auto：旋转精简优先，但为干扰驱动平移保留最低名额（上限为每轮名额的一半），避免多旋转器件长期占满动作池。
+    let selected;
+    if (mode === 'on') {
+      selected = pool.slice(0, maxMoves);
+    } else {
+      const rotationPool = pool.filter((item) => item.kind === 'rotation');
+      const translationPool = pool.filter((item) => item.kind !== 'rotation');
+      if (!rotationPool.length || !translationPool.length) {
+        selected = pool.slice(0, maxMoves);
+      } else {
+        const reserve = Math.min(translationPool.length, Math.max(1, Math.floor(maxMoves / 2)));
+        const rotationTake = Math.min(rotationPool.length, Math.max(1, maxMoves - reserve));
+        selected = [
+          ...rotationPool.slice(0, rotationTake),
+          ...translationPool.slice(0, Math.max(0, maxMoves - rotationTake))
+        ];
+        if (selected.length < maxMoves) {
+          selected.push(...rotationPool.slice(rotationTake, rotationTake + (maxMoves - selected.length)));
+        }
+      }
+    }
     const rotationSelected = selected.filter((item) => item.kind === 'rotation');
     const translationSelected = selected.filter((item) => item.kind !== 'rotation');
     const moves = selected.map((item) => {
@@ -5609,6 +5630,8 @@ function buildPcbLayoutOptimize(context) {
         placement: {
           unit: 'mil',
           strategy: 'routing-aware-grid-placement',
+          initialTotalHpwlMil: advice.initialTotalHpwlMil,
+          postRotationTotalHpwlMil: advice.postRotationTotalHpwlMil,
           totalHpwlMil: advice.totalHpwlMil,
           suggestions: selected
         },

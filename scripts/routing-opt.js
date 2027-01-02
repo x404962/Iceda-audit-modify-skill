@@ -1673,14 +1673,14 @@ function optimizeLayout(pcb, options) {
       layer: num(component.Layer),
       footprint: footprintName,
       pads,
-      padPoints: pads.map((p) => ({ x: num(p.X), y: num(p.Y), net: text(p.Net) })).filter((p) => p.x !== null && p.y !== null),
+      padPoints: pads.map((p) => ({ x: num(p.X), y: num(p.Y), net: text(p.Net), padId: text(p.PrimitiveId) })).filter((p) => p.x !== null && p.y !== null),
       body,
       fixed,
       fixedReason: fixed ? (component.PrimitiveLock === true ? 'locked' : isConnector ? 'connector' : isSwitch ? 'switch' : 'near-edge') : null
     });
   }
   const entryById = new Map(entries.map((e) => [e.id, e]));
-  // 网络端子点集合（焊盘/过孔/导线端点与电气端点）用于估算 HPWL
+  // 网络端子点集合（焊盘/过孔）用于估算 HPWL；接受旋转后按旋转后焊盘坐标重建基线，避免平移评分使用旧坐标。
   const netPoints = new Map();
   const addNetPoint = (net, x, y) => {
     const key = text(net);
@@ -1688,8 +1688,23 @@ function optimizeLayout(pcb, options) {
     if (!netPoints.has(key)) netPoints.set(key, []);
     netPoints.get(key).push({ x: Number(x), y: Number(y) });
   };
-  for (const pad of (pcb && pcb.pads) || []) addNetPoint(pad && pad.Net, pad && pad.X, pad && pad.Y);
-  for (const via of (pcb && pcb.vias) || []) addNetPoint(via && via.Net, via && via.X, via && via.Y);
+  const rebuildNetPoints = () => {
+    netPoints.clear();
+    const ownedPadIds = new Set();
+    for (const entry of entries) {
+      for (const p of entry.padPoints) {
+        addNetPoint(p.net, p.x, p.y);
+        if (p.padId) ownedPadIds.add(p.padId);
+      }
+    }
+    for (const via of (pcb && pcb.vias) || []) addNetPoint(via && via.Net, via && via.X, via && via.Y);
+    for (const pad of (pcb && pcb.pads) || []) {
+      const padId = text(pad && pad.PrimitiveId);
+      if (padId && ownedPadIds.has(padId)) continue;
+      addNetPoint(pad && pad.Net, pad && pad.X, pad && pad.Y);
+    }
+  };
+  rebuildNetPoints();
   const netHpwl = (net) => {
     const pts = netPoints.get(net) || [];
     if (pts.length < 2) return 0;
@@ -1702,14 +1717,20 @@ function optimizeLayout(pcb, options) {
     }
     return (maxX - minX) + (maxY - minY);
   };
-  const netSet = new Set(netPoints.keys());
-  const baselineHpwl = {};
-  let totalHpwl = 0;
-  for (const net of netSet) {
-    const h = netHpwl(net);
-    baselineHpwl[net] = h;
-    totalHpwl += h;
-  }
+  const computeHpwlBaseline = () => {
+    const baseline = {};
+    let total = 0;
+    for (const net of netPoints.keys()) {
+      const h = netHpwl(net);
+      baseline[net] = h;
+      total += h;
+    }
+    return { baseline, total };
+  };
+  const initialHpwl = computeHpwlBaseline();
+  let baselineHpwl = initialHpwl.baseline;
+  let totalHpwl = initialHpwl.total;
+  const initialTotalHpwl = initialHpwl.total;
   const interference = analyzeTraceComponentInterference(pcb, null);
   const interferenceByComponent = new Map((interference.samples || []).map((row) => [row.primitiveId, row]));
   // 每个器件移动只影响其连接网络；对每个候选目标点重算相关网络 HPWL
@@ -1758,6 +1779,7 @@ function optimizeLayout(pcb, options) {
     protectedBoxesByComponent.get(cid).push(box);
   };
   for (const [cid, boxes] of silkBoxesByComponent) for (const box of boxes) addProtected(cid, box);
+  const designatorBoxesByComponent = new Map();
   const designatorRows = Array.isArray(pcb && pcb.designators)
     ? pcb.designators
     : (Array.isArray(pcb && pcb.attributes) ? pcb.attributes.filter((a) => text(a && a.Key) === 'Designator') : []);
@@ -1766,6 +1788,10 @@ function optimizeLayout(pcb, options) {
     const cid = text(row && row.ParentPrimitiveId);
     const box = normalizeBox(row && (row.BBox || row.bbox));
     addProtected(cid, box);
+    if (cid && box) {
+      if (!designatorBoxesByComponent.has(cid)) designatorBoxesByComponent.set(cid, []);
+      designatorBoxesByComponent.get(cid).push(box);
+    }
   }
   const overlapsOtherProtected = (target, ownId, gap) => {
     for (const [cid, boxes] of protectedBoxesByComponent) {
@@ -1776,21 +1802,50 @@ function optimizeLayout(pcb, options) {
     }
     return false;
   };
-  // 2027-01-02：先计算旋转精简候选并更新已旋转器件占用盒，后续平移候选自动避让且互斥。
-  const rotationLayout = optimizeRotationLayout(pcb, entries, o);
+  // 2027-01-02：先计算旋转精简候选并更新已旋转器件占用盒/焊盘/网络点，后续平移评分与避让均基于旋转后布局。
+  const maxSuggestions = Number.isFinite(o.maxSuggestions) ? Math.max(0, Math.floor(o.maxSuggestions)) : 12;
+  const rotationCap = Math.min(
+    maxSuggestions,
+    Number.isFinite(o.maxRotationSuggestions)
+      ? Math.max(0, Math.floor(o.maxRotationSuggestions))
+      : DEFAULT_MAX_ROTATION_SUGGESTIONS
+  );
+  const rotationLayout = optimizeRotationLayout(pcb, entries, Object.assign({}, o, { maxRotationSuggestions: rotationCap }));
   for (const suggestion of rotationLayout.suggestions) {
     const entry = entryById.get(suggestion.primitiveId);
     if (!entry) continue;
     const state = rotationLayout.rotatedBodies.get(suggestion.primitiveId);
-    if (state) entry.body = state.body;
+    if (state) {
+      entry.body = state.body;
+      if (Array.isArray(state.pads)) {
+        entry.padPoints = state.pads
+          .map((pp) => ({
+            x: num(pp.x),
+            y: num(pp.y),
+            net: text(pp.net),
+            padId: text(pp.pad && pp.pad.PrimitiveId)
+          }))
+          .filter((pp) => pp.x !== null && pp.y !== null);
+      }
+    }
     entry.rotation = suggestion.rotation;
   }
+  let postRotationTotalHpwl = initialTotalHpwl;
+  if (rotationLayout.suggestions.length) {
+    rebuildNetPoints();
+    const recomputed = computeHpwlBaseline();
+    baselineHpwl = recomputed.baseline;
+    totalHpwl = recomputed.total;
+    postRotationTotalHpwl = totalHpwl;
+  }
+  const translationBudget = Math.max(0, maxSuggestions - rotationLayout.suggestions.length);
   const movable = entries.filter((e) => !e.fixed && e.padPoints.length > 0 && !rotationLayout.rotatedIds.has(e.id));
   const fixedEntries = entries.filter((e) => e.fixed);
   const suggestions = [];
   const steps = [];
   for (let s = grid; s <= maxDisplacement; s += grid) steps.push(s);
   for (const entry of movable) {
+    if (translationBudget <= 0) break;
     const currentInterference = interferenceByComponent.has(entry.id)
       ? interferenceByComponent.get(entry.id).crossingLineCount
       : 0;
@@ -1826,11 +1881,12 @@ function optimizeLayout(pcb, options) {
       }
       if (blocked) continue;
       if (overlapsOtherProtected(target, entry.id, 4)) continue;
-      const ownSilk = silkBoxesByComponent.get(entry.id) || [];
-      if (ownSilk.some((box) => {
-        const movedSilk = translateBox(box, dx, dy);
-        return overlapsOtherProtected(movedSilk, entry.id, 4)
-          || entries.some((other) => other.id !== entry.id && boxesOverlap(movedSilk, other.body, 0));
+      const ownMigrating = (silkBoxesByComponent.get(entry.id) || [])
+        .concat(designatorBoxesByComponent.get(entry.id) || []);
+      if (ownMigrating.some((box) => {
+        const movedBox = translateBox(box, dx, dy);
+        return overlapsOtherProtected(movedBox, entry.id, 4)
+          || entries.some((other) => other.id !== entry.id && boxesOverlap(movedBox, other.body, 0));
       })) continue;
       const hpwlAfter = computeHpwlAfter(entry, dx, dy);
       const hpwlDelta = hpwlAfter - totalHpwl; // 负值=连线变短
@@ -1847,9 +1903,7 @@ function optimizeLayout(pcb, options) {
     }
     if (!best) continue;
     const hpwlImprovement = -best.hpwlDelta;
-    const meaningful = hpwlImprovement >= Math.max(4, baselineHpwl ? 0 : 0)
-      && best.scoreDelta < -1
-      && (hpwlImprovement >= 4 || (currentInterference > 0 && BestinterferenceOk(best)));
+    const meaningful = hpwlImprovement >= 4 && best.scoreDelta < -1;
     if (!meaningful) continue;
     suggestions.push({
       designator: entry.designator,
@@ -1866,8 +1920,8 @@ function optimizeLayout(pcb, options) {
       hpwlImprovementMil: round(hpwlImprovement, 1),
       interferenceBefore: currentInterference,
       reason: currentInterference > 0
-        ? `异网走线穿越器件本体 ${currentInterference} 段；平移后预估缩短连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印）`
-        : `平移后预估缩短相关网络连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印）`,
+        ? `异网走线穿越器件本体 ${currentInterference} 段；平移后预估缩短连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印/位号，且自身随迁丝印/位号不压其他器件）`
+        : `平移后预估缩短相关网络连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印/位号，且自身随迁丝印/位号不压其他器件）`,
       confidence: hpwlImprovement >= 15 ? 'medium' : 'low'
     });
   }
@@ -1876,6 +1930,7 @@ function optimizeLayout(pcb, options) {
   const accepted = [];
   const occupied = entries.map((e) => ({ id: e.id, box: e.body }));
   for (const suggestion of suggestions) {
+    if (accepted.length >= translationBudget) break;
     const entry = entryById.get(suggestion.primitiveId);
     if (!entry) continue;
     const target = translateBox(entry.body, suggestion.dx, suggestion.dy);
@@ -1884,7 +1939,6 @@ function optimizeLayout(pcb, options) {
     accepted.push(suggestion);
     const slot = occupied.find((item) => item.id === entry.id);
     if (slot) slot.box = target;
-    if (accepted.length >= (Number.isFinite(o.maxSuggestions) ? o.maxSuggestions : 12)) break;
   }
   const combined = [...rotationLayout.suggestions, ...accepted];
   return {
@@ -1893,10 +1947,13 @@ function optimizeLayout(pcb, options) {
     coordinateUnits: 'mil',
     gridMil: grid,
     maxDisplacementMil: maxDisplacement,
+    maxSuggestions,
     componentCount: entries.length,
     movableCount: movable.length,
     fixedDesignators: fixedEntries.map((e) => e.designator).filter(Boolean),
     fixedReasons: fixedEntries.map((e) => ({ designator: e.designator, reason: e.fixedReason })).slice(0, 60),
+    initialTotalHpwlMil: round(initialTotalHpwl, 1),
+    postRotationTotalHpwlMil: round(postRotationTotalHpwl, 1),
     totalHpwlMil: round(totalHpwl, 1),
     traceComponentInterference: {
       crossingLineCount: interference.crossingLineCount,
@@ -1919,10 +1976,6 @@ function optimizeLayout(pcb, options) {
     suggestions: combined,
     enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-layout-optimize auto'
   };
-}
-
-function BestinterferenceOk(best) {
-  return best && best.interferenceGain > 0;
 }
 
 // 将建议转换为可回灌的 pcb-layout-plan/v1 结构（不含固定器件）。

@@ -3245,6 +3245,14 @@ async function __rollbackSafeSchMove(descriptor) {
   await __sleep(200);
 }
 
+// 统一 DRC 失败判定：state=failed 或违规数超过动作允许上限（布局/移动/丝印降级同一口径）。
+function __layoutDrcFailed(drc, maxViolations) {
+  if (!drc) return false;
+  if (__text(drc.state) === 'failed') return true;
+  const total = __finite(drc.totalCount);
+  return total !== null && total > (__finite(maxViolations) || 0);
+}
+
 // 2026-12-30：提取官方 DRC 违规摘要（checkDetailed({includeGroups:true}) 的 violations）。
 function __drcViolationBrief(drc) {
   const list = drc && Array.isArray(drc.violations) ? drc.violations.slice(0, 12) : [];
@@ -4284,7 +4292,7 @@ async function __executeAction(action, precheck) {
         }
         // 4. DRC 验证（局部重布后 DRC 不干净时自动回退整板清线重布再验一次）
         let drc = await eda.pcb_Drc.checkDetailed();
-        if (drc && drc.state === 'failed' && drc.totalCount > 0 && rerouteScope === 'local') {
+        if (drc && __layoutDrcFailed(drc, 0) && rerouteScope === 'local') {
           rerouteScope = 'local-fallback-full';
           if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
           const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
@@ -4304,8 +4312,8 @@ async function __executeAction(action, precheck) {
           }
           drc = await eda.pcb_Drc.checkDetailed();
         }
-        if (drc && drc.state === 'failed' && drc.totalCount > 0) {
-          throw new Error('移动器件后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + p.primitiveId);
+        if (drc && __layoutDrcFailed(drc, 0)) {
+          throw new Error('移动器件后 DRC 违规 ' + (__finite(drc.totalCount) || 0) + ' 个，回滚: ' + p.primitiveId);
         }
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
@@ -4432,7 +4440,7 @@ async function __executeAction(action, precheck) {
             throw new Error('降级 move_component 后重建铺铜失败: ' + pourRebuild.errors.join('；'));
           }
           let drc = await eda.pcb_Drc.checkDetailed();
-          if (drc && drc.state === 'failed' && drc.totalCount > 0 && rerouteScope === 'local') {
+          if (drc && __layoutDrcFailed(drc, 0) && rerouteScope === 'local') {
             rerouteScope = 'local-fallback-full';
             if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
             const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
@@ -4452,8 +4460,8 @@ async function __executeAction(action, precheck) {
             }
             drc = await eda.pcb_Drc.checkDetailed();
           }
-          if (drc && drc.state === 'failed' && drc.totalCount > 0) {
-            throw new Error('降级 move_component 后 DRC 违规 ' + drc.totalCount + ' 个，回滚: ' + compId);
+          if (drc && __layoutDrcFailed(drc, 0)) {
+            throw new Error('降级 move_component 后 DRC 违规 ' + (__finite(drc.totalCount) || 0) + ' 个，回滚: ' + compId);
           }
           result.mutated = true;
           result.modifiedScopes = ['pcb'];
@@ -5494,8 +5502,7 @@ async function __executeAction(action, precheck) {
         }
         drc = await eda.pcb_Drc.checkDetailed();
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
-        const drcFailed = drc && __text(drc.state) === 'failed';
-        if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
+        if (p.drcGate !== false && __layoutDrcFailed(drc, p.maxDrcViolations)) {
           throw new Error('全局重布局后 DRC 违规 ' + drcTotal + ' 个（state=' + __text(drc && drc.state) + '），执行回滚');
         }
       } catch (gateError) {
@@ -5642,6 +5649,16 @@ async function __executeAction(action, precheck) {
         await __sleep(1000);
         if (designatorBaseline.size) {
           designatorNormalize = await __restoreRotatedDesignators(designatorBaseline);
+          const failedItems = Array.isArray(designatorNormalize.items)
+            ? designatorNormalize.items.filter((item) => item && item.ok === false)
+            : [];
+          const failureDetail = [
+            ...(Array.isArray(designatorNormalize.errors) ? designatorNormalize.errors : []),
+            ...failedItems.map((item) => (__text(item.designator) || __text(item.componentId)) + ':' + (__text(item.reason) || 'failed'))
+          ].filter(Boolean).join('；');
+          if ((designatorNormalize.failed || 0) > 0 || failureDetail) {
+            throw new Error('旋转后位号朝向恢复失败' + ((designatorNormalize.failed || 0) > 0 ? ' ' + designatorNormalize.failed + ' 个' : '') + ': ' + (failureDetail || 'unknown'));
+          }
         }
         if (p.reroute !== false) {
           // 2027-01-01 方案一：clearRouting('all') 会删除 GND 缝合/散热过孔，若等重布后再补回，
@@ -5683,7 +5700,7 @@ async function __executeAction(action, precheck) {
         }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         const localDrcFailed = p.drcGate !== false && rerouteScope === 'local'
-          && drc && (__text(drc.state) === 'failed' || (__finite(drc.totalCount) || 0) > (__finite(p.maxDrcViolations) || 0));
+          && __layoutDrcFailed(drc, p.maxDrcViolations);
         if (localDrcFailed) {
           // 2027-01-02：局部重布后 DRC 不干净 → 自动回退整板清线重布再验一次。
           rerouteScope = 'local-fallback-full';
@@ -5706,8 +5723,7 @@ async function __executeAction(action, precheck) {
           drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         }
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
-        const drcFailed = drc && __text(drc.state) === 'failed';
-        if (p.drcGate !== false && (drcFailed || drcTotal > (__finite(p.maxDrcViolations) || 0))) {
+        if (p.drcGate !== false && __layoutDrcFailed(drc, p.maxDrcViolations)) {
           const gateBrief = __drcViolationBrief(drc);
           const detail = gateBrief.slice(0, 4)
             .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '') + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))
@@ -5724,8 +5740,12 @@ async function __executeAction(action, precheck) {
         // 2027-01-01：按基线精确恢复且逐网长度/过孔集合核对通过时，允许同会话 DRC 因连接性缓存未刷新产生的
         // 仅 No Connection 假阳性；最终仍由强制新会话回读的 afterSnapshot.pcb.drc 判定（见 readbackPcbRelayout）。
         const baselineRestored = Boolean(rb.copperRestore && rb.copperRestore.ok === true);
-        const restoredClean = baselineRestored || (Boolean(post) && __text(post.state) !== 'failed'
-          && (__finite(post.totalCount) === null || __finite(post.totalCount) === 0));
+        const rollbackDesignatorClean = !rollbackDesignators
+          || ((rollbackDesignators.failed || 0) === 0
+            && !(Array.isArray(rollbackDesignators.errors) && rollbackDesignators.errors.length));
+        const restoredClean = (baselineRestored || (Boolean(post) && __text(post.state) !== 'failed'
+          && (__finite(post.totalCount) === null || __finite(post.totalCount) === 0)))
+          && rollbackDesignatorClean;
         result.mutated = true;
         result.modifiedScopes = ['pcb'];
         result.rolledBack = true;
@@ -5765,13 +5785,13 @@ async function __executeAction(action, precheck) {
           return result;
         }
         result.readbackValid = false;
-        throw new Error(__errorText(gateError) + '；回滚后复检仍有 DRC: ' + JSON.stringify(post) + '。请使用本轮开始时创建的工程备份恢复。');
+        throw new Error(__errorText(gateError)
+          + (rollbackDesignatorClean ? '' : '；位号朝向回滚失败: ' + JSON.stringify(rollbackDesignators))
+          + '；回滚后复检仍有 DRC: ' + JSON.stringify(post)
+          + '。请使用本轮开始时创建的工程备份恢复。');
       }
       result.mutated = true;
       result.modifiedScopes = ['pcb'];
-      if (designatorNormalize && designatorNormalize.failed) {
-        result.warnings = ['旋转后位号朝向恢复失败 ' + designatorNormalize.failed + ' 个: ' + designatorNormalize.errors.join('；') + '；可在下一轮 modify 由位号朝向规范化自动修复。'];
-      }
       result.returnValue = {
         moveCount: resolved.length,
         route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
