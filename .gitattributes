@@ -1,0 +1,2 @@
+# 2027-01-02：统一以 LF 检出，避免 Windows core.autocrlf=true 下正则守卫与快照源码出现 CRLF 差异。
+* text=auto eol=lf

@@ -3734,8 +3734,16 @@ async function __runLocalRerouteAfterMove(copperBaseline, localPlan, acuteAllowa
 }
 
 async function __fallbackFullReroute(copperBaseline, acuteAllowance, sleepMs) {
-  const out = { route: null, routeError: null, rerouteQuality: null, viaRestore: null };
-  try { await eda.pcb_Document.clearRouting('all'); } catch (e) { /* 清线失败不阻断 */ }
+  const out = { failed: false, clearError: null, route: null, routeError: null, rerouteQuality: null, viaRestore: null };
+  try {
+    await eda.pcb_Document.clearRouting('all');
+  } catch (e) {
+    // 2027-01-02：回退整板重布前清线失败不能继续叠线，直接判回退失败并写入 clearError，交由上层进入回滚。
+    out.failed = true;
+    out.clearError = __errorText(e);
+    out.routeError = 'fallback-clear-routing-failed: ' + out.clearError;
+    return out;
+  }
   await __sleep(1200);
   out.viaRestore = await __restoreGndStitchingVias(copperBaseline && copperBaseline.vias);
   await __sleep(400);
@@ -3782,6 +3790,13 @@ async function __runMovedReroute(copperBaseline, localPlan, acuteAllowance, slee
     out.localReroute = lastLocal;
     out.scope = 'local-fallback-full';
     const fallback = await __fallbackFullReroute(copperBaseline, acuteAllowance, sleepMs);
+    if (fallback.failed) {
+      out.route = null;
+      out.routeError = fallback.routeError;
+      out.fallbackClearError = fallback.clearError;
+      if (out.localReroute) out.localReroute.fallbackClearError = fallback.clearError;
+      return out;
+    }
     out.route = fallback.route;
     out.routeError = fallback.routeError;
     out.rerouteQuality = fallback.rerouteQuality;
@@ -4235,7 +4250,11 @@ async function __executeAction(action, precheck) {
           }
         }
         if (!localCleared) {
-          try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+          try {
+            await eda.pcb_Document.clearRouting();
+          } catch (clearError) {
+            throw new Error('移动器件前清线失败: ' + __errorText(clearError) + ': ' + p.primitiveId);
+          }
         }
         await __sleep(1000);
         // 2. 移器件
@@ -4251,6 +4270,9 @@ async function __executeAction(action, precheck) {
         let rerouteQuality = rerouteRun.rerouteQuality;
         localReroute = rerouteRun.localReroute;
         rerouteScope = rerouteRun.scope;
+        if (rerouteRun.routeError) {
+          throw new Error('移动器件后自动布线失败: ' + rerouteRun.routeError + ': ' + p.primitiveId);
+        }
         if (!rerouteQuality.guard.ok) {
           throw new Error('重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + p.primitiveId);
         }
@@ -4266,6 +4288,11 @@ async function __executeAction(action, precheck) {
           rerouteScope = 'local-fallback-full';
           if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
           const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
+          if (fallback.failed) {
+            if (localReroute) localReroute.fallbackClearError = fallback.clearError;
+            throw new Error('局部重布后 DRC 不净且回退整板清线失败: ' + fallback.clearError + ': ' + p.primitiveId);
+          }
+          if (fallback.routeError) throw new Error('移动器件后回退整板自动布线失败: ' + fallback.routeError + ': ' + p.primitiveId);
           routingBefore = fallback.route ? fallback.route : { error: fallback.routeError };
           rerouteQuality = fallback.rerouteQuality;
           if (!rerouteQuality.guard.ok) {
@@ -4373,7 +4400,11 @@ async function __executeAction(action, precheck) {
             }
           }
           if (!localCleared) {
-            try { await eda.pcb_Document.clearRouting(); } catch (e) { /* clearRouting 失败不阻断 */ }
+            try {
+              await eda.pcb_Document.clearRouting();
+            } catch (clearError) {
+              throw new Error('降级 move_component 前清线失败: ' + __errorText(clearError) + ': ' + compId);
+            }
           }
           await __sleep(1000);
           const moved = await eda.pcb_PrimitiveComponent.modify(compId, moveProps);
@@ -4389,6 +4420,9 @@ async function __executeAction(action, precheck) {
           let rerouteQuality = rerouteRun.rerouteQuality;
           localReroute = rerouteRun.localReroute;
           rerouteScope = rerouteRun.scope;
+          if (rerouteRun.routeError) {
+            throw new Error('降级 move_component 后自动布线失败: ' + rerouteRun.routeError + ': ' + compId);
+          }
           if (!rerouteQuality.guard.ok) {
             throw new Error('降级重布线输出锐角拐角 ' + rerouteQuality.guard.acuteCount + ' 个（基线 ' + rerouteQuality.guard.baselineAcuteCount + ' 个' + (rerouteQuality.guard.acuteAllowance > 0 ? '，已授权允许新增 ' + rerouteQuality.guard.acuteAllowance + ' 个' : '') + '），拒绝落盘: ' + compId);
           }
@@ -4402,6 +4436,11 @@ async function __executeAction(action, precheck) {
             rerouteScope = 'local-fallback-full';
             if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
             const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
+            if (fallback.failed) {
+              if (localReroute) localReroute.fallbackClearError = fallback.clearError;
+              throw new Error('降级 move_component 局部重布后 DRC 不净且回退整板清线失败: ' + fallback.clearError + ': ' + compId);
+            }
+            if (fallback.routeError) throw new Error('降级 move_component 后回退整板自动布线失败: ' + fallback.routeError + ': ' + compId);
             routingBefore = fallback.route ? fallback.route : { error: fallback.routeError };
             rerouteQuality = fallback.rerouteQuality;
             if (!rerouteQuality.guard.ok) {
@@ -5428,7 +5467,11 @@ async function __executeAction(action, precheck) {
       let preRouteViaRestore = null;
       const copperBaseline = await __captureCopperBaseline();
       try {
-        try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+        try {
+          await eda.pcb_Document.clearRouting('all');
+        } catch (clearError) {
+          throw new Error('全局重布局前清线失败: ' + __errorText(clearError));
+        }
         await __sleep(1500);
         layoutResult = await eda.pcb_Document.autoLayout();
         await __sleep(2000);
@@ -5545,6 +5588,7 @@ async function __executeAction(action, precheck) {
       let designatorNormalize = null;
       let groupId = null;
       let groupCommitted = false;
+      let groupCommitAttempted = false;
       let groupCommitResult = null;
       let groupError = null;
       try {
@@ -5584,7 +5628,11 @@ async function __executeAction(action, precheck) {
           }
         }
         if (!localCleared) {
-          try { await eda.pcb_Document.clearRouting('all'); } catch (clearError) { /* 清线失败不阻断 */ }
+          try {
+            await eda.pcb_Document.clearRouting('all');
+          } catch (clearError) {
+            throw new Error('布局计划整板清线失败: ' + __errorText(clearError));
+          }
         }
         await __sleep(1200);
         for (const item of resolved) {
@@ -5620,6 +5668,7 @@ async function __executeAction(action, precheck) {
         // 2027-01-01：与走线精简同口径——未提交命令组内 DRC 会按旧填充区判定，且未提交组会丢弃后续保存；
         // 因此先提交命令组再做最终 DRC 门禁，提交失败视为门禁失败进入回滚。
         if (groupId) {
+          groupCommitAttempted = true;
           try {
             groupCommitResult = await eda.pcb_Document.commitCommandGroup(groupId);
             groupCommitted = groupCommitResult !== false;
@@ -5640,6 +5689,10 @@ async function __executeAction(action, precheck) {
           rerouteScope = 'local-fallback-full';
           if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) }; }
           const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 4000);
+          if (fallback.failed) {
+            if (localReroute) localReroute.fallbackClearError = fallback.clearError;
+            throw new Error('布局计划局部重布后 DRC 不净且回退整板清线失败: ' + fallback.clearError);
+          }
           if (fallback.routeError) throw new Error('布局计划回退整板自动布线失败: ' + fallback.routeError);
           routeResult = fallback.route;
           rerouteQuality = fallback.rerouteQuality;
@@ -5681,7 +5734,7 @@ async function __executeAction(action, precheck) {
           rolledBack: true,
           groupRolledBack: rb.groupRolledBack,
           rollbackCommandGroup: rb.rollbackCommandGroup || 'unavailable',
-          groupCommit: groupId ? (groupCommitted ? 'committed' : 'failed') : 'unavailable',
+          groupCommit: groupId ? (groupCommitAttempted ? (groupCommitted ? 'committed' : 'failed') : 'not-attempted') : 'unavailable',
           groupError,
           route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
           rerouteScope,

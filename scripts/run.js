@@ -2094,6 +2094,7 @@ function buildCapabilities() {
         { flag: '--pcb-layout-optimize auto|on', reason: 'Rotates symmetric 2-pin components 180 degrees and/or moves components, then reroutes affected nets (local reroute first).' },
         { flag: '--pcb-relayout native', reason: 'Blind native auto-layout moves/rotates mechanical anchors.' },
         { flag: '--pcb-layout-plan <file>', reason: 'Applies an agent-generated whole-board layout plan.' },
+        { flag: '--routing-acute-allowance N>0', reason: 'Relaxes the reroute acute-corner gate above baseline; requires explicit user authorization.' },
         { flag: '--sch-layout-plan <file>', reason: 'Moves schematic components and attached wires.' },
         { flag: '--mode modify', reason: 'When the user only requested read-only inspection; never escalate an inspection request into a mutation.' }
       ],
@@ -2110,7 +2111,7 @@ function buildCapabilities() {
       { id: 'inspect', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode inspect', summary: 'Read-only inspection and report.' },
       { id: 'preflight', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode preflight', summary: 'Read-only gates before real execution.' },
       { id: 'modify-default', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode modify', summary: 'Default guarded modify; high-impact optimizations stay advice-only.' },
-      { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify, 180-degree rotation simplification of symmetric 2-pin components and interference-driven layout moves.' },
+      { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify, 180-degree rotation simplification of symmetric 2-pin components and interference-driven layout moves. Add --routing-acute-allowance N (>0) only after explicit user authorization to relax the acute-corner gate.' },
       { id: 'modify-copper-pour', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-copper-pour on --copper-pour-net GND --copper-pour-layers 1,2', summary: 'Create top+bottom GND copper pours when hard gates pass.' },
       { id: 'modify-board-fit-thermal-via', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-board-fit auto --pcb-thermal-via auto', summary: 'Shrink/round the board outline keeping layout (rebuild pours) and add GND thermal vias with DRC=0 gates and rollback.' },
       { id: 'modify-layout-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-layout-plan <pcb-layout-plan.json>', summary: 'Apply an agent-generated PCB layout plan with DRC=0 gate and rollback.' },
@@ -2209,6 +2210,10 @@ function buildRerunCommand(state, options) {
   if (state.maxSilkMovesPerRun !== undefined && state.maxSilkMovesPerRun !== null
     && (state.silkMovesExplicit || state.maxSilkMovesPerRun !== 1)) {
     parts.push('--silk-moves-per-run', String(state.maxSilkMovesPerRun));
+  }
+  // 2027-01-02：保留用户已显式授权的锐角门禁放宽量，避免 nextSteps 重跑命令丢失该授权参数。
+  if (Number(state.routingAcuteAllowance) > 0) {
+    parts.push('--routing-acute-allowance', String(state.routingAcuteAllowance));
   }
   if (state.copperPourMode === 'on') {
     parts.push('--pcb-copper-pour', 'on');
@@ -2531,6 +2536,7 @@ function resultSummary(state) {
       } : null
     },
     readback: state.readback,
+    flagAdjustments: state.flagAdjustments || [],
     nextSteps: computeNextSteps(state),
     sessions: {
       createdSessionIds: state.createdSessionIds,
@@ -2542,6 +2548,93 @@ function resultSummary(state) {
 function splitListFlag(value) {
   if (value === undefined || value === null || value === true) return [];
   return String(value).split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+}
+
+// 2027-01-02：非法枚举/越界数值会被保守归一（如非法 --pcb-board-fit 回退 advise、越界数值钳制）。
+// 下列集合与 plan.js/routing-opt.js/bom-quote.js 的 normalize*Mode 接受别名保持一致。
+const FLAG_ENUM_ACCEPTED = {
+  'pcb-copper-pour': ['advise', 'auto', 'on', 'off', 'true', '1', 'yes', 'false', '0', 'no'],
+  'pcb-board-fit': ['advise', 'auto', 'off', 'on', 'apply', 'true', '1', 'yes', 'false', '0', 'no', 'disable'],
+  'pcb-thermal-via': ['advise', 'auto', 'off', 'on', 'apply', 'true', '1', 'yes', 'false', '0', 'no', 'disable'],
+  'designator-align': ['auto', 'advise', 'off', 'plan', 'suggest', 'dry-run', 'false', '0', 'no', 'disable'],
+  'bom-quote': ['online', 'file', 'off', 'offline', 'local', 'input', 'disabled', 'false', '0', 'no', 'none'],
+  'bom-quote-alt': ['on', 'off'],
+  'pcb-routing-optimize': ['advise', 'advice', 'dry-run', 'auto', 'apply', 'on', 'true', '1', 'yes', 'off', 'false', '0', 'no'],
+  'pcb-layout-optimize': ['advise', 'advice', 'dry-run', 'auto', 'apply', 'on', 'true', '1', 'yes', 'off', 'false', '0', 'no']
+};
+
+function collectFlagAdjustments(state, flags) {
+  const adjustments = [];
+  const sources = flags || {};
+  const effectiveByFlag = {
+    'silk-moves-per-run': state.maxSilkMovesPerRun,
+    'pcb-copper-pour': state.copperPourMode,
+    'copper-pour-inset-mil': state.copperPourInsetMil,
+    'pcb-board-fit': state.boardFitMode,
+    'board-fit-margin-mil': state.boardFitMarginMil,
+    'board-corner-radius': state.boardCornerRadius,
+    'pcb-thermal-via': state.thermalViaMode,
+    'thermal-vias-per-pad': state.thermalViasPerPad,
+    'designator-align': state.designatorAlignMode,
+    'bom-quote': state.bomQuoteMode,
+    'bom-quote-timeout': state.bomQuoteTimeoutMs,
+    'bom-quote-concurrency': state.bomQuoteConcurrency,
+    'bom-quote-alt': state.bomQuoteAlternatives === false ? 'off' : 'on',
+    'pcb-routing-optimize': state.routingOptimizeMode,
+    'routing-rewrites-per-run': state.maxRoutingRewrites,
+    'pcb-layout-optimize': state.layoutOptimizeMode,
+    'layout-suggestions-max': state.maxLayoutSuggestions,
+    'layout-moves-max': state.maxLayoutMoves,
+    'layout-max-displacement-mil': state.maxLayoutDisplacementMil,
+    'routing-acute-allowance': state.routingAcuteAllowance
+  };
+  for (const spec of RUN_FLAG_SPECS) {
+    if (!Object.prototype.hasOwnProperty.call(effectiveByFlag, spec.name)) continue;
+    let raw = sources[spec.name];
+    let source = 'flag';
+    if (raw === undefined && Array.isArray(spec.env) && spec.env.length) {
+      for (const envName of spec.env) {
+        if (process.env[envName] !== undefined && process.env[envName] !== '') {
+          raw = process.env[envName];
+          source = 'env:' + envName;
+          break;
+        }
+      }
+    }
+    if (raw === undefined) continue;
+    const rawText = String(raw).trim();
+    let reason = null;
+    if (spec.kind === 'enum') {
+      const accepted = FLAG_ENUM_ACCEPTED[spec.name] || (spec.values || []).map((v) => String(v).toLowerCase());
+      if (!accepted.includes(rawText.toLowerCase())) reason = 'invalid-enum-fallback';
+    } else if (spec.kind === 'number') {
+      const n = Number(rawText);
+      if (rawText === '' || !Number.isFinite(n)) reason = 'invalid-number-fallback';
+      else if (spec.min !== undefined && n < spec.min) reason = 'number-clamped-min';
+      else if (spec.max !== undefined && n > spec.max) reason = 'number-clamped-max';
+    }
+    if (reason) {
+      adjustments.push({ flag: '--' + spec.name, raw: rawText, effective: effectiveByFlag[spec.name], reason, source });
+    }
+  }
+  return adjustments;
+}
+
+// 2027-01-02：巡检快照完整性判定——空/假工程或关键采集失败时禁止输出后续修改建议（实际修改另有 plan.js projectId 门禁）。
+function inspectSnapshotHealth(snapshot) {
+  const reasons = [];
+  const projectId = snapshot && snapshot.meta && snapshot.meta.project ? snapshot.meta.project.projectId : null;
+  if (!common.text(projectId)) reasons.push('缺少 projectId');
+  const status = snapshot && snapshot.collectionStatus ? snapshot.collectionStatus : null;
+  if (status && typeof status === 'object') {
+    const check = (label, entry) => {
+      if (entry && typeof entry === 'object' && entry.ok !== true) reasons.push(`${label} 采集失败`);
+    };
+    check('原理图列表', status.schematics);
+    check('原理图页面列表', status.schematicPages);
+    check('PCB 列表', status.pcb && status.pcb.pcbs);
+  }
+  return { ok: reasons.length === 0, reasons };
 }
 
 function loadTitleBlockOptions(flags) {
@@ -2826,8 +2919,10 @@ async function prepareStage(state, parsed) {
     ? Math.min(1000, layoutDispParsed)
     : routingOpt.DEFAULT_MAX_DISPLACEMENT_MIL;
   // 2027-01-01：重布线锐角质量门禁默认允许新增 0 个；只有用户显式授权时才可放宽（范围 0..20，写入动作参数与回读证据）。
-  const acuteAllowParsed = Number.parseInt(flagString(flags, 'routing-acute-allowance') || process.env.JLC_ROUTING_ACUTE_ALLOWANCE || '0', 10);
-  state.routingAcuteAllowance = Number.isFinite(acuteAllowParsed) ? Math.min(20, Math.max(0, acuteAllowParsed)) : 0;
+  // 2027-01-02：统一复用 plan.js 的 normalizeRoutingAcuteAllowance，避免与 parseInt 口径不一致（如 '5abc'）。
+  state.routingAcuteAllowance = planLib.normalizeRoutingAcuteAllowance(
+    flagString(flags, 'routing-acute-allowance') || process.env.JLC_ROUTING_ACUTE_ALLOWANCE || '0'
+  );
   if ((state.layoutOptimizeMode === 'on' || state.layoutOptimizeMode === 'auto') && !state.silkMovesExplicit) {
     state.maxSilkMovesPerRun = 0;
   }
@@ -2851,6 +2946,8 @@ async function prepareStage(state, parsed) {
     ? Math.min(8, bomQuoteConcParsed)
     : 3;
   state.bomQuoteAlternatives = !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on');
+  // 2027-01-02：显式传入但被保守归一/钳制的参数记录为证据，避免调用方误以为原始值已生效。
+  state.flagAdjustments = collectFlagAdjustments(state, flags);
   // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
   // 由计划阶段依据来源闭环证据决定是否自动启用受控修复（仅删除可信旧技能框，永不删未知/手绘框）。
   const discoveredHistory = discoverHistoryDirs(state.projectInfo.projectRoot);
@@ -2959,6 +3056,12 @@ async function runInspect(state) {
     writeArtifact(state, 'beforeSnapshot', 'before-snapshot.json', snapshot);
     assertFreshSnapshotSession(snapshot.meta && snapshot.meta.session, '巡检快照');
   });
+
+  const health = inspectSnapshotHealth(state.beforeSnapshot);
+  if (!health.ok) {
+    markFailure(state, 'inspect', new Error('巡检快照不完整（' + health.reasons.join('；') + '），工程可能为空或损坏，已禁止输出后续修改建议；请确认工程文件完整、EDA CLI 正常后重试'));
+    return;
+  }
 
   await runStage(state, 'bom-quote', () => collectBomQuoteStage(state));
 
@@ -3655,6 +3758,7 @@ function publicSummary(state) {
     reportPath: state.reportPath,
     reportWritten: state.reportWritten,
     error: failure ? failure.message : null,
+    flagAdjustments: state.flagAdjustments || [],
     nextSteps: computeNextSteps(state)
   };
 }
@@ -3699,5 +3803,7 @@ module.exports = {
   evaluateReadback,
   auditFinalSessions,
   runPipeline,
-  publicSummary
+  publicSummary,
+  collectFlagAdjustments,
+  inspectSnapshotHealth
 };

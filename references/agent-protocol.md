@@ -52,7 +52,7 @@ Any agent should treat this manifest as the source of truth for flags and defaul
 Each run writes to a fixed directory (`--out <dir>`, otherwise `<os.tmpdir>/jlc-eda-live/runs/<projectName>/<mode>/`):
 
 - `report.md` — evidence-backed Markdown report (human-facing).
-- `result.json` — schema `jlc-eda-live/run/1`: `ok`, `mode`, `stage`, `failures[]`, `artifacts`, `summaries`, `readback`, **`nextSteps`**.
+- `result.json` — schema `jlc-eda-live/run/1`: `ok`, `mode`, `stage`, `failures[]`, `artifacts`, `summaries`, `readback`, `flagAdjustments[]` (explicit flags/env values that were conservatively normalized/clamped), **`nextSteps`**.
 - Stage JSONs: `before-snapshot.json`, `before-audit.json`, `plan.json`, `layout-manifest.json`, `pcb-layout-suggestion.json`, `bom-quote.json`, `apply-result.json`, `after-snapshot.json`, `after-audit.json`, `readback.json`, `preflight.json`, `before-fingerprint.json`, `after-fingerprint.json`.
 
 The same `nextSteps` array is mirrored in the stdout summary JSON printed by `run.js`.

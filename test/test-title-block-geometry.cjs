@@ -2853,9 +2853,10 @@ test('复核要点 N1/N2/N3：报告状态映射、默认优先级、旋转焊�
   assert.ok(/function __parsePolyPath[\s\S]{0,700}roundedRectPathPoints/.test(snapshotSrc), 'snapshot.__parsePolyPath 必须识别 R 圆角矩形源');
   // 采集脚本由 CLI 沙箱执行，不能引用 Node 侧 common（2027-01-01 实测 "common is not defined" 回归）
   assert.ok(snapshotSrc.includes('function __roundedRectPathPoints'), '沙箱采集脚本必须自包含 __roundedRectPathPoints');
-  const fallbackBody = (snapshotSrc.match(/function __polylineFallbackBox[\s\S]*?\n}\n/) || [''])[0];
+  // 2027-01-02：正则同时兼容 LF 与 CRLF 检出（Windows 默认 core.autocrlf=true 克隆不再误报）。
+  const fallbackBody = (snapshotSrc.match(/function __polylineFallbackBox[\s\S]*?\r?\n}\r?\n/) || [''])[0];
   assert.ok(fallbackBody && !/\bcommon\./.test(fallbackBody), '沙箱采集 __polylineFallbackBox 不得引用 common');
-  const polyPathBody = (snapshotSrc.match(/function __parsePolyPath[\s\S]*?\n}\n/) || [''])[0];
+  const polyPathBody = (snapshotSrc.match(/function __parsePolyPath[\s\S]*?\r?\n}\r?\n/) || [''])[0];
   assert.ok(polyPathBody && !/\bcommon\./.test(polyPathBody), '沙箱采集 __parsePolyPath 不得引用 common');
 
   // N3f 源码守卫：audit 不再维护重复散热候选筛选循环
@@ -3071,6 +3072,239 @@ test('元器件旋转精简：2 引脚对称非铺铜器件 180° 换向进入�
   assert.ok(routingSrc.includes('optimizeRotationLayout') && routingSrc.includes('ROTATION_ALLOWED_DELTAS = [180]'), '旋转候选必须限定 180° 且封装包络不变');
   const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
   assert.ok(reportSrc.includes('元器件旋转精简') && reportSrc.includes('旋转后位号朝向恢复'), '报告必须输出旋转精简与位号朝向恢复证据');
+});
+
+// ---------- 2027-01-02：第三轮复核整改（OpenCode 建议项） ----------
+
+test('CRLF 兼容：.gitattributes 强制 LF 检出且沙箱采集函数体正则兼容 CRLF', () => {
+  const root = path.join(__dirname, '..');
+  const gitattributesPath = path.join(root, '.gitattributes');
+  assert.ok(fs.existsSync(gitattributesPath), '仓库必须提供 .gitattributes 统一 LF 检出');
+  const attrs = fs.readFileSync(gitattributesPath, 'utf8');
+  assert.ok(/text=auto/.test(attrs) && /eol=lf/.test(attrs), '.gitattributes 必须声明 text=auto 与 eol=lf');
+  const snapshotSrc = fs.readFileSync(path.join(root, 'scripts', 'snapshot.js'), 'utf8');
+  assert.ok(/\r?\n}\r?\n/.test(snapshotSrc), '正则必须兼容 CRLF');
+  const crlfSrc = snapshotSrc.replace(/\r?\n/g, '\r\n');
+  const fallbackBody = (crlfSrc.match(/function __polylineFallbackBox[\s\S]*?\r?\n}\r?\n/) || [''])[0];
+  assert.ok(fallbackBody && !/\bcommon\./.test(fallbackBody), 'CRLF 检出下 __polylineFallbackBox 正则必须匹配到完整函数体');
+  const polyPathBody = (crlfSrc.match(/function __parsePolyPath[\s\S]*?\r?\n}\r?\n/) || [''])[0];
+  assert.ok(polyPathBody && !/\bcommon\./.test(polyPathBody), 'CRLF 检出下 __parsePolyPath 正则必须匹配到完整函数体');
+});
+
+test('重布线锐角放宽：normalizeRoutingAcuteAllowance 导出边界与丝印残余 move_component 透传 acuteAllowance', () => {
+  const planLib = require('../scripts/plan.js');
+  assert.strictEqual(typeof planLib.normalizeRoutingAcuteAllowance, 'function', 'plan.js 必须导出 normalizeRoutingAcuteAllowance');
+  assert.strictEqual(planLib.MAX_ROUTING_ACUTE_ALLOWANCE, 20);
+  const norm = planLib.normalizeRoutingAcuteAllowance;
+  assert.strictEqual(norm(undefined), 0);
+  assert.strictEqual(norm(null), 0);
+  assert.strictEqual(norm(''), 0);
+  assert.strictEqual(norm('abc'), 0);
+  assert.strictEqual(norm('5abc'), 0, '畸形数值必须与 run.js 统一回退 0');
+  assert.strictEqual(norm(-1), 0);
+  assert.strictEqual(norm('0'), 0);
+  assert.strictEqual(norm('3.9'), 3, '小数向下取整');
+  assert.strictEqual(norm('20'), 20);
+  assert.strictEqual(norm('99'), 20, '超过 20 必须钳制到上限');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(planSrc.includes('normalizeRoutingAcuteAllowance(context && context.routingAcuteAllowance)'), '丝印残余动作必须解析 routingAcuteAllowance');
+  assert.ok(/buildSilkResidualActions\(\{[\s\S]{0,260}routingAcuteAllowance: o\.routingAcuteAllowance/.test(planSrc), 'buildPlan 必须把 routingAcuteAllowance 传入 buildSilkResidualActions');
+  assert.ok(planSrc.includes('...(acuteAllowance > 0 ? { acuteAllowance } : {})'), 'acuteAllowance > 0 时必须写入动作参数');
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrc.includes('planLib.normalizeRoutingAcuteAllowance('), 'run.js 必须复用 plan.js 的 normalizer，避免 parseInt 口径漂移');
+});
+
+test('nextSteps 重跑命令保留 --routing-acute-allowance 显式授权参数', () => {
+  const runLib = require('../scripts/run.js');
+  const base = {
+    mode: 'modify',
+    failures: [],
+    projectInfo: { projectIndex: 'C:/proj/demo.eprj3' },
+    artifactsDir: 'C:/out',
+    artifacts: {},
+    reportPath: 'C:/out/report.md',
+    beforeSnapshot: null,
+    beforeAudit: null,
+    preflight: null,
+    plan: {
+      skipped: [{ target: 'silk-residual-deferred-next-run', evidence: { designator: 'C1' } }]
+    }
+  };
+  const withAllowance = runLib.computeNextSteps(Object.assign({}, base, { routingAcuteAllowance: 3 }));
+  const rerun = withAllowance.find((item) => item.id === 'continue-silk-iteration');
+  assert.ok(rerun && rerun.command, '应生成丝印续做重跑命令');
+  assert.ok(rerun.command.includes('--routing-acute-allowance 3'), '重跑命令必须保留已授权的 acute allowance: ' + rerun.command);
+  const withoutAllowance = runLib.computeNextSteps(Object.assign({}, base, { routingAcuteAllowance: 0 }));
+  const rerun0 = withoutAllowance.find((item) => item.id === 'continue-silk-iteration');
+  assert.ok(rerun0 && !rerun0.command.includes('--routing-acute-allowance'), 'allowance=0 时不得写入该参数');
+});
+
+test('capabilities 授权边界：--routing-acute-allowance N>0 列入显式授权清单并说明工作流', () => {
+  const runLib = require('../scripts/run.js');
+  const caps = runLib.buildCapabilities();
+  const entry = caps.authorization.requiresExplicitUserAuthorization.find((item) => /--routing-acute-allowance N>0/.test(item.flag || ''));
+  assert.ok(entry && /explicit user authorization/i.test(entry.reason || ''), '授权清单必须包含 --routing-acute-allowance N>0');
+  const workflow = caps.workflows.find((item) => item.id === 'modify-routing-layout-auto');
+  assert.ok(workflow && /routing-acute-allowance/.test(workflow.summary || ''), '工作流说明必须提示该参数需显式授权');
+});
+
+test('巡检快照完整性：缺少 projectId 或关键采集失败时输出不健康证据并禁止后续修改建议', () => {
+  const runLib = require('../scripts/run.js');
+  const healthy = {
+    meta: { project: { projectId: 'pid-xyz' } },
+    collectionStatus: {
+      schematics: { ok: true }, schematicPages: { ok: true },
+      pcb: { pcbs: { ok: true } }
+    }
+  };
+  assert.deepStrictEqual(runLib.inspectSnapshotHealth(healthy), { ok: true, reasons: [] });
+  const noId = JSON.parse(JSON.stringify(healthy));
+  noId.meta.project.projectId = '';
+  const noIdHealth = runLib.inspectSnapshotHealth(noId);
+  assert.strictEqual(noIdHealth.ok, false);
+  assert.ok(noIdHealth.reasons.some((r) => /projectId/.test(r)));
+  const failedPcb = JSON.parse(JSON.stringify(healthy));
+  failedPcb.collectionStatus.pcb.pcbs = { ok: false, error: 'getAllPcbsInfo 返回非数组' };
+  const failedHealth = runLib.inspectSnapshotHealth(failedPcb);
+  assert.strictEqual(failedHealth.ok, false);
+  assert.ok(failedHealth.reasons.some((r) => /PCB 列表/.test(r)));
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrc.includes('inspectSnapshotHealth(state.beforeSnapshot)'), 'runInspect 必须调用快照完整性检查');
+  assert.ok(/if \(!health\.ok\) \{[\s\S]{0,320}markFailure\(state, 'inspect'/.test(runSrc), '巡检快照不完整时必须标记失败并跳过后续修改建议');
+});
+
+test('参数归一证据：非法枚举回退与越界数值钳制写入 flagAdjustments', () => {
+  const runLib = require('../scripts/run.js');
+  const state = {
+    maxSilkMovesPerRun: 1,
+    copperPourMode: 'advise', copperPourInsetMil: 20,
+    boardFitMode: 'advise', boardFitMarginMil: 200, boardCornerRadius: 100,
+    thermalViaMode: 'advise', thermalViasPerPad: 1,
+    designatorAlignMode: 'auto',
+    bomQuoteMode: 'online', bomQuoteTimeoutMs: 8000, bomQuoteConcurrency: 3, bomQuoteAlternatives: true,
+    routingOptimizeMode: 'advise', maxRoutingRewrites: 12,
+    layoutOptimizeMode: 'advise', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200,
+    routingAcuteAllowance: 0
+  };
+  const adjustments = runLib.collectFlagAdjustments(state, {
+    'pcb-board-fit': 'bogus',
+    'thermal-vias-per-pad': '0',
+    'board-fit-margin-mil': '999',
+    'board-corner-radius': '-50',
+    'routing-acute-allowance': 'abc'
+  });
+  const byFlag = new Map(adjustments.map((item) => [item.flag, item]));
+  assert.strictEqual(byFlag.get('--pcb-board-fit').reason, 'invalid-enum-fallback');
+  assert.strictEqual(byFlag.get('--pcb-board-fit').effective, 'advise');
+  assert.strictEqual(byFlag.get('--thermal-vias-per-pad').reason, 'number-clamped-min');
+  assert.strictEqual(byFlag.get('--board-fit-margin-mil').reason, 'number-clamped-max');
+  assert.strictEqual(byFlag.get('--board-corner-radius').reason, 'number-clamped-min');
+  assert.strictEqual(byFlag.get('--routing-acute-allowance').reason, 'invalid-number-fallback');
+  const valid = runLib.collectFlagAdjustments(state, {
+    'pcb-board-fit': 'auto', 'thermal-vias-per-pad': '4', 'board-fit-margin-mil': '50',
+    'board-corner-radius': '120', 'routing-acute-allowance': '2', 'pcb-layout-optimize': 'auto'
+  });
+  assert.strictEqual(valid.length, 0, '合法枚举与范围内数值不得产生调整告警: ' + JSON.stringify(valid));
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrc.includes('state.flagAdjustments = collectFlagAdjustments(state, flags)'), 'prepare 阶段必须记录参数归一证据');
+  assert.ok(runSrc.includes('flagAdjustments: state.flagAdjustments || []'), 'result.json 与 stdout 摘要必须输出 flagAdjustments');
+});
+
+test('位号朝向矩阵：Layer3/Layer4 × Rotation 0/180/90 × Mirror，底层镜像异常生成 mirror:true 并通过 validatePlan', () => {
+  const planLib = require('../scripts/plan.js');
+  const auditLib = require('../scripts/audit.js');
+  const state = planLib.designatorOrientationState;
+  const topOk = state({ Layer: 3, Rotation: 0, Mirror: false });
+  assert.strictEqual(topOk.issue, false);
+  assert.strictEqual(topOk.expectedMirror, false);
+  const topMirror = state({ Layer: 3, Rotation: 0, Mirror: true });
+  assert.strictEqual(topMirror.issue, true); assert.strictEqual(topMirror.mirrored, true); assert.strictEqual(topMirror.targetMirror, false);
+  const topInv = state({ Layer: 3, Rotation: 180, Mirror: false });
+  assert.strictEqual(topInv.issue, true); assert.strictEqual(topInv.inverted, true); assert.strictEqual(topInv.targetRotation, 0);
+  const top90 = state({ Layer: 3, Rotation: 90, Mirror: false });
+  assert.strictEqual(top90.issue, false, '顶层 90° 竖排不判定倒置');
+  const botOk = state({ Layer: 4, Rotation: 0, Mirror: true });
+  assert.strictEqual(botOk.issue, false, '底层水平镜像为正常朝向');
+  const botMirror = state({ Layer: 4, Rotation: 0, Mirror: false });
+  assert.strictEqual(botMirror.issue, true); assert.strictEqual(botMirror.mirrored, true); assert.strictEqual(botMirror.targetMirror, true);
+  const botInv = state({ Layer: 4, Rotation: 180, Mirror: true });
+  assert.strictEqual(botInv.issue, true); assert.strictEqual(botInv.inverted, true); assert.strictEqual(botInv.targetRotation, 0);
+  const bot90 = state({ Layer: 4, Rotation: 90, Mirror: true });
+  assert.strictEqual(bot90.issue, false, '底层 90° 竖排且镜像正常时不判定倒置');
+
+  const snapshot = designatorSnapshot({
+    pcb: {
+      components: [
+        { PrimitiveId: 'comp-u2', Designator: 'U2', X: 1400, Y: 900, Rotation: 0, Layer: 4 },
+        { PrimitiveId: 'comp-c1', Designator: 'C1', X: 500, Y: 500, Rotation: 0, Layer: 1 }
+      ],
+      componentPins: {
+        'comp-u2': [
+          { ParentComponentPrimitiveId: 'comp-u2', PrimitiveId: 'pad-u2-1' },
+          { ParentComponentPrimitiveId: 'comp-u2', PrimitiveId: 'pad-u2-2' }
+        ],
+        'comp-c1': [
+          { ParentComponentPrimitiveId: 'comp-c1', PrimitiveId: 'pad-c1-1' },
+          { ParentComponentPrimitiveId: 'comp-c1', PrimitiveId: 'pad-c1-2' }
+        ]
+      },
+      pads: [
+        { PrimitiveId: 'pad-u2-1', X: 1380, Y: 900, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-u2-2', X: 1420, Y: 900, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-c1-1', X: 480, Y: 500, Pad: ['R', 30, 30, 0, 0] },
+        { PrimitiveId: 'pad-c1-2', X: 520, Y: 500, Pad: ['R', 30, 30, 0, 0] }
+      ],
+      attributes: [
+        {
+          PrimitiveId: 'attr-u2', Key: 'Designator', Value: 'U2', ParentPrimitiveId: 'comp-u2',
+          Layer: 4, KeyVisible: false, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+          FontSize: 45, LineWidth: 6, AlignMode: 3, X: 1400, Y: 930, Rotation: 0,
+          Reverse: false, Expansion: 0, Mirror: false,
+          BBox: { minX: 1400, minY: 930, maxX: 1445, maxY: 975 }
+        },
+        {
+          PrimitiveId: 'attr-c1', Key: 'Designator', Value: 'C1', ParentPrimitiveId: 'comp-c1',
+          Layer: 3, KeyVisible: false, ValueVisible: true, PrimitiveLock: false, FontFamily: 'default',
+          FontSize: 45, LineWidth: 6, AlignMode: 3, X: 500, Y: 540, Rotation: 0,
+          Reverse: false, Expansion: 0, Mirror: false,
+          BBox: { minX: 500, minY: 540, maxX: 545, maxY: 585 }
+        }
+      ],
+      designators: null
+    }
+  });
+  snapshot.pcb.designators = snapshot.pcb.attributes;
+  const audit = auditLib.auditSnapshot(snapshot);
+  const rule = audit.rules.find((item) => item.id === 'pcb_designator_association');
+  assert.ok(rule, '缺少 pcb_designator_association 规则');
+  assert.strictEqual(rule.metrics.orientationIssueCount, 1, '底层未镜像 U2 应计 1 个朝向异常');
+  assert.strictEqual(rule.metrics.mirroredCount, 1);
+  const built = planLib.buildDesignatorActions({
+    snapshot, pcb: snapshot.pcb, bounds: snapshot.pcb.boardBounds,
+    ruleIds: ['pcb_designator_association'], designatorAlignMode: 'auto'
+  });
+  const action = built.actions.find((item) => item.target && item.target.designator === 'U2');
+  assert.ok(action && action.target.autoDesignatorOrientation === true, '底层镜像异常必须生成朝向规范化动作');
+  assert.strictEqual(action.params.mirror, true, '底层位号必须补上 Mirror=true');
+  assert.strictEqual(action.params.rotation, undefined, '仅镜像异常时不改旋转');
+  const plan = {
+    schema: planLib.PLAN_SCHEMA,
+    meta: { projectId: 'pid-test-1' },
+    actions: built.actions.map((item, index) => Object.assign({}, item, { id: `ACT-${index + 1}` }))
+  };
+  const errors = planLib.validatePlan(plan, snapshot);
+  assert.deepStrictEqual(errors, [], '底层镜像修正动作必须通过 validatePlan: ' + errors.join('；'));
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(/mirror:\s*'Mirror'/.test(applySrc), 'apply-plan.js 属性字段映射必须包含 mirror→Mirror（下发与回读同一通道）');
+});
+
+test('局部重布加固：回退整板清线失败显式失败进入回滚、groupCommit 三态与 stageDrc 证据源码守卫', () => {
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(applySrc.includes("fallback-clear-routing-failed: ") && applySrc.includes('out.failed = true'), '__fallbackFullReroute 清线失败必须返回 failed 并记录 clearError');
+  assert.ok((applySrc.match(/if \(fallback\.failed\)/g) || []).length >= 4, '所有整板回退调用点都必须检查 failed');
+  assert.ok(applySrc.includes('fallbackClearError'), '局部重布证据必须记录回退清线错误');
+  assert.ok(applySrc.includes('drc-not-clean') && applySrc.includes('stageDrc'), '局部重布后最终 DRC 不净触发整板回退的路径必须保留 stageDrc 证据');
+  assert.ok(applySrc.includes("'not-attempted'") && applySrc.includes('groupCommitAttempted'), 'groupCommit 必须区分 not-attempted/failed/committed');
 });
 
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);

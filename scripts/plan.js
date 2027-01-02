@@ -6308,6 +6308,8 @@ function buildSilkResidualActions(context) {
   const perRunLimit = Number.isFinite(perRunRaw)
     ? Math.min(SILK_RESIDUAL_ACTION_LIMIT, Math.max(0, perRunRaw))
     : 1;
+  // 2027-01-02：丝印残余逃逸生成的 pcb.move_component 与布局计划同口径透传用户显式授权的 acuteAllowance。
+  const acuteAllowance = normalizeRoutingAcuteAllowance(context && context.routingAcuteAllowance);
   const actions = [];
   const skipped = [];
   const rule = (Array.isArray(audit && audit.rules) ? audit.rules : []).find((r) => r.id === 'pcb_silk_no_overlap');
@@ -6492,6 +6494,7 @@ function buildSilkResidualActions(context) {
         maxOffsetUnits: Math.round(MAX_SILK_OFFSET_UNITS * 100) / 100,
         maxRotationDelta: 0,
         keepoutProtection: true,
+        ...(acuteAllowance > 0 ? { acuteAllowance } : {}),
         controlled: true
       },
       placement: {
@@ -6632,7 +6635,8 @@ function buildPlan(options) {
     pcb,
     bounds: pcb && pcb.boardBounds,
     ruleIds,
-    maxSilkMovesPerRun: o.maxSilkMovesPerRun
+    maxSilkMovesPerRun: o.maxSilkMovesPerRun,
+    routingAcuteAllowance: o.routingAcuteAllowance
   });
   actions.push(...silkResidual.actions);
   skipped.push(...silkResidual.skipped);
@@ -8381,6 +8385,8 @@ module.exports = {
   DESIGNATOR_ASSOCIATION_MAX_MARGIN,
   DESIGNATOR_ALIGN_SCHEMA,
   normalizeDesignatorAlignMode,
+  normalizeRoutingAcuteAllowance,
+  MAX_ROUTING_ACUTE_ALLOWANCE,
   componentBodyFrame,
   boxGapBetween,
   designatorAssociationThreshold,

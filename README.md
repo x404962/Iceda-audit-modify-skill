@@ -63,19 +63,20 @@ node scripts/run.js "<工程>.eprj3" --mode apply --plan plan.json --baseline be
 | 参数 | 说明 |
 | --- | --- |
 | `--out <dir>` / `--report <file>` | 固定产物目录 / 报告路径（同模式复用，原子覆盖） |
+| `--backup <dir>` | 指定修改前备份目录（默认工程父目录 `.jlc-eda-live-backups/<工程名>-<时间戳>`） |
 | `--silk-moves-per-run N` | 每轮丝印逃逸移动上限，默认 1（0–40）；环境变量 `JLC_SILK_MOVES_PER_RUN` |
 | `--pcb-relayout auto\|native\|off`、`--pcb-layout-plan <file>` | PCB 重布局策略 / 大模型布局计划 |
 | `--sch-layout-plan <file>`、`--sch-grid-align` | 原理图批量布局计划 / 显式启用 100mil 网格吸附（默认关） |
 | `--pcb-copper-pour advise\|on\|off` | 铺铜策略，默认 `advise`；环境变量 `JLC_PCB_COPPER_POUR` |
 | `--copper-pour-net <GND\|网络名\|none>`、`--copper-pour-layers 1,2`、`--copper-pour-inset-mil <20>` | 铺铜网络（默认 GND）/ 层（默认顶+底）/ 矩形兜底内缩 |
-| `--pcb-board-fit advise\|auto\|off`、`--board-fit-margin-mil N`、`--board-corner-radius N` | 板框适配策略（默认 `advise` 仅分析外缘留白/圆角建议；`auto` 收缩+圆角+重建铺铜），铜箔安全边距默认 50mil、目标圆角默认 100mil（受净距约束自动收敛）；环境变量 `JLC_PCB_BOARD_FIT` |
+| `--pcb-board-fit advise\|auto\|off`、`--board-fit-margin-mil N`、`--board-corner-radius N` | 板框适配策略（默认 `advise` 仅分析外缘留白/圆角建议；`auto` 收缩+圆角+重建铺铜），铜箔安全边距默认 50mil、目标圆角默认 100mil（受净距约束自动收敛）；环境变量 `JLC_PCB_BOARD_FIT`。**DRC 门禁口径**：板框路径采用**绝对 DRC=0**（非基线增量口径，基线存在既有违规时会拒绝执行并回滚），与散热过孔/重布线的“基线+显式放宽”口径不同 |
 | `--pcb-thermal-via advise\|auto\|off`、`--thermal-vias-per-pad N` | 散热过孔策略（默认 `advise` 仅按 `pcb_heat_via` 候选建议；`auto` 在散热 GND 焊盘内添加过孔阵列），单焊盘最多 4 个（1–9）；环境变量 `JLC_PCB_THERMAL_VIA` |
 | `--designator-align auto\|advise\|off` | 位号远离所属器件时的就近归位策略，默认 `auto`；环境变量 `JLC_DESIGNATOR_ALIGN` |
 | `--pcb-routing-optimize advise\|auto\|off`、`--routing-rewrites-per-run N` | 走线最短 45°/90° 精简策略（默认 `advise` 仅建议，显式 `auto` 才执行，每轮默认 12、上限 40）；环境变量 `JLC_PCB_ROUTING_OPTIMIZE` / `JLC_ROUTING_REWRITES_PER_RUN` |
 | `--pcb-layout-optimize advise\|auto\|on\|off`、`--layout-suggestions-max N`、`--layout-moves-max N`、`--layout-max-displacement-mil N` | 路由感知布局策略（默认 `advise` 仅建议，显式 `auto` 仅干扰驱动，`on` 全部建议），建议上限/每轮移动上限 8/最大位移 200mil；环境变量 `JLC_PCB_LAYOUT_OPTIMIZE` |
 | `--routing-acute-allowance N`（0..20） | 重布线质量门禁允许相对基线新增的锐角拐角上限，默认 `0`；仅用户显式授权放宽时使用并写入 `acuteGuard` 证据；环境变量 `JLC_ROUTING_ACUTE_ALLOWANCE` |
-| `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
-| `--repair-existing-frames`、`--keep-history`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 指定 CLI 路径 |
+| `--bom-quote online\|file\|off`、`--bom-quote-file <json>`、`--bom-quote-timeout <ms>`、`--bom-quote-concurrency N`、`--bom-quote-alt on\|off` | 物料价格/库存与替代料查询策略（默认 `online`，超时 8000ms，并发 3（1–8），可离线文件/关闭/关替代料检索）；环境变量 `JLC_BOM_QUOTE` |
+| `--repair-existing-frames`、`--keep-history`、`--history-dir <dir>`、`--history-artifacts <dir>`、`--cli <lceda-pro.exe>` | 受控旧框修复 / 归档历史产物 / 额外历史产物目录（`--history-artifacts` 为兼容别名）/ 指定 CLI 路径 |
 | `--title-block-geometry-file <json>`、`--title-block-calibration-file <json>`、`--title-block-model-convention <id>`、`--title-block-template-derivation true\|false` | 标题栏几何显式 BBox / 覆盖校准规则 / 模型选定约定 / 关闭内嵌模板推导 |
 | `--help`、`-h` | 输出用法、模式、参数与退出码后退出 0；未知参数或非法 `--mode` 在进入快照/修改链路前直接以退出码 2 拒绝 |
 | `--capabilities` | 输出机器可读能力清单 JSON（schema `jlc-eda-live/capabilities/1`，含 flags/退出码/产物/决策点/授权边界/nextSteps 契约）后退出 0，离线可用 |
@@ -105,7 +106,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **92 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 92 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **100 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS）。因此：**本机 LF 检出且 E2E 产物齐全时 100 项全部执行**；**CI 或缺少产物时 93 PASS / 7 SKIP**（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。仓库提供 `.gitattributes`（`* text=auto eol=lf`），Windows 默认 `core.autocrlf=true` 克隆也按 LF 检出，避免源码正则守卫误报。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 / 24 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
@@ -116,7 +117,7 @@ jlc-eda-live/
 ├── package.json
 ├── references/                 # 设计规则、实时操作约束、报告格式、Agent 协议、标题栏校准
 ├── scripts/                    # run 入口 + CLI 桥接/快照/审计/计划/执行/报告等模块
-└── test/                       # 92 项回归套件与脱敏 esch2 夹具
+└── test/                       # 100 项回归套件与脱敏 esch2 夹具
 ```
 
 ## 运行环境
