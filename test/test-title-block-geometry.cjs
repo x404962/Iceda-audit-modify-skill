@@ -3672,6 +3672,29 @@ test('第四轮 F1：旋转后的平移 HPWL 基准与建议值按旋转后焊�
   assert.ok(!translations.some((s) => s.hpwlImprovementMil < 0), '不得产出 hpwlImprovementMil<0 的净恶化平移建议');
   const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
   assert.ok(routingSrc.includes('const meaningful = hpwlImprovement >= 4 && best.scoreDelta < -1;'), '干扰-only 平移当前仍要求 HPWL 改善 ≥4mil（固化为现语义）');
+  // 2027-01-02（第五轮 O7d）：行为固化——存在走线穿越干扰但平移 HPWL 改善 <4mil 时当前不产出建议
+  const pin = (id, net, x, y) => ({ PrimitiveId: id, Net: net, Layer: 1, X: x, Y: y, Pad: ['RECT', 10, 10], Rotation: 0 });
+  const noGainPcb = {
+    boardBounds: { minX: 0, minY: 0, maxX: 1000, maxY: 1000 },
+    components: [{ PrimitiveId: 'C_U1', Designator: 'U1', X: 290, Y: 250, Rotation: 0, Layer: 1, Footprint: { Name: 'SOT23' }, Pads: [] }],
+    componentPins: {
+      C_U1: [
+        { ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'np-u1-1' },
+        { ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'np-u1-2' },
+        { ParentComponentPrimitiveId: 'C_U1', PrimitiveId: 'np-u1-3' }
+      ]
+    },
+    pads: [pin('np-u1-1', 'NN1', 280, 240), pin('np-u1-2', 'NN2', 280, 260), pin('np-u1-3', 'NN3', 300, 250)],
+    vias: [
+      { PrimitiveId: 'nv-1', Net: 'NN1', X: 280, Y: 240 },
+      { PrimitiveId: 'nv-2', Net: 'NN2', X: 280, Y: 260 },
+      { PrimitiveId: 'nv-3', Net: 'NN3', X: 300, Y: 250 }
+    ],
+    lines: [{ PrimitiveId: 'nx-line', Net: 'NETX', Layer: 1, StartX: 240, StartY: 250, EndX: 360, EndY: 250, LineWidth: 10 }],
+    pours: []
+  };
+  const noGainAdvice = routingOpt.optimizeLayout(noGainPcb, { maxSuggestions: 12, maxDisplacementMil: 50 });
+  assert.strictEqual(noGainAdvice.suggestions.filter((s) => s.primitiveId === 'C_U1').length, 0, '干扰-only 且 HPWL 改善 <4mil 的平移当前不得产出建议');
 });
 
 test('第四轮 F2：平移自障碍纳入本器件随迁位号 BBox（遮挡阻断、安全位置放行）', () => {
@@ -3791,6 +3814,8 @@ test('第四轮 F3：--bom-quote-alt 布尔别名（含环境变量）不误报 
     const adjustments = runLib.collectFlagAdjustments(Object.assign({}, state, { bomQuoteAlternatives: true }), { 'bom-quote-alt': alias });
     assert.strictEqual(adjustments.length, 0, 'on 别名 --bom-quote-alt ' + alias + ' 不得产生调整告警: ' + JSON.stringify(adjustments));
   }
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrc.includes("state.bomQuoteAlternatives = !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on')"), 'flag/env 布尔解析必须与别名清单一致（false/0/no 实际关闭替代料）');
   const invalid = runLib.collectFlagAdjustments(state, { 'bom-quote-alt': 'maybe' });
   assert.strictEqual(invalid.length, 1);
   assert.strictEqual(invalid[0].reason, 'invalid-enum-fallback', '未定义别名仍应保守记录调整告警');
@@ -3991,6 +4016,22 @@ test('第五轮 O1/O2/O4：E2E3 快照离线回放（12=3+9、auto R1/R4/C10+R13
   assert.ok(auto.action.params.moves.slice(0, 3).every((m) => m.rotation === 180), '前 3 步应为 180° 旋转');
   const on = planLib.buildPcbLayoutOptimize({ pcb: snapshot.pcb, layoutOptimizeMode: 'on', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200 });
   assert.strictEqual(on.action && on.action.params.moves.length, 8, 'on 默认动作数应为 8');
+  // 2027-01-02（第五轮 O2 E2E3 离线回放）：R13 仍被接受，且所有被接受平移的随迁位号盒与其他可见位号无 4mil 内重叠
+  const r13 = advice.suggestions.find((s) => s.designator === 'R13' && s.kind !== 'rotation');
+  assert.ok(r13 && r13.dx === -40 && r13.dy === 5, 'R13 应保持 (-40,+5) 干扰驱动平移: ' + JSON.stringify(r13));
+  const desRows = (snapshot.pcb.designators || snapshot.pcb.attributes || []).filter((row) => row.Key === 'Designator' && row.ValueVisible !== false && row.BBox);
+  const conflicts = (box, ownId, dx, dy) => desRows.some((row) => {
+    if (row.ParentPrimitiveId === ownId) return false;
+    const b = row.BBox;
+    const moved = { minX: box.minX + dx, minY: box.minY + dy, maxX: box.maxX + dx, maxY: box.maxY + dy };
+    return moved.minX - b.maxX < 4 && b.minX - moved.maxX < 4 && moved.minY - b.maxY < 4 && b.minY - moved.maxY < 4;
+  });
+  for (const sug of advice.suggestions.filter((s) => s.kind !== 'rotation')) {
+    const comp = (snapshot.pcb.components || []).find((item) => item.Designator === sug.designator);
+    assert.ok(comp, '平移建议必须对应真实器件: ' + sug.designator);
+    const ownRows = desRows.filter((row) => row.ParentPrimitiveId === comp.PrimitiveId);
+    for (const row of ownRows) assert.ok(!conflicts(row.BBox, comp.PrimitiveId, sug.dx, sug.dy), sug.designator + ' 平移后位号与其他可见位号存在 4mil 内重叠');
+  }
 });
 
 Promise.all(pendingTests).then(() => {
