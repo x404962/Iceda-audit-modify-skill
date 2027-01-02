@@ -3480,6 +3480,61 @@ async function __restoreGndStitchingVias(baselineVias) {
   return report;
 }
 
+// 2027-01-02：布局计划旋转器件后，EDA 会把所属位号属性随器件一起旋转/移位（实测 180° 后 Rotation=180 且移到对侧，
+// 造成位号倒置/归属告警）。旋转建议仅针对“180° 换向且封装包络不变”的对称 2 引脚器件，因此在成功旋转与回滚后
+// 都按基线原位号位置/朝向恢复所属 Designator 属性，避免倒置位号回归。
+async function __restoreRotatedDesignators(baselineMap) {
+  const report = { attempted: 0, restored: 0, unchanged: 0, failed: 0, items: [], errors: [] };
+  if (!(baselineMap instanceof Map) || !baselineMap.size) return report;
+  let attrs = [];
+  try {
+    const raw = await __getAll(() => eda.pcb_PrimitiveAttribute.getAll(), 3);
+    attrs = (Array.isArray(raw) ? raw : []).map((item) => __state(item));
+  } catch (error) {
+    report.errors.push('读取位号属性失败: ' + __errorText(error));
+    return report;
+  }
+  for (const [componentId, base] of baselineMap) {
+    report.attempted += 1;
+    const live = attrs.find((item) => __text(item.ParentPrimitiveId) === componentId && __text(item.Key) === 'Designator')
+      || attrs.find((item) => __text(item.PrimitiveId) === base.attrId);
+    if (!live) {
+      report.failed += 1;
+      report.items.push({ componentId, designator: base.designator, ok: false, reason: 'attribute-not-found' });
+      continue;
+    }
+    const from = { x: __finite(live.X), y: __finite(live.Y), rotation: __finite(live.Rotation), mirror: live.Mirror === true };
+    const same = from.x !== null && from.y !== null && base.x !== null && base.y !== null
+      && Math.abs(from.x - base.x) <= 0.05 && Math.abs(from.y - base.y) <= 0.05
+      && Math.abs(((((from.rotation || 0) - base.rotation) % 360) + 540) % 360 - 180) <= 0.5
+      && from.mirror === base.mirror;
+    if (same) {
+      report.unchanged += 1;
+      report.items.push({ componentId, designator: base.designator, attrId: __text(live.PrimitiveId), ok: true, changed: false });
+      continue;
+    }
+    try {
+      const modified = await eda.pcb_PrimitiveAttribute.modify(__text(live.PrimitiveId), {
+        x: base.x, y: base.y, rotation: base.rotation, mirror: base.mirror
+      });
+      if (modified === undefined || modified === null) throw new Error('pcb_PrimitiveAttribute.modify 返回空');
+      report.restored += 1;
+      report.items.push({
+        componentId, designator: base.designator, attrId: __text(live.PrimitiveId), ok: true, changed: true, from,
+        to: { x: base.x, y: base.y, rotation: base.rotation, mirror: base.mirror }
+      });
+      live.X = base.x; live.Y = base.y; live.Rotation = base.rotation; live.Mirror = base.mirror;
+    } catch (error) {
+      report.failed += 1;
+      report.items.push({ componentId, designator: base.designator, attrId: __text(live.PrimitiveId), ok: false, from, error: __errorText(error) });
+      report.errors.push(base.designator + ': ' + __errorText(error));
+    }
+    await __sleep(60);
+  }
+  if (report.restored) await __sleep(160);
+  return report;
+}
+
 async function __routingAcuteStats() {
   const stats = { ok: false, acuteCount: 0, obliqueCount: 0, bendCount: 0, samples: [], error: null };
   try {
@@ -5462,6 +5517,32 @@ async function __executeAction(action, precheck) {
         if (move.layer !== undefined) target.layer = move.layer;
         resolved.push({ id, target });
       }
+      // 2027-01-02：记录被旋转器件的基线位号属性，旋转后/回滚后恢复原位与朝向（避免 EDA 自动旋转位号导致倒置）。
+      const designatorBaseline = new Map();
+      const baselineDesignators = Array.isArray(__baseline && __baseline.pcb && __baseline.pcb.designators)
+        ? __baseline.pcb.designators
+        : (Array.isArray(__baseline && __baseline.pcb && __baseline.pcb.attributes)
+          ? __baseline.pcb.attributes.filter((a) => __text(a && a.Key) === 'Designator')
+          : []);
+      resolved.forEach((item, idx) => {
+        if (item.target.rotation === undefined || item.target.rotation === null) return;
+        const before = baselinePositions[idx] || {};
+        const delta = (((__finite(item.target.rotation) || 0) - (__finite(before.rotation) || 0)) % 360 + 360) % 360;
+        if (delta < 0.01) return;
+        const baseAttr = baselineDesignators.find((a) => (
+          __text(a && a.ParentPrimitiveId) === item.id && __text(a && a.Key) === 'Designator'
+        ));
+        if (!baseAttr) return;
+        designatorBaseline.set(item.id, {
+          attrId: __text(baseAttr.PrimitiveId),
+          designator: __text(baseAttr.Value),
+          x: __finite(baseAttr.X),
+          y: __finite(baseAttr.Y),
+          rotation: __finite(baseAttr.Rotation) === null ? 0 : __finite(baseAttr.Rotation),
+          mirror: baseAttr.Mirror === true
+        });
+      });
+      let designatorNormalize = null;
       let groupId = null;
       let groupCommitted = false;
       let groupCommitResult = null;
@@ -5511,6 +5592,9 @@ async function __executeAction(action, precheck) {
           await __sleep(80);
         }
         await __sleep(1000);
+        if (designatorBaseline.size) {
+          designatorNormalize = await __restoreRotatedDesignators(designatorBaseline);
+        }
         if (p.reroute !== false) {
           // 2027-01-01 方案一：clearRouting('all') 会删除 GND 缝合/散热过孔，若等重布后再补回，
           // 自动布线器不知道这些通孔障碍，可能把走线布到过孔/钻孔位置造成 Track->Via/Hole DRC。
@@ -5580,6 +5664,9 @@ async function __executeAction(action, precheck) {
       } catch (gateError) {
         // 确定性恢复（不信任命令组对布线的回滚）：恢复基线坐标+按基线精确恢复走线/过孔（含 GND 缝合过孔）+重建铺铜+DRC 复检。
         const rb = await __pcbGateRollback(baselinePositions, groupCommitted ? null : groupId, copperBaseline);
+        const rollbackDesignators = designatorBaseline.size
+          ? await __restoreRotatedDesignators(designatorBaseline)
+          : designatorNormalize;
         const post = rb.postRestoreDrc;
         // 2027-01-01：按基线精确恢复且逐网长度/过孔集合核对通过时，允许同会话 DRC 因连接性缓存未刷新产生的
         // 仅 No Connection 假阳性；最终仍由强制新会话回读的 afterSnapshot.pcb.drc 判定（见 readbackPcbRelayout）。
@@ -5605,6 +5692,7 @@ async function __executeAction(action, precheck) {
           copperRestore: rb.copperRestore ? __clean(rb.copperRestore, 0) : null,
           preRouteViaRestore: preRouteViaRestore ? __clean(preRouteViaRestore, 0) : null,
           pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
+          designatorNormalize: rollbackDesignators ? __clean(rollbackDesignators, 0) : null,
           gateDrc: drc ? { state: __text(drc.state), totalCount: __finite(drc.totalCount), violations: __drcViolationBrief(drc) } : null,
           postRestorePourRebuild: rb.pourRebuild ? __clean(rb.pourRebuild, 0) : null,
           postRestoreDrc: post
@@ -5628,6 +5716,9 @@ async function __executeAction(action, precheck) {
       }
       result.mutated = true;
       result.modifiedScopes = ['pcb'];
+      if (designatorNormalize && designatorNormalize.failed) {
+        result.warnings = ['旋转后位号朝向恢复失败 ' + designatorNormalize.failed + ' 个: ' + designatorNormalize.errors.join('；') + '；可在下一轮 modify 由位号朝向规范化自动修复。'];
+      }
       result.returnValue = {
         moveCount: resolved.length,
         route: routeResult ? { success: routeResult.success, successNetsCount: routeResult.successNetsCount, totalNetsCount: routeResult.totalNetsCount } : null,
@@ -5638,6 +5729,7 @@ async function __executeAction(action, precheck) {
         gndViaRestore: rerouteQuality ? __clean(rerouteQuality.gndViaRestore, 0) : null,
         acuteGuard: rerouteQuality ? __clean(rerouteQuality.guard, 0) : null,
         pourRebuild: pourRebuild ? __clean(pourRebuild, 0) : null,
+        designatorNormalize: designatorNormalize ? __clean(designatorNormalize, 0) : null,
         drc: drc ? { state: drc.state, totalCount: drc.totalCount } : null,
         commandGroup: groupId ? (groupCommitted ? 'committed' : 'unavailable') : 'unavailable',
         commandGroupCommit: __clean(groupCommitResult, 0),

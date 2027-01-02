@@ -2998,6 +2998,81 @@ test('PCB 层叠结构与多层专项：静态解析层数/铜厚/介质/规则�
   assert.ok(reportSrcForOrientation.includes('位号文本朝向') && reportSrcForOrientation.includes('autoDesignatorOrientation'), 'report.js 必须输出位号朝向审计与规范化动作');
 });
 
+test('元器件旋转精简：2 引脚对称非铺铜器件 180° 换向进入既有布局计划，铺铜/非对称/非固定边界受保护', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const planLib = require('../scripts/plan.js');
+  const pcb = {
+    boardBounds: { minX: 0, minY: 0, maxX: 600, maxY: 400 },
+    components: [
+      { PrimitiveId: 'C_R1', Designator: 'R1', X: 200, Y: 200, Rotation: 0, Layer: 1, Footprint: { Name: 'R0603' }, Pads: [] },
+      { PrimitiveId: 'C_C10', Designator: 'C10', X: 400, Y: 300, Rotation: 0, Layer: 1, Footprint: { Name: 'C0603' }, Pads: [] },
+      { PrimitiveId: 'C_J1', Designator: 'J1', X: 320, Y: 200, Rotation: 0, Layer: 1, Footprint: { Name: 'HEADER' }, Pads: [] },
+      { PrimitiveId: 'C_J2', Designator: 'J2', X: 120, Y: 200, Rotation: 0, Layer: 1, Footprint: { Name: 'HEADER' }, Pads: [] }
+    ],
+    componentPins: {
+      C_R1: [
+        { ParentComponentPrimitiveId: 'C_R1', PrimitiveId: 'pad-r1-1' },
+        { ParentComponentPrimitiveId: 'C_R1', PrimitiveId: 'pad-r1-2' }
+      ],
+      C_C10: [
+        { ParentComponentPrimitiveId: 'C_C10', PrimitiveId: 'pad-c10-1' },
+        { ParentComponentPrimitiveId: 'C_C10', PrimitiveId: 'pad-c10-2' }
+      ],
+      C_J1: [
+        { ParentComponentPrimitiveId: 'C_J1', PrimitiveId: 'pad-j1-1' }
+      ],
+      C_J2: [
+        { ParentComponentPrimitiveId: 'C_J2', PrimitiveId: 'pad-j2-1' }
+      ]
+    },
+    pads: [
+      { PrimitiveId: 'pad-r1-1', Net: 'SIGA', Layer: 1, X: 170, Y: 200, Pad: ['RECT', 20, 10], Rotation: 0 },
+      { PrimitiveId: 'pad-r1-2', Net: 'SIGB', Layer: 1, X: 230, Y: 200, Pad: ['RECT', 20, 10], Rotation: 0 },
+      { PrimitiveId: 'pad-c10-1', Net: 'GND', Layer: 1, X: 370, Y: 300, Pad: ['RECT', 20, 10], Rotation: 0 },
+      { PrimitiveId: 'pad-c10-2', Net: 'VCC', Layer: 1, X: 430, Y: 300, Pad: ['RECT', 20, 10], Rotation: 0 },
+      { PrimitiveId: 'pad-j1-1', Net: 'SIGA', Layer: 1, X: 320, Y: 200, Pad: ['RECT', 14, 14], Rotation: 0 },
+      { PrimitiveId: 'pad-j2-1', Net: 'SIGB', Layer: 1, X: 120, Y: 200, Pad: ['RECT', 14, 14], Rotation: 0 }
+    ],
+    vias: [],
+    lines: [],
+    pours: [{ PrimitiveId: 'pour-gnd', Net: 'GND', Layer: 1 }]
+  };
+  const advice = routingOpt.optimizeLayout(pcb, { maxSuggestions: 8, maxDisplacementMil: 200 });
+  assert.ok(advice.rotationAdvice && advice.rotationAdvice.schema === 'jlc-eda-live/pcb-rotation-advice/v1', '布局建议必须输出旋转精简子结构');
+  const rot = advice.suggestions.filter((s) => s.kind === 'rotation');
+  assert.strictEqual(rot.length, 1, '仅 R1 应生成旋转建议: ' + JSON.stringify(rot));
+  assert.strictEqual(rot[0].designator, 'R1');
+  assert.strictEqual(rot[0].rotationBefore, 0);
+  assert.strictEqual(rot[0].rotationAfter, 180);
+  assert.strictEqual(rot[0].rotationDelta, 180, '当前保守口径仅生成 180° 换向且封装包络一致的旋转');
+  assert.strictEqual(rot[0].dx, 0);
+  assert.strictEqual(rot[0].dy, 0);
+  assert.ok(rot[0].routingGainMil > 25, '旋转应带来可证明的同网焊盘连线距离降幅: ' + rot[0].routingGainMil);
+  assert.ok(!rot.some((s) => s.designator === 'C10'), '铺铜网络 GND 上的电容不得旋转');
+  assert.ok(!rot.some((s) => s.designator === 'J1' || s.designator === 'J2'), '固定连接器不得旋转');
+  assert.ok(rot[0].nets.includes('SIGA') && rot[0].nets.includes('SIGB'), '旋转证据应列出受影响网络');
+  const suggestionPlan = routingOpt.layoutSuggestionToPlan(advice);
+  const placed = suggestionPlan.placements.find((p) => p.designator === 'R1');
+  assert.ok(placed && placed.rotation === 180 && placed.x === 200 && placed.y === 200, '旋转建议可回灌 pcb-layout-plan/v1（x/y 不变，rotation=180）');
+  const built = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'auto', maxLayoutMoves: 4 });
+  assert.ok(built.action && built.action.type === 'pcb.apply_layout_plan', 'auto 模式应把旋转建议纳入既有布局动作');
+  const move = built.action.params.moves.find((m) => m.designator === 'R1');
+  assert.ok(move && move.rotation === 180 && move.x === 200 && move.y === 200, '旋转动作复用 x/y 不变 + target.rotation=180');
+  const snapshot = { schema: 'jlc-eda-live/snapshot/1', meta: { project: { projectId: 'pid-rotation-test' } }, schematic: {}, pcb };
+  built.action.id = 'ACT-ROT-001';
+  assert.deepStrictEqual(planLib.validatePlan({ schema: planLib.PLAN_SCHEMA, meta: { projectId: 'pid-rotation-test' }, actions: [built.action] }, snapshot), [], '旋转布局动作应通过 validatePlan');
+  const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
+  assert.ok(planSrc.includes("item.kind === 'rotation'") && planSrc.includes('rotationSelected'), 'plan.js 的 auto 池必须纳入 rotation 并在理由/变化证据中区分旋转与平移');
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(applySrc.includes('__restoreRotatedDesignators') && applySrc.includes('designatorNormalize'), 'apply-plan.js 必须在旋转后按基线恢复位号朝向/位置并留证，回滚路径同步恢复');
+  const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
+  assert.ok(runSrc.includes('component-rotation') && runSrc.includes('designator-orientation') && runSrc.includes('rollback.componentPositions'), 'run.js 强制新会话回读必须核对器件坐标/旋转、位号朝向恢复与回滚坐标');
+  const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
+  assert.ok(routingSrc.includes('optimizeRotationLayout') && routingSrc.includes('ROTATION_ALLOWED_DELTAS = [180]'), '旋转候选必须限定 180° 且封装包络不变');
+  const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
+  assert.ok(reportSrc.includes('元器件旋转精简') && reportSrc.includes('旋转后位号朝向恢复'), '报告必须输出旋转精简与位号朝向恢复证据');
+});
+
 process.stdout.write(`\n==== 结果: ${passed} PASS, ${skipped} SKIP, ${failed} FAIL ====\n`);
 if (failed) {
   process.stdout.write(failures.map((f) => ` - ${f.name}: ${f.message}`).join('\n') + '\n');

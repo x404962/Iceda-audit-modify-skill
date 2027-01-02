@@ -900,9 +900,12 @@ function renderRoutingOptimizeSection(d, push) {
   if (layout) {
     const mode = layout.mode || (d.plan && d.plan.routingBeautify && d.plan.routingBeautify.mode) || 'advise';
     push('', `### 路由感知器件布局建议（pcb-layout-advice/v1）`, '');
-    push(`- 评分口径：以“相关网络总半周长 HPWL 变化 + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
+    push(`- 评分口径：平移以“相关网络总半周长 HPWL 变化 + 同侧铜层异网走线穿越器件本体干扰 + 位移惩罚（0.08/mil）”综合评分，只对非固定器件在 10mil 网格上搜索 ≤${show(layout.maxDisplacementMil)}mil 的平移；旋转精简仅针对 2 引脚、非铺铜网络、非固定且绕本体中心 180° 换向后封装包络一致的对称器件，按“受影响网络各焊盘到最近同网锚点（焊盘/过孔）的曼哈顿距离之和”降幅评分（阈值 ≥${show(layout.rotationAdvice && layout.rotationAdvice.minGainMil)} mil）；连接器/开关/已锁定/贴边器件保持在 fixedDesignators 不参与。`);
     push(`- 固定锚点（${show((layout.fixedDesignators || []).length)} 个）：${(layout.fixedDesignators || []).length ? layout.fixedDesignators.map(code).join('、') : '无'}；候选器件 ${show(layout.movableCount)}/${show(layout.componentCount)} 个；当前总 HPWL ${show(layout.totalHpwlMil)} mil；同侧铜层异网走线穿越器件本体 ${show(layout.traceComponentInterference && layout.traceComponentInterference.crossingLineCount)} 段（${show(layout.traceComponentInterference && layout.traceComponentInterference.affectedComponentCount)} 个器件）。`);
-    push(`- 布局建议 ${show(layout.suggestionCount)} 条；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“消除异网走线穿越器件本体”的安全平移；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端优先“受影响网络局部重布”：只清移动器件焊盘所属网络并调用 autoRouting({ RoutingNets }) 保留其余网络铜箔；不满足条件或局部结果不干净时自动回退整板 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
+    if (layout.rotationAdvice) {
+      push(`- 元器件旋转精简：候选 ${show(layout.rotationAdvice.candidateCount)} 个，建议 ${show(layout.rotationAdvice.suggestionCount)} 个，预估同网焊盘连线距离合计缩短 ${show(layout.rotationAdvice.totalGainMil)} mil；旋转后由执行端恢复所属位号原位/朝向（避免 EDA 随器件旋转位号导致倒置文本），只重布受影响网络。`);
+    }
+    push(`- 布局建议 ${show(layout.suggestionCount)} 条（平移 ${show(layout.translationSuggestionCount === undefined ? layout.suggestionCount : layout.translationSuggestionCount)} / 旋转 ${show(layout.rotationSuggestionCount || 0)}）；默认 \`--pcb-layout-optimize ${show(mode)}\`（auto=自动应用“旋转精简”与“消除异网走线穿越器件本体”的安全建议；on=应用全部靠前建议；advise=只建议；off=关闭），亦可把${d.layoutSuggestionPath ? ` ${code(d.layoutSuggestionPath)} ` : ' pcb-layout-suggestion.json '}通过 \`--pcb-layout-plan\` 回灌执行（执行端优先“受影响网络局部重布”：只清移动器件焊盘所属网络并调用 autoRouting({ RoutingNets }) 保留其余网络铜箔；不满足条件或局部结果不干净时自动回退整板 clearRouting→批量移动→autoRouting(显式 45°)→锐角质量门禁（默认允许新增 0 个，显式授权 \`--routing-acute-allowance N\` 可放宽并留证）→DRC=0 硬门禁，失败自动回滚）。`);
     if (layoutActions.length) {
       push(`- 本次已生成 \`pcb.apply_layout_plan\` 动作 ${layoutActions.length} 个：${layoutActions.map((a) => `${a.id || ''} 移动 ${(a.params && a.params.moves || []).length} 个器件`).join('；')}。`);
       const appliedById = new Map(((d.applyResult && d.applyResult.actions) || []).map((a) => [a.id, a]));
@@ -922,19 +925,27 @@ function renderRoutingOptimizeSection(d, push) {
           const guard = appliedById.get(action.id) && appliedById.get(action.id).returnValue && appliedById.get(action.id).returnValue.acuteGuard;
           push(`- 锐角门禁放宽（用户显式授权）：${code(action.id || '动作')} \`acuteAllowance=${allowance}\`${guard ? `；实际基线锐角 ${show(guard.baselineAcuteCount)} 个 → 重布锐角 ${show(guard.acuteCount)} 个（允许上限 ${show(guard.allowedAcuteCount)} 个），门禁结果=${code(guard.ok === true ? '通过' : '未通过')}` : '；门禁证据未取得'}。默认口径仍为允许新增 0 个。`);
         }
+        if (rv && rv.designatorNormalize && rv.designatorNormalize.attempted) {
+          const dn = rv.designatorNormalize;
+          push(`- 旋转后位号朝向恢复（${code(action.id || '动作')}）：检查 ${show(dn.attempted)} 个，恢复 ${show(dn.restored)} 个，未变化 ${show(dn.unchanged)} 个，失败 ${show(dn.failed)} 个（按基线原位号位置/朝向恢复，避免 EDA 随器件旋转位号导致倒置文本）。`);
+        }
       }
     }
     const suggestions = Array.isArray(layout.suggestions) ? layout.suggestions : [];
     if (suggestions.length) {
-      push('', '| 位号 | 封装 | 当前位置(mil) | 建议位置(mil) | 位移(mil) | 预估缩短连线(mil) | 干扰段数 | 置信度 | 说明 |');
-      push('| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |');
+      push('', '| 位号 | 类型 | 封装 | 当前位置(mil) | 建议位置/旋转 | 位移(mil) | 预估缩短连线/换向收益(mil) | 干扰段数 | 置信度 | 说明 |');
+      push('| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |');
       for (const item of suggestions.slice(0, 40)) {
-        push(`| ${inline(item.designator || item.primitiveId)} | ${inline(item.footprint || '-')} | (${item.from && item.from.x},${item.from && item.from.y}) | (${item.to && item.to.x},${item.to && item.to.y}) | ${show(item.movedMil)} | ${show(item.hpwlImprovementMil)} | ${show(item.interferenceBefore)} | ${inline(item.confidence || '-')} | ${inline(item.reason || '-')} |`);
+        const isRotation = item.kind === 'rotation';
+        const target = isRotation
+          ? `旋转 ${item.rotationBefore}°→${item.rotationAfter}°`
+          : `(${item.to && item.to.x},${item.to && item.to.y})`;
+        push(`| ${inline(item.designator || item.primitiveId)} | ${isRotation ? '旋转' : '平移'} | ${inline(item.footprint || '-')} | (${item.from && item.from.x},${item.from && item.from.y}) | ${target} | ${show(item.movedMil)} | ${show(isRotation ? item.routingGainMil : item.hpwlImprovementMil)} | ${show(isRotation ? '-' : item.interferenceBefore)} | ${inline(item.confidence || '-')} | ${inline(item.reason || '-')} |`);
       }
       push('');
     }
   }
-  push('- 说明：本能力覆盖“可几何证明更短/更少弯且通过官方 DRC=0 的同网子链重写”和“小范围网格平移的布局建议/受控重排”；不保证自动消除全部主观美化需求，密集板上的整板 45° 美化、电源平面/地分割/高速拓扑仍保留工程判断。', '');
+  push('- 说明：本能力覆盖“可几何证明更短/更少弯且通过官方 DRC=0 的同网子链重写”“对称 2 引脚器件 180° 换向并使同网焊盘更贴近最近锚点的旋转精简”和“小范围网格平移的布局建议/受控重排”；不保证自动消除全部主观美化需求，密集板上的整板 45° 美化、电源平面/地分割/高速拓扑仍保留工程判断。', '');
 }
 
 function renderBoardFitAndThermalSection(d, push) {

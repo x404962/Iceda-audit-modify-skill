@@ -60,7 +60,7 @@ const RUN_FLAG_SPECS = [
   { name: 'bom-quote-alt', kind: 'enum', values: ['on', 'off'], default: 'on', env: ['JLC_BOM_QUOTE_ALT'], description: '是否检索等效替代料 / Enable equivalent alternative search.' },
   { name: 'pcb-routing-optimize', kind: 'enum', values: ['advise', 'auto', 'off'], default: 'advise', env: ['JLC_PCB_ROUTING_OPTIMIZE'], description: '走线 45°/90° 最短精简策略；auto 需用户显式授权 / Routing beautify policy; auto requires explicit user authorization.' },
   { name: 'routing-rewrites-per-run', kind: 'number', min: 0, max: 40, default: 12, env: ['JLC_ROUTING_REWRITES_PER_RUN'], description: '每轮走线精简上限 / Max routing rewrites per run.' },
-  { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局策略；auto/on 需用户显式授权 / Routing-aware layout policy; auto/on require explicit user authorization.' },
+  { name: 'pcb-layout-optimize', kind: 'enum', values: ['advise', 'auto', 'on', 'off'], default: 'advise', env: ['JLC_PCB_LAYOUT_OPTIMIZE'], description: '路由感知布局与元器件 180° 旋转精简策略（auto 应用旋转精简与异网穿越干扰平移；on 应用全部建议）；auto/on 需用户显式授权 / Routing-aware layout with 180-degree rotation simplification; auto/on require explicit user authorization.' },
   { name: 'layout-suggestions-max', kind: 'number', min: 1, max: 40, default: 12, env: null, description: '布局建议上限 / Max layout suggestions.' },
   { name: 'layout-moves-max', kind: 'number', min: 1, max: 30, default: 8, env: null, description: '每轮布局移动上限 / Max layout moves per run.' },
   { name: 'layout-max-displacement-mil', kind: 'number', min: 10, max: 1000, default: 200, env: null, description: '单器件最大平移（mil）/ Max per-component displacement in mil.' },
@@ -569,7 +569,7 @@ function readbackSchApplyLayout(action, applyAction, afterSnapshot) {
   };
 }
 
-function readbackPcbRelayout(action, applyAction, afterSnapshot) {
+function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapshot) {
   const params = action.params || {};
   const rolledBack = Boolean(applyAction && applyAction.rolledBack === true);
   const isolated = Boolean(applyAction && applyAction.isolatedFailure === true);
@@ -587,25 +587,109 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot) {
   }
   const warnings = Array.isArray(applyAction && applyAction.warnings) ? applyAction.warnings.slice() : [];
   if (applyAction && applyAction.error) warnings.push(applyAction.error);
+  const moves = Array.isArray(params.moves) ? params.moves : [];
+  const compsOf = (snap) => (snap && snap.pcb && Array.isArray(snap.pcb.components) ? snap.pcb.components : []);
+  const findComp = (components, move) => components.find((c) => (
+    (move.primitiveId && common.text(c && c.PrimitiveId) === common.text(move.primitiveId))
+    || (!move.primitiveId && move.designator && common.text(c && c.Designator) === common.text(move.designator))
+  )) || components.find((c) => (
+    move.designator && common.text(c && c.Designator) === common.text(move.designator)
+  )) || null;
+  const normDeg = (value) => ((Number(value) % 360) + 360) % 360;
+  const degDiff = (a, b) => Math.abs(normDeg(normDeg(a) - normDeg(b) + 180) - 180);
+  const designatorsOf = (snap) => (snap && snap.pcb && Array.isArray(snap.pcb.designators)
+    ? snap.pcb.designators
+    : (snap && snap.pcb && Array.isArray(snap.pcb.attributes)
+      ? snap.pcb.attributes.filter((a) => common.text(a && a.Key) === 'Designator')
+      : []));
+  const afterComps = compsOf(afterSnapshot);
+  const baselineComps = compsOf(baselineSnapshot);
+  const afterDesignators = designatorsOf(afterSnapshot);
+  const baselineDesignators = designatorsOf(baselineSnapshot);
+  const verifyMovedPositions = () => {
+    const issues = [];
+    if (!moves.length || !afterComps.length) return issues;
+    for (const move of moves) {
+      const afterComp = findComp(afterComps, move);
+      if (!afterComp) {
+        issues.push(`component-missing.${common.text(move.designator) || common.text(move.primitiveId)}`);
+        continue;
+      }
+      const id = common.text(move.designator) || common.text(move.primitiveId);
+      const xOk = Math.abs(Number(afterComp.X) - Number(move.x)) <= 0.2;
+      const yOk = Math.abs(Number(afterComp.Y) - Number(move.y)) <= 0.2;
+      compared.push({ param: `component.${id}.xy`, expected: { x: move.x, y: move.y }, actual: { x: afterComp.X, y: afterComp.Y }, ok: xOk && yOk });
+      if (!(xOk && yOk)) issues.push(`component-position.${id}`);
+      if (move.rotation !== undefined && move.rotation !== null) {
+        const rotOk = degDiff(afterComp.Rotation, move.rotation) <= 0.5;
+        compared.push({ param: `component.${id}.rotation`, expected: normDeg(move.rotation), actual: normDeg(afterComp.Rotation), ok: rotOk });
+        if (!rotOk) issues.push(`component-rotation.${id}`);
+        const baseComp = findComp(baselineComps, move);
+        const rotationChanged = Boolean(baseComp) && degDiff(move.rotation, baseComp.Rotation) > 0.5;
+        // 旋转器件后位号属性应恢复到基线位置/朝向（避免被 EDA 自动旋转成倒置文本）；平移动作不检查位号位置。
+        if (rotationChanged) {
+          const compId = common.text(afterComp.PrimitiveId);
+          const baseAttr = baselineDesignators.find((a) => common.text(a && a.ParentPrimitiveId) === compId && common.text(a && a.Key) === 'Designator');
+          const afterAttr = afterDesignators.find((a) => common.text(a && a.ParentPrimitiveId) === compId && common.text(a && a.Key) === 'Designator');
+          if (baseAttr && afterAttr) {
+            const attrOk = Math.abs(Number(afterAttr.X) - Number(baseAttr.X)) <= 0.15
+              && Math.abs(Number(afterAttr.Y) - Number(baseAttr.Y)) <= 0.15
+              && degDiff(afterAttr.Rotation, baseAttr.Rotation) <= 0.5
+              && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
+            compared.push({ param: `designator.${id}.restored`, expected: { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror }, actual: { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror }, ok: attrOk });
+            if (!attrOk) issues.push(`designator-orientation.${id}`);
+          }
+        }
+      }
+    }
+    return issues;
+  };
   // 门禁失败但执行端已确定性恢复基线坐标+重布线且回滚后 DRC=0：按“已回滚的隔离动作”判回读通过，
   // 与 pcb.move_component 的 rolledBack 口径一致；报告/警告保留 gateDrc 证据。
   if (rolledBack && isolated && applyOk) {
     compared.push({ param: 'rollback.restoredClean', expected: true, actual: drcOk, ok: drcOk });
+    const restoreIssues = [];
+    if (moves.length && baselineComps.length && afterComps.length) {
+      for (const move of moves) {
+        const baseComp = findComp(baselineComps, move);
+        const afterComp = findComp(afterComps, move);
+        if (!baseComp || !afterComp) continue;
+        const same = Math.abs(Number(afterComp.X) - Number(baseComp.X)) <= 0.2
+          && Math.abs(Number(afterComp.Y) - Number(baseComp.Y)) <= 0.2
+          && degDiff(afterComp.Rotation, baseComp.Rotation) <= 0.5;
+        if (!same) restoreIssues.push(`rollback-component.${common.text(baseComp.Designator) || common.text(baseComp.PrimitiveId)}`);
+        if (move.rotation !== undefined && move.rotation !== null && degDiff(move.rotation, baseComp.Rotation) > 0.5) {
+          const baseId = common.text(baseComp.PrimitiveId);
+          const baseAttr = baselineDesignators.find((a) => common.text(a && a.ParentPrimitiveId) === baseId && common.text(a && a.Key) === 'Designator');
+          const afterAttr = afterDesignators.find((a) => common.text(a && a.ParentPrimitiveId) === baseId && common.text(a && a.Key) === 'Designator');
+          if (baseAttr && afterAttr) {
+            const attrSame = Math.abs(Number(afterAttr.X) - Number(baseAttr.X)) <= 0.15
+              && Math.abs(Number(afterAttr.Y) - Number(baseAttr.Y)) <= 0.15
+              && degDiff(afterAttr.Rotation, baseAttr.Rotation) <= 0.5
+              && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
+            if (!attrSame) restoreIssues.push(`rollback-designator.${common.text(baseComp.Designator) || baseId}`);
+          }
+        }
+      }
+      compared.push({ param: 'rollback.componentPositions', expected: 'baseline', actual: restoreIssues.length ? restoreIssues.join(',') : 'restored', ok: restoreIssues.length === 0 });
+    }
+    const restoredOk = drcOk && restoreIssues.length === 0;
     return {
       actionId: action.id || null,
       type: action.type || null,
       primitiveId: null,
-      ok: drcOk,
+      ok: restoredOk,
       rolledBack: true,
       isolatedFailure: true,
-      mismatches: drcOk ? [] : ['post-rollback-drc'],
+      mismatches: restoredOk ? [] : [...(drcOk ? [] : ['post-rollback-drc']), ...restoreIssues],
       compared,
       warnings,
-      error: drcOk ? null : '布局计划门禁失败并回滚后，新会话 DRC 仍非 0'
+      error: restoredOk ? null : '布局计划门禁失败并回滚后，新会话 DRC 非 0 或器件坐标/旋转未恢复基线'
     };
   }
-  const ok = applyOk && !rolledBack && drcOk;
-  const mismatches = ok ? [] : ['relayout-gate'];
+  const positionIssues = verifyMovedPositions();
+  const ok = applyOk && !rolledBack && drcOk && positionIssues.length === 0;
+  const mismatches = ok ? [] : ['relayout-gate', ...positionIssues];
   return {
     actionId: action.id || null,
     type: action.type || null,
@@ -616,7 +700,9 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot) {
     mismatches,
     compared,
     warnings,
-    error: ok ? null : (rolledBack ? '全局重布局未通过门禁，已回滚到布局前坐标' : '全局重布局回读或 DRC 门禁失败')
+    error: ok ? null : (rolledBack
+      ? '全局重布局未通过门禁，已回滚到布局前坐标'
+      : `全局重布局回读或 DRC 门禁失败${positionIssues.length ? '（' + positionIssues.join(',') + '）' : ''}`)
   };
 }
 
@@ -1587,7 +1673,7 @@ function evaluateReadback(options) {
         return readbackSchApplyLayout(action, applyAction, afterSnapshot);
       }
       if (action.type === 'pcb.auto_relayout' || action.type === 'pcb.apply_layout_plan') {
-        return readbackPcbRelayout(action, applyAction, afterSnapshot);
+        return readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapshot);
       }
       if (action.type === 'pcb.add_copper_pour') {
         return readbackPcbCopperPour(action, applyAction, afterSnapshot);
@@ -2005,7 +2091,7 @@ function buildCapabilities() {
         { flag: '--pcb-board-fit auto', reason: 'Shrinks the board outline, rounds its corners and rebuilds existing copper pours.' },
         { flag: '--pcb-thermal-via auto', reason: 'Adds GND thermal via arrays inside exposed GND pads.' },
         { flag: '--pcb-routing-optimize auto', reason: 'Deletes and re-creates routing segments.' },
-        { flag: '--pcb-layout-optimize auto|on', reason: 'Moves components and reroutes the whole board.' },
+        { flag: '--pcb-layout-optimize auto|on', reason: 'Rotates symmetric 2-pin components 180 degrees and/or moves components, then reroutes affected nets (local reroute first).' },
         { flag: '--pcb-relayout native', reason: 'Blind native auto-layout moves/rotates mechanical anchors.' },
         { flag: '--pcb-layout-plan <file>', reason: 'Applies an agent-generated whole-board layout plan.' },
         { flag: '--sch-layout-plan <file>', reason: 'Moves schematic components and attached wires.' },
@@ -2024,7 +2110,7 @@ function buildCapabilities() {
       { id: 'inspect', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode inspect', summary: 'Read-only inspection and report.' },
       { id: 'preflight', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode preflight', summary: 'Read-only gates before real execution.' },
       { id: 'modify-default', requiresUserAuthorization: false, command: 'node scripts/run.js "<project.eprj3>" --mode modify', summary: 'Default guarded modify; high-impact optimizations stay advice-only.' },
-      { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify and interference-driven layout moves.' },
+      { id: 'modify-routing-layout-auto', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-routing-optimize auto --pcb-layout-optimize auto', summary: 'Enable routing beautify, 180-degree rotation simplification of symmetric 2-pin components and interference-driven layout moves.' },
       { id: 'modify-copper-pour', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-copper-pour on --copper-pour-net GND --copper-pour-layers 1,2', summary: 'Create top+bottom GND copper pours when hard gates pass.' },
       { id: 'modify-board-fit-thermal-via', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-board-fit auto --pcb-thermal-via auto', summary: 'Shrink/round the board outline keeping layout (rebuild pours) and add GND thermal vias with DRC=0 gates and rollback.' },
       { id: 'modify-layout-plan', requiresUserAuthorization: true, command: 'node scripts/run.js "<project.eprj3>" --mode modify --pcb-layout-plan <pcb-layout-plan.json>', summary: 'Apply an agent-generated PCB layout plan with DRC=0 gate and rollback.' },
@@ -2288,7 +2374,7 @@ function computeNextSteps(state) {
       suggestionCount: layoutAdvice.suggestionCount,
       suggestionPath: state.artifacts && state.artifacts.layoutSuggestion || (artifactsDir ? path.join(artifactsDir, 'pcb-layout-suggestion.json') : null),
       command: buildRerunCommand(state, { mode: 'modify', extra: ['--pcb-layout-optimize', 'auto'] }),
-      instruction: 'Routing-aware layout suggestions are ready but the default policy is advise-only. With explicit user authorization use --pcb-layout-optimize auto (interference only) or on (all suggestions), or feed pcb-layout-suggestion.json via --pcb-layout-plan.'
+      instruction: 'Routing-aware layout suggestions (including 180-degree rotation simplification for symmetric 2-pin components on non-pour nets) are ready but the default policy is advise-only. With explicit user authorization use --pcb-layout-optimize auto (rotation simplification + interference-driven moves) or on (all suggestions), or feed pcb-layout-suggestion.json via --pcb-layout-plan.'
     });
   }
 

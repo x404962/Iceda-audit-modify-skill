@@ -1403,8 +1403,233 @@ function normalizeLayoutOptimizeMode(value) {
   return 'advise';
 }
 
+// 2027-01-02：元器件旋转精简布线建议（在既有路由感知布局内扩展，不新增动作/开关）。
+// 仅对 2 引脚、焊盘网络不含铺铜网络、非固定锚点、绕本体中心旋转 180° 前后封装包围盒一致的对称器件：
+// 预测旋转后焊盘位置/包围盒并校验板内与器件间距，按“受影响网络各焊盘到最近同网锚点（焊盘/过孔）的曼哈顿距离之和”
+// 降幅评分，贪心选择互不冲突的旋转子集；实际执行仍复用 pcb.apply_layout_plan 的局部重布、位号朝向恢复与 DRC=0 门禁。
+const ROTATION_ANGLE_PENALTY_MIL = 0;
+const ROTATION_ALLOWED_DELTAS = [180];
+const DEFAULT_ROTATION_MIN_GAIN_MIL = 25;
+const DEFAULT_ROTATION_MIN_GAP_MIL = 12;
+const DEFAULT_MAX_ROTATION_SUGGESTIONS = 8;
+
+function normalizeAxisRotation(value) {
+  const n = num(value);
+  if (n === null) return null;
+  const raw = ((n % 360) + 360) % 360;
+  if (Math.abs(raw - 360) <= 0.5) return 0;
+  for (const angle of [0, 90, 180, 270]) {
+    if (Math.abs(raw - angle) <= 0.5) return angle;
+  }
+  return null;
+}
+
+function rotatePointAround(originX, originY, px, py, deltaDeg) {
+  if (!deltaDeg) return { x: px, y: py };
+  const rad = deltaDeg * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = px - originX;
+  const dy = py - originY;
+  return { x: originX + dx * cos - dy * sin, y: originY + dx * sin + dy * cos };
+}
+
+function rotatedPadBox(pad, x, y, deltaDeg) {
+  const shape = Array.isArray(pad && pad.Pad) ? pad.Pad : [];
+  const w = Math.abs(num(shape[1]) === null ? 12 : num(shape[1]));
+  const h = Math.abs(num(shape[2]) === null ? 12 : num(shape[2]));
+  const rot = ((num(pad && pad.Rotation) || 0) + deltaDeg) * Math.PI / 180;
+  const cos = Math.abs(Math.cos(rot));
+  const sin = Math.abs(Math.sin(rot));
+  const hw = (cos * w + sin * h) / 2;
+  const hh = (sin * w + cos * h) / 2;
+  return { minX: x - hw, minY: y - hh, maxX: x + hw, maxY: y + hh };
+}
+
+function unionBoxes(boxes) {
+  return {
+    minX: Math.min(...boxes.map((b) => b.minX)),
+    minY: Math.min(...boxes.map((b) => b.minY)),
+    maxX: Math.max(...boxes.map((b) => b.maxX)),
+    maxY: Math.max(...boxes.map((b) => b.maxY))
+  };
+}
+
+function optimizeRotationLayout(pcb, entries, options) {
+  const o = options || {};
+  const bounds = normalizeBox(pcb && pcb.boardBounds);
+  const minGap = Number.isFinite(o.minComponentGapMil) ? o.minComponentGapMil : DEFAULT_ROTATION_MIN_GAP_MIL;
+  const minGain = Number.isFinite(o.minRotationGainMil) ? o.minRotationGainMil : DEFAULT_ROTATION_MIN_GAIN_MIL;
+  const anglePenalty = Number.isFinite(o.rotationAnglePenaltyMil) ? o.rotationAnglePenaltyMil : ROTATION_ANGLE_PENALTY_MIL;
+  const maxSuggestions = Number.isFinite(o.maxRotationSuggestions)
+    ? Math.max(0, Math.floor(o.maxRotationSuggestions))
+    : DEFAULT_MAX_ROTATION_SUGGESTIONS;
+  const pourNets = new Set();
+  for (const bucket of [pcb && pcb.pours, pcb && pcb.poured, pcb && pcb.fills, pcb && pcb.regions]) {
+    for (const row of Array.isArray(bucket) ? bucket : []) {
+      const net = text(row && (row.Net !== undefined ? row.Net : row.net)).toUpperCase();
+      if (net) pourNets.add(net);
+    }
+  }
+  const vias = Array.isArray(pcb && pcb.vias) ? pcb.vias : [];
+  const basePadsState = (entry) => entry.pads.map((pad) => {
+    const x = num(pad && pad.X);
+    const y = num(pad && pad.Y);
+    return { pad, x, y, net: text(pad && pad.Net) };
+  }).filter((item) => item.x !== null && item.y !== null);
+  const states = new Map();
+  for (const entry of entries) {
+    states.set(entry.id, { body: entry.body, pads: basePadsState(entry) });
+  }
+  const padPositionsForNet = (netSet, stateMap) => {
+    const anchors = new Map();
+    for (const entry of entries) {
+      const st = stateMap.get(entry.id);
+      const pads = st ? st.pads : basePadsState(entry);
+      for (const pp of pads) {
+        if (!pp.net || !netSet.has(pp.net)) continue;
+        if (!anchors.has(pp.net)) anchors.set(pp.net, []);
+        anchors.get(pp.net).push({ id: text(pp.pad && pp.pad.PrimitiveId), x: Number(pp.x), y: Number(pp.y) });
+      }
+    }
+    for (const via of vias) {
+      const net = text(via && via.Net);
+      const x = num(via && via.X);
+      const y = num(via && via.Y);
+      if (!net || !netSet.has(net) || x === null || y === null) continue;
+      if (!anchors.has(net)) anchors.set(net, []);
+      anchors.get(net).push({ id: text(via && via.PrimitiveId), x, y });
+    }
+    return anchors;
+  };
+  const costForNets = (netSet, stateMap) => {
+    const anchors = padPositionsForNet(netSet, stateMap);
+    let total = 0;
+    for (const entry of entries) {
+      const st = stateMap.get(entry.id);
+      const pads = st ? st.pads : basePadsState(entry);
+      for (const pp of pads) {
+        if (!pp.net || !netSet.has(pp.net)) continue;
+        const list = anchors.get(pp.net) || [];
+        let nearest = 0;
+        let seen = false;
+        for (const other of list) {
+          if (other.id && pp.pad && other.id === text(pp.pad.PrimitiveId)) continue;
+          const d = Math.abs(Number(pp.x) - other.x) + Math.abs(Number(pp.y) - other.y);
+          if (!seen || d < nearest) { nearest = d; seen = true; }
+        }
+        if (seen) total += nearest;
+      }
+    }
+    return total;
+  };
+  const buildTrialState = (entry, deltaDeg) => {
+    const pads = basePadsState(entry).map((pp) => {
+      const q = rotatePointAround(entry.x, entry.y, pp.x, pp.y, deltaDeg);
+      const box = rotatedPadBox(pp.pad, q.x, q.y, deltaDeg);
+      return { pad: pp.pad, x: q.x, y: q.y, net: pp.net, box };
+    });
+    const body = pads.length ? unionBoxes(pads.map((p) => p.box)) : entry.body;
+    return { body, pads };
+  };
+  const pool = new Map();
+  for (const entry of entries) {
+    if (entry.fixed || !Array.isArray(entry.pads) || entry.pads.length !== 2) continue;
+    const currentRotation = normalizeAxisRotation(entry.rotation);
+    if (currentRotation === null) continue;
+    if (!entry.pads.every((pad) => normalizeAxisRotation(pad && pad.Rotation) !== null)) continue;
+    const nets = entry.pads.map((pad) => text(pad && pad.Net));
+    if (nets.some((net) => !net) || nets[0] === nets[1]) continue;
+    if (nets.some((net) => pourNets.has(net.toUpperCase()))) continue;
+    pool.set(entry.id, { entry, currentRotation, nets });
+  }
+  const candidateCount = pool.size;
+  const suggestions = [];
+  let totalGain = 0;
+  while (pool.size && suggestions.length < maxSuggestions) {
+    let best = null;
+    for (const item of pool.values()) {
+      const { entry, currentRotation, nets } = item;
+      const netSet = new Set(nets);
+      const beforeCost = costForNets(netSet, states);
+      for (const delta of ROTATION_ALLOWED_DELTAS) {
+        const newRotation = (currentRotation + delta) % 360;
+        const trialState = buildTrialState(entry, delta);
+        const sameEnvelope = ['minX', 'minY', 'maxX', 'maxY'].every((key) => (
+          Math.abs(trialState.body[key] - entry.body[key]) <= 0.5
+        ));
+        if (!sameEnvelope) continue;
+        if (bounds && !boxInside(trialState.body, bounds)) continue;
+        let blocked = false;
+        for (const other of entries) {
+          if (other.id === entry.id) continue;
+          if (entry.layer !== other.layer) continue;
+          const otherState = states.get(other.id);
+          if (boxesOverlap(trialState.body, otherState ? otherState.body : other.body, minGap)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        const trialStates = new Map(states);
+        trialStates.set(entry.id, trialState);
+        const afterCost = costForNets(netSet, trialStates);
+        const rawGain = beforeCost - afterCost;
+        const penalty = delta === 180 ? 0 : anglePenalty;
+        const netGain = rawGain - penalty;
+        if (netGain < minGain) continue;
+        if (!best || netGain > best.netGain) {
+          best = { entry, currentRotation, nets, delta, newRotation, trialState, beforeCost, afterCost, rawGain, penalty, netGain };
+        }
+      }
+    }
+    if (!best) break;
+    states.set(best.entry.id, { body: best.trialState.body, pads: best.trialState.pads });
+    pool.delete(best.entry.id);
+    totalGain += best.rawGain;
+    suggestions.push({
+      kind: 'rotation',
+      designator: best.entry.designator,
+      primitiveId: best.entry.id,
+      footprint: best.entry.footprint,
+      layer: best.entry.layer,
+      from: { x: round(best.entry.x, 3), y: round(best.entry.y, 3) },
+      to: { x: round(best.entry.x, 3), y: round(best.entry.y, 3) },
+      rotation: best.newRotation,
+      rotationBefore: best.currentRotation,
+      rotationAfter: best.newRotation,
+      rotationDelta: best.delta,
+      dx: 0,
+      dy: 0,
+      movedMil: 0,
+      nets: best.nets.slice(),
+      routingDistanceBeforeMil: round(best.beforeCost, 1),
+      routingDistanceAfterMil: round(best.afterCost, 1),
+      routingGainMil: round(best.rawGain, 1),
+      directionPenaltyMil: round(best.penalty, 1),
+      netGainMil: round(best.netGain, 1),
+      hpwlImprovementMil: 0,
+      interferenceBefore: 0,
+      reason: `旋转 ${best.currentRotation}°→${best.newRotation}°：受影响网络 ${best.nets.join('/')} 焊盘到最近同网锚点的曼哈顿距离 ${round(best.beforeCost, 1)}→${round(best.afterCost, 1)} mil（缩短 ${round(best.rawGain, 1)} mil${best.penalty ? `，扣 ${round(best.penalty, 1)} mil 方向惩罚` : ''}）`,
+      confidence: best.rawGain >= 80 ? 'high' : best.rawGain >= 40 ? 'medium' : 'low'
+    });
+  }
+  return {
+    schema: 'jlc-eda-live/pcb-rotation-advice/v1',
+    candidateCount,
+    suggestionCount: suggestions.length,
+    totalGainMil: round(totalGain, 1),
+    minGainMil: minGain,
+    anglePenaltyMil: anglePenalty,
+    suggestions,
+    rotatedBodies: new Map(entries.map((entry) => [entry.id, states.get(entry.id)])),
+    rotatedIds: new Set(suggestions.map((item) => item.primitiveId))
+  };
+}
+
 // 路由感知的器件布局建议：以“总半周长 HPWL 变化 + 异网走线穿越本体干扰 + 位移惩罚”评分，
 // 只产生非固定（非连接器/开关/锁定/贴边）器件的平移候选，10mil 网格吸附，保持器件间距。
+// 2027-01-02：同时纳入上述“元器件旋转精简”建议（kind=rotation），两者互斥（已旋转器件不再平移）。
 function optimizeLayout(pcb, options) {
   const o = options || {};
   const maxDisplacement = Number.isFinite(o.maxDisplacementMil)
@@ -1515,7 +1740,16 @@ function optimizeLayout(pcb, options) {
     }
     return totalHpwl + delta;
   };
-  const movable = entries.filter((e) => !e.fixed && e.padPoints.length > 0);
+  // 2027-01-02：先计算旋转精简候选并更新已旋转器件占用盒，后续平移候选自动避让且互斥。
+  const rotationLayout = optimizeRotationLayout(pcb, entries, o);
+  for (const suggestion of rotationLayout.suggestions) {
+    const entry = entryById.get(suggestion.primitiveId);
+    if (!entry) continue;
+    const state = rotationLayout.rotatedBodies.get(suggestion.primitiveId);
+    if (state) entry.body = state.body;
+    entry.rotation = suggestion.rotation;
+  }
+  const movable = entries.filter((e) => !e.fixed && e.padPoints.length > 0 && !rotationLayout.rotatedIds.has(e.id));
   const fixedEntries = entries.filter((e) => e.fixed);
   const suggestions = [];
   const steps = [];
@@ -1609,6 +1843,7 @@ function optimizeLayout(pcb, options) {
     if (slot) slot.box = target;
     if (accepted.length >= (Number.isFinite(o.maxSuggestions) ? o.maxSuggestions : 12)) break;
   }
+  const combined = [...rotationLayout.suggestions, ...accepted];
   return {
     schema: LAYOUT_ADVICE_SCHEMA,
     generatedAt: new Date().toISOString(),
@@ -1625,8 +1860,20 @@ function optimizeLayout(pcb, options) {
       affectedComponentCount: interference.affectedComponentCount,
       samples: interference.samples.slice(0, 20)
     },
-    suggestionCount: accepted.length,
-    suggestions: accepted,
+    suggestionCount: combined.length,
+    translationSuggestionCount: accepted.length,
+    rotationSuggestionCount: rotationLayout.suggestions.length,
+    rotationTotalGainMil: rotationLayout.totalGainMil,
+    rotationAdvice: {
+      schema: rotationLayout.schema,
+      candidateCount: rotationLayout.candidateCount,
+      suggestionCount: rotationLayout.suggestionCount,
+      totalGainMil: rotationLayout.totalGainMil,
+      minGainMil: rotationLayout.minGainMil,
+      anglePenaltyMil: rotationLayout.anglePenaltyMil,
+      scope: '2-pin symmetric components on non-pour nets; rotate 180 around component origin'
+    },
+    suggestions: combined,
     enableCommand: 'node scripts/run.js <工程.eprj3> --mode modify --pcb-layout-optimize auto'
   };
 }

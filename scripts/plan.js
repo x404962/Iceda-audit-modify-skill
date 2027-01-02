@@ -5668,17 +5668,17 @@ function buildPcbLayoutOptimize(context) {
     };
   }
   if (mode === 'on' || mode === 'auto') {
-    // auto：仅自动应用“消除异网走线穿越器件本体”的平移建议（干扰驱动、目标明确）；
+    // auto：自动应用“消除异网走线穿越器件本体”的平移建议 + “元器件旋转精简布线”建议（几何可证、影响局部网络）；
     // on：应用全部评分靠前的安全建议（含仅缩短 HPWL 的平移）。
     const pool = mode === 'on'
       ? advice.suggestions
-      : advice.suggestions.filter((item) => item.interferenceBefore > 0);
+      : advice.suggestions.filter((item) => item.kind === 'rotation' || item.interferenceBefore > 0);
     if (!pool.length) {
       return {
         action: null,
         skipped: [{
           target: 'pcb.apply_layout_plan',
-          reason: `路由感知布局建议：当前未发现需要自动平移消除的异网走线穿越器件本体；另有 ${advice.suggestionCount} 个仅缩短 HPWL 的平移建议输出在 pcb-layout-suggestion.json，如需应用可显式 --pcb-layout-optimize on 或 --pcb-layout-plan 回灌。`,
+          reason: `路由感知布局建议：当前未发现可自动应用的旋转精简或需平移消除的异网走线穿越器件本体；另有 ${advice.suggestionCount} 个仅缩短 HPWL 的平移建议输出在 pcb-layout-suggestion.json，如需应用可显式 --pcb-layout-optimize on 或 --pcb-layout-plan 回灌。`,
           evidence: {
             kind: 'pcb-layout-advice',
             totalHpwlMil: advice.totalHpwlMil,
@@ -5696,6 +5696,8 @@ function buildPcbLayoutOptimize(context) {
       60
     );
     const selected = pool.slice(0, maxMoves);
+    const rotationSelected = selected.filter((item) => item.kind === 'rotation');
+    const translationSelected = selected.filter((item) => item.kind !== 'rotation');
     const moves = selected.map((item) => {
       const move = {
         primitiveId: item.primitiveId,
@@ -5706,6 +5708,13 @@ function buildPcbLayoutOptimize(context) {
       if (item.rotation !== null && item.rotation !== undefined) move.rotation = item.rotation;
       return move;
     });
+    const rotationText = rotationSelected.length
+      ? `旋转 ${rotationSelected.length} 个 2 引脚器件（${rotationSelected.map((s) => `${s.designator}:${s.rotationBefore}°→${s.rotationAfter}°`).join('、')}，预估缩短同网焊盘连线距离 ${rotationSelected.reduce((sum, s) => sum + (s.routingGainMil || 0), 0).toFixed(1)} mil）`
+      : '';
+    const translationText = translationSelected.length
+      ? `平移 ${translationSelected.length} 个器件（预估缩短相关网络连线 ${translationSelected.reduce((sum, s) => sum + s.hpwlImprovementMil, 0).toFixed(1)} mil）`
+      : '';
+    const changeText = [rotationText, translationText].filter(Boolean).join('；');
     return {
       action: {
         type: 'pcb.apply_layout_plan',
@@ -5726,9 +5735,9 @@ function buildPcbLayoutOptimize(context) {
           totalHpwlMil: advice.totalHpwlMil,
           suggestions: selected
         },
-        reason: `路由感知布局优化（--pcb-layout-optimize ${mode}）：按“总连线半周长 HPWL + 异网走线穿越本体干扰 + 位移惩罚”评分，从 ${advice.suggestionCount} 个安全候选中选取 ${moves.length} 个非固定器件的 10mil 网格平移并整板重布线${mode === 'auto' ? '（auto 仅处理检测到异网走线穿越器件本体的器件）' : ''}；连接器/开关/锁定/贴边器件保持在 fixedDesignators，官方 DRC=0 硬门禁，失败自动回滚。`,
+        reason: `路由感知布局优化（--pcb-layout-optimize ${mode}）：${changeText || `选取 ${moves.length} 个非固定器件`}；旋转按“受影响网络焊盘到最近同网锚点曼哈顿距离”降幅评分（仅 2 引脚对称非铺铜网络器件 180° 换向且封装包络不变），平移按“总连线半周长 HPWL + 异网走线穿越本体干扰 + 位移惩罚”评分${mode === 'auto' ? '（auto 处理旋转精简与检测到异网走线穿越器件本体的平移）' : ''}；连接器/开关/锁定/贴边器件保持在 fixedDesignators，受影响网络局部重布优先，官方 DRC=0 硬门禁，失败自动回滚。`,
         sourceRuleIds: ['pcb_routing_clean', 'pcb_placement_rational'],
-        expectedChange: `平移 ${moves.length} 个器件（预估缩短相关网络连线 ${selected.reduce((sum, s) => sum + s.hpwlImprovementMil, 0).toFixed(1)} mil）并 clearRouting→autoRouting（显式 45° 选项），DRC 必须为 0；失败自动恢复全部基线坐标与干净布线。`
+        expectedChange: `${changeText}并仅重布受影响网络（其余网络保留基线铜箔，必要时自动回退整板重布线），DRC 必须为 0；失败自动恢复全部基线位置/旋转与干净布线。`
       },
       skipped: [],
       layoutAdvice: advice
@@ -5738,7 +5747,7 @@ function buildPcbLayoutOptimize(context) {
     action: null,
     skipped: [{
       target: 'pcb.apply_layout_plan',
-      reason: `路由感知布局建议：检测到 ${advice.suggestionCount} 个非固定器件可安全平移以缩短连线/规避异网走线穿越（当前总 HPWL ${advice.totalHpwlMil} mil，固定锚点 ${advice.fixedDesignators.join('/') || '无'}）。当前 --pcb-layout-optimize ${mode} 仅输出建议与 layout-manifest；启用自动重排：--pcb-layout-optimize auto（仅干扰驱动）或 on（全部建议），或将 pcb-layout-suggestion.json 经 --pcb-layout-plan 回灌。`,
+      reason: `路由感知布局建议：检测到 ${advice.suggestionCount} 个非固定器件可安全优化（其中旋转精简 ${advice.rotationSuggestionCount || 0} 个、平移 ${advice.translationSuggestionCount === undefined ? advice.suggestionCount : advice.translationSuggestionCount} 个；当前总 HPWL ${advice.totalHpwlMil} mil，固定锚点 ${advice.fixedDesignators.join('/') || '无'}）。当前 --pcb-layout-optimize ${mode} 仅输出建议与 layout-manifest；启用自动优化：--pcb-layout-optimize auto（旋转精简 + 干扰驱动平移）或 on（全部建议），或将 pcb-layout-suggestion.json 经 --pcb-layout-plan 回灌。`,
       evidence: {
         kind: 'pcb-layout-advice',
         totalHpwlMil: advice.totalHpwlMil,
