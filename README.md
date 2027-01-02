@@ -104,7 +104,7 @@ npm test
 node test/test-title-block-geometry.cjs
 ```
 
-套件共 **91 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 90 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
+套件共 **91 项**，不依赖嘉立创 EDA CLI 与联网；其中 7 项真实快照回放用例依赖本机历史 E2E 产物，在文件缺失或 `CI=true` 时标记 `SKIP`（单独计数、不计入 PASS），本机有产物时 91 项全部执行（可用 `JLC_E2E_ROOT` 指向脱敏后的产物目录，`JLC_TEST_ARTIFACTS=1` 强制启用）。其余为夹具、合成快照、选型算法、CLI/路径安全、跨模型兼容契约与源码守卫用例。GitHub Actions 在 Node 18 / 20 / 22 矩阵执行，并在测试前做全量 `node --check`、全部模块 require 冒烟、`--help` 与 `--capabilities` 离线冒烟。
 
 ## 目录结构
 
