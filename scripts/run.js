@@ -638,16 +638,27 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
               && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
             compared.push({ param: `designator.${id}.restored`, expected: { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror }, actual: { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror }, ok: attrOk });
             if (!attrOk) issues.push(`designator-orientation.${id}`);
-          } else {
-            const missing = !baseAttr ? 'baseline' : 'after';
+          } else if (baseAttr && !afterAttr) {
+            // 2027-01-02（第五轮 O7b）：基线存在位号而回读缺失必须失败；基线本身没有位号行时只记 warning，
+            // 避免历史/无位号快照被误杀，同时 compared 保留可审计记录。
             compared.push({
               param: `designator.${id}.restored`,
-              expected: baseAttr ? { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror } : 'baseline-designator-row',
-              actual: afterAttr ? { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror } : 'after-designator-row',
+              expected: { x: baseAttr.X, y: baseAttr.Y, rotation: baseAttr.Rotation, mirror: baseAttr.Mirror },
+              actual: null,
               ok: false,
-              missing
+              missing: 'after'
             });
-            issues.push(`designator-row-missing.${id}`);
+            issues.push(`designator-missing.${id}`);
+          } else {
+            compared.push({
+              param: `designator.${id}.restored`,
+              expected: 'baseline-designator-row',
+              actual: afterAttr ? { x: afterAttr.X, y: afterAttr.Y, rotation: afterAttr.Rotation, mirror: afterAttr.Mirror } : null,
+              ok: true,
+              missing: 'baseline',
+              skipped: true
+            });
+            warnings.push(`designator-baseline-missing.${id}`);
           }
         }
       }
@@ -678,8 +689,10 @@ function readbackPcbRelayout(action, applyAction, afterSnapshot, baselineSnapsho
               && degDiff(afterAttr.Rotation, baseAttr.Rotation) <= 0.5
               && (afterAttr.Mirror === true) === (baseAttr.Mirror === true);
             if (!attrSame) restoreIssues.push(`rollback-designator.${common.text(baseComp.Designator) || baseId}`);
+          } else if (baseAttr && !afterAttr) {
+            restoreIssues.push(`rollback-designator-missing.${common.text(baseComp.Designator) || baseId}`);
           } else {
-            restoreIssues.push(`rollback-designator-row-missing.${common.text(baseComp.Designator) || baseId}`);
+            warnings.push(`designator-baseline-missing.${common.text(baseComp.Designator) || baseId}`);
           }
         }
       }
@@ -2644,11 +2657,21 @@ function inspectSnapshotHealth(snapshot) {
     const check = (label, entry) => {
       if (!entry || typeof entry !== 'object' || entry.ok !== true) reasons.push(`${label} 采集失败`);
     };
+    const pcbStatus = status.pcb && typeof status.pcb === 'object' ? status.pcb : {};
     check('原理图列表', status.schematics);
     check('原理图页面列表', status.schematicPages);
-    check('PCB 列表', status.pcb && status.pcb.pcbs);
-    check('PCB 器件列表', status.pcb && status.pcb.components);
-    check('PCB 焊盘列表', status.pcb && status.pcb.pads);
+    check('PCB 列表', pcbStatus.pcbs);
+    // 2027-01-02（第五轮 O6）：snapshot 仅在存在 PCB 时采集 components/pads；
+    // 合法纯原理图工程（无 PCB）不得被误判不健康，仅当 PCB 存在时要求两项采集成功。
+    const pcbCount = pcbStatus.pcbs && pcbStatus.pcbs.ok === true
+      ? (Number.isFinite(Number(pcbStatus.pcbs.itemCount))
+        ? Number(pcbStatus.pcbs.itemCount)
+        : (Array.isArray(snapshot.pcb && snapshot.pcb.pcbs) ? snapshot.pcb.pcbs.length : 0))
+      : 0;
+    if (pcbCount > 0) {
+      check('PCB 器件列表', pcbStatus.components);
+      check('PCB 焊盘列表', pcbStatus.pads);
+    }
   }
   return { ok: reasons.length === 0, reasons };
 }

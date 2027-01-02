@@ -5573,25 +5573,28 @@ function buildPcbLayoutOptimize(context) {
       pool.length,
       60
     );
-    // auto：旋转精简优先，但为干扰驱动平移保留最低名额（上限为每轮名额的一半），避免多旋转器件长期占满动作池。
-    let selected;
-    if (mode === 'on') {
+    // 2027-01-02（第五轮 O4）：auto/on 统一为“干扰驱动平移保留最低名额”，避免多旋转器件把动作池占满；
+    // auto 仅保留旋转与干扰平移，on 在保留名额后用其余旋转/平移按 HPWL 收益降序补满。
+    const rotationPool = pool.filter((item) => item.kind === 'rotation');
+    const interferencePool = pool.filter((item) => item.kind !== 'rotation' && item.interferenceBefore > 0);
+    const otherTranslationPool = pool.filter((item) => item.kind !== 'rotation' && !(item.interferenceBefore > 0));
+    let selected = null;
+    if (!rotationPool.length || !interferencePool.length) {
       selected = pool.slice(0, maxMoves);
     } else {
-      const rotationPool = pool.filter((item) => item.kind === 'rotation');
-      const translationPool = pool.filter((item) => item.kind !== 'rotation');
-      if (!rotationPool.length || !translationPool.length) {
-        selected = pool.slice(0, maxMoves);
-      } else {
-        const reserve = Math.min(translationPool.length, Math.max(1, Math.floor(maxMoves / 2)));
-        const rotationTake = Math.min(rotationPool.length, Math.max(1, maxMoves - reserve));
-        selected = [
-          ...rotationPool.slice(0, rotationTake),
-          ...translationPool.slice(0, Math.max(0, maxMoves - rotationTake))
-        ];
-        if (selected.length < maxMoves) {
-          selected.push(...rotationPool.slice(rotationTake, rotationTake + (maxMoves - selected.length)));
-        }
+      const reserve = Math.min(interferencePool.length, Math.max(1, Math.floor(maxMoves / 2)));
+      const rotationTake = Math.min(rotationPool.length, Math.max(0, maxMoves - reserve));
+      selected = [
+        ...rotationPool.slice(0, rotationTake),
+        ...interferencePool.slice(0, Math.max(0, maxMoves - rotationTake))
+      ];
+      if (selected.length < maxMoves) {
+        const remaining = [
+          ...rotationPool.slice(rotationTake),
+          ...interferencePool.slice(Math.max(0, maxMoves - rotationTake)),
+          ...(mode === 'on' ? otherTranslationPool : [])
+        ].sort((a, b) => (Number(b.hpwlImprovementMil) || 0) - (Number(a.hpwlImprovementMil) || 0));
+        selected.push(...remaining.slice(0, maxMoves - selected.length));
       }
     }
     const rotationSelected = selected.filter((item) => item.kind === 'rotation');

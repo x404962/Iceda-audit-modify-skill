@@ -1345,7 +1345,12 @@ function parseOutlinePolylinePoints(source) {
     : [source[0], source[1], ...source.slice(2).map((value) => (
       typeof value === 'string' ? value.toUpperCase() : value
     ))];
-  const parsed = parsePolyPath(normalized);
+  // 2027-01-02（第五轮 O5）：旧实现把 Z 当无副作用 token（只校验无参，不闭合、不重置当前点），
+  // 而 parsePolyPath 的 Z 会闭合且重置 current 导致 Z 后接 ARC 起点不同；故先在旧式入口剔除 Z 再解析。
+  const legacyTokens = allNumeric
+    ? normalized
+    : normalized.filter((value, index) => index < 2 || value !== 'Z');
+  const parsed = parsePolyPath(legacyTokens);
   if (!parsed || !parsed.parseStatus) return null;
   if ((parsed.parseStatus.errors || []).length) return null;
   if ((parsed.unresolvedOperations || []).length) return null;

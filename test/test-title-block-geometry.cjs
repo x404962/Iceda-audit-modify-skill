@@ -3173,10 +3173,28 @@ test('巡检快照完整性：缺少 projectId 或关键采集失败时输出不
     meta: { project: { projectId: 'pid-xyz' } },
     collectionStatus: {
       schematics: { ok: true }, schematicPages: { ok: true },
-      pcb: { pcbs: { ok: true }, components: { ok: true }, pads: { ok: true } }
+      pcb: { pcbs: { ok: true, itemCount: 1 }, components: { ok: true }, pads: { ok: true } }
     }
   };
   assert.deepStrictEqual(runLib.inspectSnapshotHealth(healthy), { ok: true, reasons: [] });
+  // 2027-01-02（第五轮 O6）：无 PCB 的纯原理图工程 components/pads 不采集，必须保持健康；PCB 存在但缺字段必须失败
+  const pureSchematic = {
+    meta: { project: { projectId: 'pid-sch-only' } },
+    collectionStatus: {
+      schematics: { ok: true }, schematicPages: { ok: true },
+      pcb: { pcbs: { ok: true, itemCount: 0, confirmedEmpty: true } }
+    },
+    pcb: { pcbs: [] }
+  };
+  assert.deepStrictEqual(runLib.inspectSnapshotHealth(pureSchematic), { ok: true, reasons: [] }, '合法纯原理图工程不得被误判不健康');
+  const missingPcbParts = JSON.parse(JSON.stringify(healthy));
+  delete missingPcbParts.collectionStatus.pcb.components;
+  delete missingPcbParts.collectionStatus.pcb.pads;
+  const missingPartsHealth = runLib.inspectSnapshotHealth(missingPcbParts);
+  assert.strictEqual(missingPartsHealth.ok, false, 'PCB 存在但 components/pads 缺失必须判不健康');
+  assert.ok(missingPartsHealth.reasons.some((r) => /PCB 器件列表/.test(r)) && missingPartsHealth.reasons.some((r) => /PCB 焊盘列表/.test(r)));
+  const nullStatus = { meta: { project: { projectId: 'pid-x' } }, collectionStatus: null };
+  assert.strictEqual(runLib.inspectSnapshotHealth(nullStatus).ok, false, 'collectionStatus 为 null 必须判不健康');
   const noId = JSON.parse(JSON.stringify(healthy));
   noId.meta.project.projectId = '';
   const noIdHealth = runLib.inspectSnapshotHealth(noId);
@@ -3423,6 +3441,8 @@ test('故障注入：回退整板清线失败直接 failed 不进入 autoRouting
   assert.ok(fallbackStart > 0 && movedStart > fallbackStart && movedEnd > movedStart, '必须可提取回退与移动重布助手');
   const fallbackSrc = body.slice(fallbackStart, movedStart);
   const movedSrc = body.slice(movedStart, movedEnd);
+  assert.ok(fallbackSrc.includes('async function __fallbackFullReroute('), '提取文本必须非空且包含 __fallbackFullReroute（锚点失效必须显式失败）');
+  assert.ok(movedSrc.includes('async function __runMovedReroute('), '提取文本必须非空且包含 __runMovedReroute（锚点失效必须显式失败）');
   const makeHarness = (opts) => new Function(
     'eda', '__sleep', '__restoreGndStitchingVias', '__enforceRerouteQualityGate', '__runLocalRerouteAfterMove', '__deleteAffectedCopper', '__LOCAL_REROUTE_MAX_ATTEMPTS',
     'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
@@ -3629,7 +3649,9 @@ function exactFixtureHpwl(pcb, opts) {
 test('第四轮 F1：旋转后的平移 HPWL 基准与建议值按旋转后焊盘重算', () => {
   const routingOpt = require('../scripts/routing-opt.js');
   const pcb = buildRotationHpwlFixture();
+  const padsBefore = JSON.stringify(pcb.pads);
   const advice = routingOpt.optimizeLayout(pcb, { maxSuggestions: 12, maxDisplacementMil: 50 });
+  assert.strictEqual(JSON.stringify(pcb.pads), padsBefore, 'optimizeLayout 不得回写/污染调用方 pcb.pads 坐标');
   const rotations = advice.suggestions.filter((s) => s.kind === 'rotation');
   const translations = advice.suggestions.filter((s) => s.kind !== 'rotation');
   assert.strictEqual(rotations.length, 2, 'R1/R2 应生成 2 个 180° 旋转建议');
@@ -3647,6 +3669,9 @@ test('第四轮 F1：旋转后的平移 HPWL 基准与建议值按旋转后焊�
   assert.ok(Math.abs((afterMoveTotal - afterRotTotal) + u1.hpwlImprovementMil) <= 0.11, '平移建议收益必须等于旋转后实际 HPWL 变化: ' + JSON.stringify(u1));
   assert.ok(Math.abs(u1.hpwlAfterMil - afterMoveTotal) <= 0.11, '平移建议 hpwlAfterMil 必须等于旋转后实际移动结果');
   assert.ok(!translations.some((s) => s.designator === 'U1' && s.dx === 40), '不得再出现基于旋转前焊盘的 +40mil 伪收益建议');
+  assert.ok(!translations.some((s) => s.hpwlImprovementMil < 0), '不得产出 hpwlImprovementMil<0 的净恶化平移建议');
+  const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
+  assert.ok(routingSrc.includes('const meaningful = hpwlImprovement >= 4 && best.scoreDelta < -1;'), '干扰-only 平移当前仍要求 HPWL 改善 ≥4mil（固化为现语义）');
 });
 
 test('第四轮 F2：平移自障碍纳入本器件随迁位号 BBox（遮挡阻断、安全位置放行）', () => {
@@ -3690,7 +3715,57 @@ test('第四轮 F2：平移自障碍纳入本器件随迁位号 BBox（遮挡阻
   const r1 = safe.suggestions.find((s) => s.primitiveId === 'C_R1');
   assert.ok(r1 && r1.dx === 20 && r1.dy === 0, '位号无碰撞时仍应正常给出 R1 平移建议: ' + JSON.stringify(safe.suggestions));
   const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
-  assert.ok(routingSrc.includes('designatorBoxesByComponent') && routingSrc.includes('ownMigrating'), '平移自障碍必须合入本器件随迁位号 BBox');
+  assert.ok(routingSrc.includes('designatorBoxesByComponent') && routingSrc.includes('migratedOwnBoxes'), '平移自障碍必须合入本器件随迁位号 BBox');
+});
+
+test('第五轮 O2：两个单独安全的平移若随迁位号互撞，占用表只接受一个，缺 BBox 位号不崩溃', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  const pad = (id, net, x, y) => ({ PrimitiveId: id, Net: net, Layer: 1, X: x, Y: y, Pad: ['RECT', 10, 10], Rotation: 0 });
+  const buildPcb = (des1, des2) => ({
+    boardBounds: { minX: 0, minY: 0, maxX: 1000, maxY: 1000 },
+    components: [
+      { PrimitiveId: 'C_R1', Designator: 'R1', X: 160, Y: 200, Rotation: 0, Layer: 1, Footprint: { Name: 'SOT23' }, Pads: [] },
+      { PrimitiveId: 'C_R2', Designator: 'R2', X: 380, Y: 200, Rotation: 0, Layer: 1, Footprint: { Name: 'SOT23' }, Pads: [] }
+    ],
+    componentPins: {
+      C_R1: [1, 2, 3].map((i) => ({ ParentComponentPrimitiveId: 'C_R1', PrimitiveId: 'p-r1-' + i })),
+      C_R2: [1, 2, 3].map((i) => ({ ParentComponentPrimitiveId: 'C_R2', PrimitiveId: 'p-r2-' + i }))
+    },
+    pads: [
+      pad('p-r1-1', 'N1', 150, 190), pad('p-r1-2', 'N2', 150, 200), pad('p-r1-3', 'N3', 150, 210),
+      pad('p-r2-1', 'N4', 380, 190), pad('p-r2-2', 'N5', 380, 200), pad('p-r2-3', 'N6', 380, 210)
+    ],
+    vias: [
+      { PrimitiveId: 'v-n1', Net: 'N1', X: 300, Y: 190 },
+      { PrimitiveId: 'v-n2', Net: 'N2', X: 300, Y: 200 },
+      { PrimitiveId: 'v-n3', Net: 'N3', X: 300, Y: 210 },
+      { PrimitiveId: 'v-n4', Net: 'N4', X: 230, Y: 190 },
+      { PrimitiveId: 'v-n5', Net: 'N5', X: 230, Y: 200 },
+      { PrimitiveId: 'v-n6', Net: 'N6', X: 230, Y: 210 }
+    ],
+    lines: [], pours: [],
+    designators: [
+      { PrimitiveId: 'des-r1', ParentPrimitiveId: 'C_R1', Key: 'Designator', ValueVisible: true, BBox: des1 },
+      { PrimitiveId: 'des-r2', ParentPrimitiveId: 'C_R2', Key: 'Designator', ValueVisible: true, BBox: des2 }
+    ],
+    builtinSilk: []
+  });
+  const d1 = { minX: 220, minY: 200, maxX: 240, maxY: 210 };
+  const d2 = { minX: 270, minY: 200, maxX: 290, maxY: 210 };
+  const both = routingOpt.optimizeLayout(buildPcb(d1, d2), { maxSuggestions: 12, maxDisplacementMil: 20 });
+  assert.strictEqual(both.translationSuggestionCount, 1, '两个单独安全的平移（R1+20 / R2-20）随迁位号互撞时只接受一个: ' + JSON.stringify(both.suggestions));
+  const acceptedMove = both.suggestions.find((s) => s.kind !== 'rotation' && s.primitiveId);
+  assert.ok(acceptedMove && ((acceptedMove.primitiveId === 'C_R1' && acceptedMove.dx === 20) || (acceptedMove.primitiveId === 'C_R2' && acceptedMove.dx === -20)), '接受项必须仍是合法候选: ' + JSON.stringify(both.suggestions));
+  // 反证：把另一颗的位号移远后，两颗平移候选都应重新被接受，说明冲突确实来自两个随迁位号盒
+  const isolated = routingOpt.optimizeLayout(buildPcb(d1, { minX: 800, minY: 800, maxX: 820, maxY: 810 }), { maxSuggestions: 12, maxDisplacementMil: 20 });
+  assert.strictEqual(isolated.translationSuggestionCount, 2, '位号盒不再互撞时两个平移候选都应被接受: ' + JSON.stringify(isolated.suggestions));
+  assert.ok(isolated.suggestions.some((s) => s.primitiveId === 'C_R1' && s.dx === 20) && isolated.suggestions.some((s) => s.primitiveId === 'C_R2' && s.dx === -20), 'R1+20 与 R2-20 应同时存在');
+  // 缺 BBox / 隐藏位号：不得崩溃且保持正常建议
+  const hidden = buildPcb(d1, d2);
+  hidden.designators[1].ValueVisible = false;
+  delete hidden.designators[1].BBox;
+  const hiddenAdvice = routingOpt.optimizeLayout(hidden, { maxSuggestions: 12, maxDisplacementMil: 20 });
+  assert.ok(hiddenAdvice.translationSuggestionCount >= 1, '缺 BBox / 隐藏位号不得中断平移建议');
 });
 
 test('第四轮 F3：--bom-quote-alt 布尔别名（含环境变量）不误报 invalid-enum-fallback', () => {
@@ -3761,7 +3836,25 @@ test('第四轮 F4：旋转建议共享 --layout-suggestions-max 预算，auto �
   const limited = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'advise', maxLayoutSuggestions: 1 });
   assert.ok(limited.layoutAdvice && limited.layoutAdvice.suggestionCount <= 1 && limited.layoutAdvice.rotationSuggestionCount <= 1, '--layout-suggestions-max=1 同样约束旋转与总建议数');
   const planSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'plan.js'), 'utf8');
-  assert.ok(planSrc.includes('translationPool') && planSrc.includes('Math.floor(maxMoves / 2)'), 'auto 选择必须为干扰平移保留名额');
+  assert.ok(planSrc.includes('interferencePool') && planSrc.includes('Math.floor(maxMoves / 2)'), 'auto/on 选择必须为干扰平移保留名额');
+  // 2027-01-02（第五轮 O4）：on 同样保留干扰平移名额；maxMoves=1 时宁取 1 个干扰平移也不让旋转占满
+  const autoMoves1 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'auto', maxLayoutMoves: 1, maxLayoutSuggestions: 12 });
+  assert.ok(autoMoves1.action && autoMoves1.action.params.moves.length === 1, 'auto maxMoves=1 应只选 1 个动作');
+  assert.strictEqual(autoMoves1.action.params.moves[0].designator, 'U1', 'auto maxMoves=1 必须优先保留干扰平移 U1: ' + JSON.stringify(autoMoves1.action.params.moves));
+  const onMoves1 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'on', maxLayoutMoves: 1, maxLayoutSuggestions: 12 });
+  assert.ok(onMoves1.action && onMoves1.action.params.moves.length === 1, 'on maxMoves=1 应只选 1 个动作');
+  assert.strictEqual(onMoves1.action.params.moves[0].designator, 'U1', 'on 也必须为干扰平移保留名额: ' + JSON.stringify(onMoves1.action.params.moves));
+  const onMoves2 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'on', maxLayoutMoves: 2, maxLayoutSuggestions: 12 });
+  assert.ok(onMoves2.action && onMoves2.action.params.moves.length === 2, 'on maxMoves=2 应选 2 个动作');
+  assert.ok(onMoves2.action.params.moves.some((m) => m.designator === 'R1' && m.rotation === 180)
+    && onMoves2.action.params.moves.some((m) => m.designator === 'U1'), 'on 应选择 1 旋转 + 1 干扰平移: ' + JSON.stringify(onMoves2.action.params.moves));
+  for (const cap of [1, 2, 5, 12]) {
+    const budget = routingOpt.optimizeLayout(pcb, { maxSuggestions: cap, maxDisplacementMil: 50 });
+    assert.ok(budget.suggestionCount <= cap, `suggestionCount(${budget.suggestionCount}) 不得超过 maxSuggestions=${cap}`);
+    assert.ok(budget.rotationSuggestionCount <= Math.min(8, cap), `旋转条数(${budget.rotationSuggestionCount}) 不得超过 min(8,${cap})`);
+  }
+  const pureRotation = routingOpt.optimizeLayout(buildRotationHpwlFixture(), { maxSuggestions: 1, maxDisplacementMil: 50 });
+  assert.strictEqual(pureRotation.rotationSuggestionCount, 1, '总预算=1 且无干扰平移时应正常保留旋转建议');
 });
 
 test('第四轮 F5：P11 轮廓解析守卫保持旧式绝对坐标语义并拒绝 M/m 与前导多组数字', () => {
@@ -3780,6 +3873,15 @@ test('第四轮 F5：P11 轮廓解析守卫保持旧式绝对坐标语义并拒�
   const lowerSource = planLib.parseOutlineSource([0, 0, 'l', 100, 0, 'arc', 90, 100, 100]);
   const upperSource = planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'ARC', 90, 100, 100]);
   assert.ok(lowerSource && upperSource && Math.abs(lowerSource.bounds.maxX - upperSource.bounds.maxX) < 0.01, 'parseOutlineSource 小写与大写边界一致');
+  // 2027-01-02（第五轮 O5）：旧实现 Z 是无副作用 token（不闭合/不重置当前点），Z 后接 ARC 必须与旧值一致
+  const zAfterArc = planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'Z', 'ARC', 90, 100, 100]);
+  assert.ok(zAfterArc && Math.abs(zAfterArc.bounds.maxX - 120.61377) < 0.1, 'Z 后接 ARC 起点不得被 Z 重置: ' + JSON.stringify(zAfterArc && zAfterArc.bounds));
+  const zAfterArc2 = planLib.parseOutlineSource([0, 0, 'ARC', 90, 100, 100, 'Z', 'ARC', 90, 0, 100]);
+  assert.ok(zAfterArc2 && Math.abs(zAfterArc2.bounds.maxY - 120.61377) < 0.1, 'Z 后接第二个 ARC 必须沿用当前点: ' + JSON.stringify(zAfterArc2 && zAfterArc2.bounds));
+  const zAfterArc3 = planLib.parseOutlineSource([0, 0, 'L', 100, 0, 'L', 100, 100, 'Z', 'ARC', -90, 0, 100]);
+  assert.ok(zAfterArc3 && Math.abs(zAfterArc3.bounds.minX) < 0.1 && Math.abs(zAfterArc3.bounds.width - 100) < 0.1, 'Z 后接负扫掠 ARC 不得被重置为左凸: ' + JSON.stringify(zAfterArc3 && zAfterArc3.bounds));
+  const zLowerAfterArc = planLib.parseOutlineSource([0, 0, 'l', 100, 0, 'z', 'arc', 90, 100, 100]);
+  assert.ok(zLowerAfterArc && Math.abs(zLowerAfterArc.bounds.maxX - 120.61377) < 0.1, '小写 z/arc 同样按旧式无副作用 Z 处理');
 });
 
 test('第四轮 F7：DRC 判定统一、位号属性缺失显式失败、位号恢复失败触发回滚', () => {
@@ -3794,7 +3896,7 @@ test('第四轮 F7：DRC 判定统一、位号属性缺失显式失败、位号�
   const liveBody = applySrc.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
   const helperStart = liveBody.indexOf('function __layoutDrcFailed(drc, maxViolations) {');
   const helperEnd = liveBody.indexOf('\n}\n', helperStart);
-  assert.ok(helperStart > 0 && helperEnd > helperStart, '必须存在统一的 __layoutDrcFailed 判定助手');
+  assert.ok(helperStart > 0 && helperEnd > helperStart && liveBody.slice(helperStart, helperEnd).includes('function __layoutDrcFailed(drc, maxViolations)'), '必须存在统一的 __layoutDrcFailed 判定助手（锚点非空且函数名匹配）');
   const drcFailedFn = new Function(
     'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
     + 'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
@@ -3831,28 +3933,64 @@ test('第四轮 F7：DRC 判定统一、位号属性缺失显式失败、位号�
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
   assert.strictEqual(okReadback.ok, true, '位号属性行齐全且已恢复时应回读通过: ' + okReadback.error);
   assert.ok(okReadback.compared.some((c) => c.param === 'designator.R1.restored' && c.ok === true), '应输出位号恢复核对项');
+  // 2027-01-02（第五轮 O7b）：基线位号行缺失只记 warning 不误杀；基线有而回读缺失必须显式失败
   const missingBaseline = readback(action, { readbackValid: true, warnings: [] },
     mkSnap([baseAttr], afterComp, cleanDrc),
     mkSnap([], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
-  assert.strictEqual(missingBaseline.ok, false, '基线位号属性缺失时旋转回读必须失败');
-  assert.ok(missingBaseline.mismatches.includes('designator-row-missing.R1'), '必须显式报告 designator-row-missing: ' + JSON.stringify(missingBaseline.mismatches));
-  assert.ok(missingBaseline.compared.some((c) => c.param === 'designator.R1.restored' && c.ok === false && c.missing === 'baseline'), 'compared 必须记录 ok:false 与缺失侧');
+  assert.strictEqual(missingBaseline.ok, true, '基线位号属性缺失（历史/无位号快照）不应误杀回读: ' + JSON.stringify(missingBaseline));
+  assert.ok((missingBaseline.warnings || []).includes('designator-baseline-missing.R1'), '基线缺失必须写入 warning: ' + JSON.stringify(missingBaseline.warnings));
+  assert.ok(missingBaseline.compared.some((c) => c.param === 'designator.R1.restored' && c.ok === true && c.missing === 'baseline' && c.skipped === true), 'compared 必须记录基线缺失跳过而不失败');
+  assert.ok(!missingBaseline.mismatches.some((m) => /designator/.test(m)), '基线缺失不得产生 designator 失败项');
   const missingAfter = readback(action, { readbackValid: true, warnings: [] },
     mkSnap([], afterComp, cleanDrc),
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
   assert.strictEqual(missingAfter.ok, false, '回读位号属性缺失时旋转回读必须失败');
-  assert.ok(missingAfter.mismatches.includes('designator-row-missing.R1'));
+  assert.ok(missingAfter.mismatches.includes('designator-missing.R1'), '必须显式报告 designator-missing.R1: ' + JSON.stringify(missingAfter.mismatches));
   assert.ok(missingAfter.compared.some((c) => c.param === 'designator.R1.restored' && c.ok === false && c.missing === 'after'));
   const rollbackMissingAttr = readback(action, { rolledBack: true, isolatedFailure: true, readbackValid: true, warnings: [] },
     mkSnap([], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc),
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
-  assert.strictEqual(rollbackMissingAttr.ok, false, '回滚路径位号属性缺失也不得静默通过');
-  assert.ok(rollbackMissingAttr.mismatches.some((m) => /rollback-designator-row-missing/.test(m)), '回滚缺失应显式列入 mismatches');
+  assert.strictEqual(rollbackMissingAttr.ok, false, '回滚路径基线有而回读位号缺失也不得静默通过');
+  assert.ok(rollbackMissingAttr.mismatches.some((m) => /rollback-designator-missing/.test(m)), '回滚缺失应显式列入 mismatches: ' + JSON.stringify(rollbackMissingAttr.mismatches));
   assert.ok(rollbackMissingAttr.compared.some((c) => c.param === 'rollback.componentPositions' && c.ok === false));
+  const rollbackBaselineMissing = readback(action, { rolledBack: true, isolatedFailure: true, readbackValid: true, warnings: [] },
+    mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc),
+    mkSnap([], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
+  assert.strictEqual(rollbackBaselineMissing.ok, true, '回滚路径基线位号缺失应只告警不误杀: ' + JSON.stringify(rollbackBaselineMissing));
+  assert.ok((rollbackBaselineMissing.warnings || []).includes('designator-baseline-missing.R1'), '回滚基线缺失必须写入 warning');
   const rollbackOk = readback(action, { rolledBack: true, isolatedFailure: true, readbackValid: true, warnings: [] },
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc),
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
   assert.strictEqual(rollbackOk.ok, true, '位号属性齐全且恢复基线时隔离回滚应通过');
+});
+
+test('第五轮 O1/O2/O4：E2E3 快照离线回放（12=3+9、auto R1/R4/C10+R13、HPWL 基线重建与健康）', () => {
+  const snapshotPath = path.join(E2E_ROOT, 'rotation-auto-e2e3-20270102', 'out', 'before-snapshot.json');
+  localArtifactAvailable(snapshotPath);
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+  const routingOpt = require('../scripts/routing-opt.js');
+  const planLib = require('../scripts/plan.js');
+  const runLib = require('../scripts/run.js');
+  assert.deepStrictEqual(runLib.inspectSnapshotHealth(snapshot), { ok: true, reasons: [] }, '真实 E2E3 快照健康检查必须通过');
+  const padsBefore = JSON.stringify(snapshot.pcb.pads);
+  const advice = routingOpt.optimizeLayout(snapshot.pcb, { maxSuggestions: 12, maxDisplacementMil: 200 });
+  assert.strictEqual(JSON.stringify(snapshot.pcb.pads), padsBefore, 'E2E3 回放不得修改快照 pads');
+  assert.strictEqual(advice.suggestionCount, 12);
+  assert.strictEqual(advice.rotationSuggestionCount, 3);
+  assert.strictEqual(advice.translationSuggestionCount, 9);
+  assert.strictEqual(advice.initialTotalHpwlMil, 16075);
+  assert.ok(Math.abs(advice.postRotationTotalHpwlMil - 15960.6) < 0.1, 'postRotationTotalHpwlMil 应≈15960.6: ' + advice.postRotationTotalHpwlMil);
+  assert.strictEqual(advice.totalHpwlMil, advice.postRotationTotalHpwlMil, '平移评分 totalHpwlMil 必须等于旋转后基线');
+  assert.ok(!advice.suggestions.some((s) => s.kind !== 'rotation' && s.hpwlImprovementMil < 0), 'E2E3 不得产出负收益平移');
+  // 手工重算说明：C11 平移同时作用于 VCC 上界与 GND；旋转只改变 VCC 下界，故其 hpwlImprovementMil 保持 159.3 属正确口径
+  const c11 = advice.suggestions.find((s) => s.designator === 'C11' && s.kind !== 'rotation');
+  assert.ok(c11 && Math.abs(c11.hpwlImprovementMil - 159.3) < 0.1, 'C11 旋转后口径应与手工重算一致（159.3）');
+  const auto = planLib.buildPcbLayoutOptimize({ pcb: snapshot.pcb, layoutOptimizeMode: 'auto', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200 });
+  const names = auto.action ? auto.action.params.moves.map((m) => m.designator) : [];
+  assert.deepStrictEqual(names.slice(0, 4), ['R1', 'R4', 'C10', 'R13'], 'auto 默认应选 R1/R4/C10(180°)+R13: ' + JSON.stringify(names));
+  assert.ok(auto.action.params.moves.slice(0, 3).every((m) => m.rotation === 180), '前 3 步应为 180° 旋转');
+  const on = planLib.buildPcbLayoutOptimize({ pcb: snapshot.pcb, layoutOptimizeMode: 'on', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200 });
+  assert.strictEqual(on.action && on.action.params.moves.length, 8, 'on 默认动作数应为 8');
 });
 
 Promise.all(pendingTests).then(() => {

@@ -1881,13 +1881,13 @@ function optimizeLayout(pcb, options) {
       }
       if (blocked) continue;
       if (overlapsOtherProtected(target, entry.id, 4)) continue;
-      const ownMigrating = (silkBoxesByComponent.get(entry.id) || [])
-        .concat(designatorBoxesByComponent.get(entry.id) || []);
-      if (ownMigrating.some((box) => {
-        const movedBox = translateBox(box, dx, dy);
-        return overlapsOtherProtected(movedBox, entry.id, 4)
-          || entries.some((other) => other.id !== entry.id && boxesOverlap(movedBox, other.body, 0));
-      })) continue;
+      const migratedOwnBoxes = (silkBoxesByComponent.get(entry.id) || [])
+        .concat(designatorBoxesByComponent.get(entry.id) || [])
+        .map((box) => translateBox(box, dx, dy));
+      if (migratedOwnBoxes.some((movedBox) => (
+        overlapsOtherProtected(movedBox, entry.id, 4)
+        || entries.some((other) => other.id !== entry.id && boxesOverlap(movedBox, other.body, 0))
+      ))) continue;
       const hpwlAfter = computeHpwlAfter(entry, dx, dy);
       const hpwlDelta = hpwlAfter - totalHpwl; // 负值=连线变短
       // 干扰收益：假设重布线后本体不再被异网走线穿越（保守按当前穿越数计为潜在收益）
@@ -1925,20 +1925,44 @@ function optimizeLayout(pcb, options) {
       confidence: hpwlImprovement >= 15 ? 'medium' : 'low'
     });
   }
-  // 选择一个不冲突的建议子集：多个器件可能都想去同一位置，逐个筛选并更新占用盒
+  // 选择一个不冲突的建议子集：多个器件可能都想去同一位置，逐个筛选并更新占用盒。
+  // 2027-01-02（第五轮 O2）：已接受平移的占用盒同时包含新 body、随迁内建丝印与随迁位号，
+  // 避免两个单独看来安全的平移同时接受后互相压住新位置的丝印/位号（body 按 minGap，丝印/位号按 4mil/0mil 规则）。
   suggestions.sort((a, b) => (b.interferenceBefore - a.interferenceBefore) || (b.hpwlImprovementMil - a.hpwlImprovementMil) || (a.movedMil - b.movedMil));
   const accepted = [];
-  const occupied = entries.map((e) => ({ id: e.id, box: e.body }));
+  const occupied = entries.map((e) => ({
+    id: e.id,
+    body: e.body,
+    silk: (silkBoxesByComponent.get(e.id) || []).slice(),
+    designator: (designatorBoxesByComponent.get(e.id) || []).slice()
+  }));
   for (const suggestion of suggestions) {
     if (accepted.length >= translationBudget) break;
     const entry = entryById.get(suggestion.primitiveId);
     if (!entry) continue;
     const target = translateBox(entry.body, suggestion.dx, suggestion.dy);
-    const conflict = occupied.some((other) => other.id !== entry.id && boxesOverlap(target, other.box, minGap));
+    const movedSilk = (silkBoxesByComponent.get(entry.id) || []).map((box) => translateBox(box, suggestion.dx, suggestion.dy));
+    const movedDesignators = (designatorBoxesByComponent.get(entry.id) || []).map((box) => translateBox(box, suggestion.dx, suggestion.dy));
+    const movedBoxes = movedSilk.concat(movedDesignators);
+    let conflict = false;
+    for (const other of occupied) {
+      if (other.id === entry.id) continue;
+      if (boxesOverlap(target, other.body, minGap)) { conflict = true; break; }
+      const otherBoxes = other.silk.concat(other.designator);
+      if (otherBoxes.some((box) => boxesOverlap(target, box, 4))) { conflict = true; break; }
+      if (movedBoxes.some((movedBox) => (
+        boxesOverlap(movedBox, other.body, 0)
+        || otherBoxes.some((box) => boxesOverlap(movedBox, box, 4))
+      ))) { conflict = true; break; }
+    }
     if (conflict) continue;
     accepted.push(suggestion);
     const slot = occupied.find((item) => item.id === entry.id);
-    if (slot) slot.box = target;
+    if (slot) {
+      slot.body = target;
+      slot.silk = movedSilk;
+      slot.designator = movedDesignators;
+    }
   }
   const combined = [...rotationLayout.suggestions, ...accepted];
   return {
