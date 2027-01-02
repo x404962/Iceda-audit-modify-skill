@@ -543,6 +543,117 @@ function corridorCandidates(sub) {
   return out;
 }
 
+// 2027-01-02：微短段倒角加宽候选。
+// autoRouting 在水平/垂直拐角处可能只留 <MICRO_SEGMENT_MIL 的 45° 倒角，两段 45° 弯挤在 1~2mil 内，视觉上就是“直角”；
+// 常规精简/走廊候选是整段重画，遇到焊盘/障碍约束时无候选。这里保持相邻两段所在的水平/垂直走廊不变，
+// 仅把微小 45° 倒角沿两轴各外扩 L（≥2×MICRO_SEGMENT_MIL），生成若干 45° 候选，由既有评分/障碍预检/DRC 门禁挑选。
+const CHAMFER_WIDEN_OFFSETS_MIL = [10, 8, 6, 4, 3];
+function chamferWidenCandidates(slicePts) {
+  const pts = Array.isArray(slicePts) ? slicePts : [];
+  const out = [];
+  if (pts.length < 4) return out;
+  const seen = new Set();
+  const pushCandidate = (candidatePts) => {
+    const cleaned = cleanPolyline(candidatePts);
+    const metrics = polylineMetrics(cleaned);
+    if (metrics.length < MIN_SEGMENT_MIL || !metrics.octilinear) return;
+    const key = cleaned.map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ points: cleaned, metrics, kind: 'micro-chamfer-widen' });
+  };
+  for (let k = 1; k < pts.length - 2; k += 1) {
+    const a = pts[k - 1];
+    const m1 = pts[k];
+    const m2 = pts[k + 1];
+    const b = pts[k + 2];
+    const microLen = Math.hypot(m2.x - m1.x, m2.y - m1.y);
+    if (microLen >= MICRO_SEGMENT_MIL) continue;
+    const ux = m1.x - a.x;
+    const uy = m1.y - a.y;
+    const vx = b.x - m2.x;
+    const vy = b.y - m2.y;
+    const lu = Math.hypot(ux, uy);
+    const lv = Math.hypot(vx, vy);
+    if (lu < MICRO_SEGMENT_MIL || lv < MICRO_SEGMENT_MIL) continue;
+    const uxN = ux / lu;
+    const uyN = uy / lu;
+    const vxN = vx / lv;
+    const vyN = vy / lv;
+    const cos = Math.max(-1, Math.min(1, uxN * vxN + uyN * vyN));
+    const turn = Math.acos(cos) * 180 / Math.PI;
+    if (turn < 70 || turn > 110) continue;
+    const uHoriz = Math.abs(uyN) < 1e-6;
+    const uVert = Math.abs(uxN) < 1e-6;
+    const vHoriz = Math.abs(vyN) < 1e-6;
+    const vVert = Math.abs(vxN) < 1e-6;
+    if (!((uHoriz && vVert) || (uVert && vHoriz))) continue;
+    const inter = uHoriz ? { x: m2.x, y: m1.y } : { x: m1.x, y: m2.y };
+    const tA = (inter.x - a.x) * uxN + (inter.y - a.y) * uyN;
+    const tB = (b.x - inter.x) * vxN + (b.y - inter.y) * vyN;
+    for (const offset of CHAMFER_WIDEN_OFFSETS_MIL) {
+      if (tA - offset < MICRO_SEGMENT_MIL || tB - offset < MICRO_SEGMENT_MIL) continue;
+      const q1 = { x: inter.x - uxN * offset, y: inter.y - uyN * offset };
+      const q2 = { x: inter.x + vxN * offset, y: inter.y + vyN * offset };
+      const next = pts.slice(0, k).concat([q1, q2], pts.slice(k + 2));
+      pushCandidate(next);
+    }
+  }
+  return out;
+}
+
+// 2027-01-02：检测“近似直角拐角”——两段 45° 弯之间由 <MICRO_SEGMENT_MIL 微短段过渡，
+// 按共享端点射线看相邻非微段夹角约 90°（视觉上是直角）。按走线级别统计，兼容分支/子链端点处微短段。
+function detectMicroChamferCorners(lines) {
+  const nodes = collectJunctionNodes(lines);
+  const microLines = [];
+  for (const line of lines || []) {
+    if (!line || !COPPER_LAYERS.has(Number(line.layer))) continue;
+    const len = Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
+    if (len > 1e-6 && len < MICRO_SEGMENT_MIL) microLines.push(line);
+  }
+  const samples = [];
+  for (const micro of microLines) {
+    const net = text(micro.net);
+    const layer = Number(micro.layer);
+    const n1 = nodes.get(`${net}|${layer}|${pointKey(micro.x1, micro.y1)}`);
+    const n2 = nodes.get(`${net}|${layer}|${pointKey(micro.x2, micro.y2)}`);
+    if (!n1 || !n2) continue;
+    const id = text(micro.id);
+    const rays1 = n1.rays.filter((r) => r.lineId !== id);
+    const rays2 = n2.rays.filter((r) => r.lineId !== id);
+    let best = null;
+    for (const a of rays1) {
+      for (const b of rays2) {
+        const ux = a.otherX - n1.x;
+        const uy = a.otherY - n1.y;
+        const vx = b.otherX - n2.x;
+        const vy = b.otherY - n2.y;
+        const lu = Math.hypot(ux, uy);
+        const lv = Math.hypot(vx, vy);
+        if (lu < 1e-6 || lv < 1e-6) continue;
+        const cos = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv)));
+        const angle = Math.acos(cos) * 180 / Math.PI;
+        if (angle >= 70 && angle <= 110 && (!best || Math.abs(angle - 90) < Math.abs(best.angle - 90))) {
+          best = { angle, lineA: a.lineId, lineB: b.lineId };
+        }
+      }
+    }
+    if (!best) continue;
+    samples.push({
+      net,
+      layer,
+      x: round((micro.x1 + micro.x2) / 2, 2),
+      y: round((micro.y1 + micro.y2) / 2, 2),
+      microLengthMil: round(Math.hypot(micro.x2 - micro.x1, micro.y2 - micro.y1), 2),
+      turnAngleDeg: round(best.angle, 1),
+      microLineId: id,
+      adjacentLineIds: [best.lineA, best.lineB]
+    });
+  }
+  return { count: samples.length, samples };
+}
+
 function buildObstacles(pcb, layer, excludedLineIds, net) {
   const excluded = excludedLineIds instanceof Set ? excludedLineIds : new Set();
   const ownNet = text(net);
@@ -588,6 +699,20 @@ function polylineCollisionFree(points, bounds, obstacles, options) {
   const clearance = o.clearanceMil === undefined ? DEFAULT_CLEARANCE_MIL : o.clearanceMil;
   const edgeMargin = o.edgeMarginMil === undefined ? DEFAULT_EDGE_MARGIN_MIL : o.edgeMarginMil;
   const net = text(o.net);
+  const reusedSegments = Array.isArray(o.reusedSegments) ? o.reusedSegments : [];
+  const pointOnReusedSeg = (px, py, old) => {
+    const dx = old.x2 - old.x1;
+    const dy = old.y2 - old.y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return Math.hypot(px - old.x1, py - old.y1) <= 0.75;
+    const cross = Math.abs((px - old.x1) * dy - (py - old.y1) * dx) / len;
+    if (cross > 0.75) return false;
+    const t = ((px - old.x1) * dx + (py - old.y1) * dy) / (len * len);
+    return t >= -0.75 / len && t <= 1 + 0.75 / len;
+  };
+  // 2027-01-02 修正：必须整段都落在“同一条”旧线段上才算既有走廊复用；
+  // 否则新加的 45° 倒角斜段两端分别落在两条旧线段上，会被误当复用段跳过障碍/DRC 预检（实测导致 Track→SMD Pad 间距违规回滚）。
+  const segmentReused = (x1, y1, x2, y2) => reusedSegments.some((old) => pointOnReusedSeg(x1, y1, old) && pointOnReusedSeg(x2, y2, old));
   const segments = [];
   for (let i = 0; i < points.length - 1; i += 1) {
     const a = points[i];
@@ -604,12 +729,16 @@ function polylineCollisionFree(points, bounds, obstacles, options) {
       maxY: bounds.maxY - halfW - edgeMargin
     };
     for (const seg of segments) {
+      if (reusedSegments.length && segmentReused(seg.x1, seg.y1, seg.x2, seg.y2)) continue;
       if (!pointNearBox(seg.x1, seg.y1, inner, 0) || !pointNearBox(seg.x2, seg.y2, inner, 0)) {
         return { ok: false, reason: 'board-edge', segment: seg };
       }
     }
   }
   for (const seg of segments) {
+    // 2027-01-02：微短段倒角加宽候选允许沿用原走线已有的线段（只是截短，不改变走廊），
+    // 避免把“原线本就略小于规划预留 clearance、但官方 DRC 为 0”的既有走廊误判为碰撞；新增斜段仍需完整预检。
+    if (reusedSegments.length && segmentReused(seg.x1, seg.y1, seg.x2, seg.y2)) continue;
     const segEndpoints = [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
     for (const pad of obstacles.pads) {
       // 同网焊盘/过孔已在 buildObstacles 中豁免；这里保留的均为异网障碍，
@@ -860,6 +989,7 @@ function analyzeRouting(pcb, options) {
   }
   // 走线与异网器件本体的干扰：线段穿过器件焊盘包围盒（同网焊盘除外）
   const interference = analyzeTraceComponentInterference(pcb, graph);
+  const chamferCorners = detectMicroChamferCorners(graph.lines);
   const candidateEstimate = planRoutingBeautify(pcb, Object.assign({}, o, {
     mode: 'advise',
     maxRewrites: Number.isFinite(o.maxRewrites) ? o.maxRewrites : 40
@@ -878,6 +1008,8 @@ function analyzeRouting(pcb, options) {
     unnecessaryBendCount,
     nonOctilinearSegmentCount,
     microSegmentCount,
+    pseudoRightAngleCornerCount: chamferCorners.count,
+    pseudoRightAngleSamples: chamferCorners.samples.slice(0, 12),
     subchainCount: subchainRows.length,
     subchains: subchainRows.slice(0, 200),
     detourSamples,
@@ -1030,7 +1162,8 @@ function planRoutingBeautify(pcb, options) {
           if (Math.hypot(endPoints.end.x - endPoints.start.x, endPoints.end.y - endPoints.start.y) < MIN_SEGMENT_MIL) continue;
           const pseudoSub = { points: slicePts };
           const rawCandidates = octilinearCandidates(endPoints.start, endPoints.end)
-            .concat(corridorCandidates(pseudoSub));
+            .concat(corridorCandidates(pseudoSub))
+            .concat(chamferWidenCandidates(slicePts));
           if (!rawCandidates.length) continue;
           const oldScore = oldMetrics.length + BEND_PENALTY_MIL * oldMetrics.bends;
           const sliceLineIds = segIds.slice(i, j);
@@ -1077,7 +1210,10 @@ function planRoutingBeautify(pcb, options) {
               width: sub.width,
               clearanceMil,
               edgeMarginMil,
-              net: sub.net
+              net: sub.net,
+              reusedSegments: cand.kind === 'micro-chamfer-widen'
+                ? slicePts.slice(0, -1).map((p, k) => ({ x1: p.x, y1: p.y, x2: slicePts[k + 1].x, y2: slicePts[k + 1].y }))
+                : undefined
             });
             if (!collision.ok) continue;
             if (!sliceBest || score < sliceBestScore

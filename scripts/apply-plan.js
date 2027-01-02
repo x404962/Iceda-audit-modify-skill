@@ -3358,8 +3358,9 @@ function __isGroundNetName(net) {
 }
 
 function __acuteStatsFromLineRows(rows) {
-  const stats = { acuteCount: 0, obliqueCount: 0, bendCount: 0, samples: [] };
+  const stats = { acuteCount: 0, obliqueCount: 0, bendCount: 0, microSegmentCount: 0, pseudoRightAngleCount: 0, samples: [] };
   const map = new Map();
+  const lineRows = [];
   for (const row of rows || []) {
     const layer = __finite(row && row.layer);
     const net = __text(row && row.net);
@@ -3368,10 +3369,12 @@ function __acuteStatsFromLineRows(rows) {
     const x2 = __finite(row && row.endX);
     const y2 = __finite(row && row.endY);
     if (layer === null || x1 === null || y1 === null || x2 === null || y2 === null) continue;
+    const lineIndex = lineRows.length;
+    lineRows.push({ layer: layer, net: net, x1: x1, y1: y1, x2: x2, y2: y2 });
     const add = (x, y, ox, oy) => {
       const key = layer + '|' + net + '|' + x.toFixed(3) + '|' + y.toFixed(3);
       if (!map.has(key)) map.set(key, []);
-      map.get(key).push({ x: x, y: y, ox: ox, oy: oy, layer: layer, net: net });
+      map.get(key).push({ x: x, y: y, ox: ox, oy: oy, layer: layer, net: net, lineIndex: lineIndex });
     };
     add(x1, y1, x2, y2);
     add(x2, y2, x1, y1);
@@ -3412,11 +3415,42 @@ function __acuteStatsFromLineRows(rows) {
       }
     }
   }
+  // 2027-01-02：统计微短段(<2mil)与近似直角拐角（两段 45° 弯间由微短段倒角过渡，视觉呈直角）。
+  const rayAt = (layer, net, x, y, excludeLineIndex) => {
+    const key = layer + '|' + net + '|' + x.toFixed(3) + '|' + y.toFixed(3);
+    const list = map.get(key) || [];
+    return list.filter((item) => item.lineIndex !== excludeLineIndex);
+  };
+  for (let idx = 0; idx < lineRows.length; idx += 1) {
+    const line = lineRows[idx];
+    const len = Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
+    if (len <= 1e-6 || len >= 2) continue;
+    stats.microSegmentCount += 1;
+    const rays1 = rayAt(line.layer, line.net, line.x1, line.y1, idx);
+    const rays2 = rayAt(line.layer, line.net, line.x2, line.y2, idx);
+    let isPseudoRight = false;
+    for (const a of rays1) {
+      for (const b of rays2) {
+        const ux = a.ox - a.x;
+        const uy = a.oy - a.y;
+        const vx = b.ox - b.x;
+        const vy = b.oy - b.y;
+        const lu = Math.hypot(ux, uy);
+        const lv = Math.hypot(vx, vy);
+        if (lu < 1e-6 || lv < 1e-6) continue;
+        const cosine = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv)));
+        const angle = Math.acos(cosine) * 180 / Math.PI;
+        if (angle >= 70 && angle <= 110) { isPseudoRight = true; break; }
+      }
+      if (isPseudoRight) break;
+    }
+    if (isPseudoRight) stats.pseudoRightAngleCount += 1;
+  }
   return stats;
 }
 
 async function __captureCopperBaseline() {
-  const out = { ok: false, lines: [], vias: [], gndViaCount: 0, baselineAcuteCount: null, baselineObliqueCount: null, error: null };
+  const out = { ok: false, lines: [], vias: [], gndViaCount: 0, baselineAcuteCount: null, baselineObliqueCount: null, baselineMicroSegmentCount: null, baselinePseudoRightAngleCount: null, error: null };
   try {
     const lineObjects = await __getAll(() => eda.pcb_PrimitiveLine.getAll(), 3);
     const lineStates = (Array.isArray(lineObjects) ? lineObjects : []).map((item) => __state(item));
@@ -3459,6 +3493,8 @@ async function __captureCopperBaseline() {
     const acute = __acuteStatsFromLineRows(out.lines);
     out.baselineAcuteCount = acute.acuteCount;
     out.baselineObliqueCount = acute.obliqueCount;
+    out.baselineMicroSegmentCount = acute.microSegmentCount;
+    out.baselinePseudoRightAngleCount = acute.pseudoRightAngleCount;
     out.ok = out.lines.length > 0 || out.vias.length > 0;
   } catch (error) {
     out.error = __errorText(error);
@@ -3593,6 +3629,10 @@ async function __enforceRerouteQualityGate(copperBaseline, acuteAllowanceValue) 
   const allowanceParsed = __finite(acuteAllowanceValue);
   const acuteAllowance = allowanceParsed === null ? 0 : Math.max(0, Math.min(20, Math.floor(allowanceParsed)));
   const allowedAcuteCount = baselineAcuteCount + acuteAllowance;
+  const baselineMicro = __finite(copperBaseline && copperBaseline.baselineMicroSegmentCount);
+  const baselinePseudo = __finite(copperBaseline && copperBaseline.baselinePseudoRightAngleCount);
+  const microSegmentCount = acute.microSegmentCount || 0;
+  const pseudoRightAngleCount = acute.pseudoRightAngleCount || 0;
   return {
     gndViaRestore: gndViaRestore,
     guard: {
@@ -3604,7 +3644,13 @@ async function __enforceRerouteQualityGate(copperBaseline, acuteAllowanceValue) 
       obliqueCount: acute.obliqueCount,
       bendCount: acute.bendCount,
       samples: acute.samples,
-      readError: acute.error
+      readError: acute.error,
+      baselineMicroSegmentCount: baselineMicro === null ? null : baselineMicro,
+      microSegmentCount: microSegmentCount,
+      baselinePseudoRightAngleCount: baselinePseudo === null ? null : baselinePseudo,
+      pseudoRightAngleCount: pseudoRightAngleCount,
+      cornerArtifactIncreased: (baselineMicro !== null && microSegmentCount > baselineMicro)
+        || (baselinePseudo !== null && pseudoRightAngleCount > baselinePseudo)
     }
   };
 }

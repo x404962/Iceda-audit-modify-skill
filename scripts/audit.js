@@ -2741,12 +2741,14 @@ function auditSnapshot(snapshot, options) {
         totalLength: common.round(totalTraceLength, 1),
         layerLengths: Object.fromEntries([...traceLengthByLayer.entries()].map(([k, v]) => [k, common.round(v, 1)]))
       }),
-      evidence('pcb.lines.geometry', `按锚点（焊盘/过孔/分支/端点）拆分 ${routingAnalysis.subchainCount} 条子链：几何弯折 ${routingAnalysis.bendCounts.bends} 个（45°折角 ${routingAnalysis.bendCounts.diagonal45}/直角 ${routingAnalysis.bendCounts.right}/锐角 ${routingAnalysis.bendCounts.acute}/非典型斜角 ${routingAnalysis.bendCounts.oblique}）；相对锚点最短 45°/90° 路径多出的不必要弯折 ${routingAnalysis.unnecessaryBendCount} 个、非 45°/90° 线段 ${routingAnalysis.nonOctilinearSegmentCount} 段、微短段(<2mil) ${routingAnalysis.microSegmentCount} 段；走线总长相对“同端点八方向下界之和”的绕行比 ${routingAnalysis.lowerBound.octilinearDetourRatio}。`, {
+      evidence('pcb.lines.geometry', `按锚点（焊盘/过孔/分支/端点）拆分 ${routingAnalysis.subchainCount} 条子链：几何弯折 ${routingAnalysis.bendCounts.bends} 个（45°折角 ${routingAnalysis.bendCounts.diagonal45}/直角 ${routingAnalysis.bendCounts.right}/锐角 ${routingAnalysis.bendCounts.acute}/非典型斜角 ${routingAnalysis.bendCounts.oblique}）；相对锚点最短 45°/90° 路径多出的不必要弯折 ${routingAnalysis.unnecessaryBendCount} 个、非 45°/90° 线段 ${routingAnalysis.nonOctilinearSegmentCount} 段、微短段(<2mil) ${routingAnalysis.microSegmentCount} 段；近似直角拐角（水平/垂直两段 45° 弯之间由 <2mil 微短段倒角过渡，视觉上呈直角，如 autoRouting 留下的 1~1.5mil 倒角）${routingAnalysis.pseudoRightAngleCornerCount || 0} 处；走线总长相对“同端点八方向下界之和”的绕行比 ${routingAnalysis.lowerBound.octilinearDetourRatio}。`, {
         subchainCount: routingAnalysis.subchainCount,
         bendCounts: routingAnalysis.bendCounts,
         unnecessaryBendCount: routingAnalysis.unnecessaryBendCount,
         nonOctilinearSegmentCount: routingAnalysis.nonOctilinearSegmentCount,
         microSegmentCount: routingAnalysis.microSegmentCount,
+        pseudoRightAngleCornerCount: routingAnalysis.pseudoRightAngleCornerCount || 0,
+        pseudoRightAngleSamples: routingAnalysis.pseudoRightAngleSamples || [],
         lowerBound: routingAnalysis.lowerBound,
         detourSamples: routingAnalysis.detourSamples
       }),
@@ -2761,7 +2763,7 @@ function auditSnapshot(snapshot, options) {
       ? '当前 PCB 无铜层走线，本项不适用。'
       : routingStatus === 'pass'
         ? '未发现可安全精简的多余弯折/绕行，也未发现异网走线穿越器件本体；走线保持 45°/90° 与较短路径。'
-        : `发现 ${routingAnalysis.unnecessaryBendCount} 个障碍约束绕行/不必要弯折、${routingAnalysis.microSegmentCount} 个微短段、${routingAnalysis.nonOctilinearSegmentCount} 段非 45°/90° 线段；其中 ${routingIssueCount} 处可在官方 DRC 增量门禁（动作前实时 DRC 为基线、基线为 0 时等价 DRC=0）下安全处理（常规精简净长度变化 ${routingBeautify.totalGainMil} mil；锐角修复 ${routingBeautify.acuteRepairCount || 0} 处，长度增量上限 40mil/处）；另有同侧铜层异网走线穿越 ${routingInterference.affectedComponentCount} 个器件本体（${routingInterference.crossingLineCount} 段），可参考 --pcb-layout-optimize 的路由感知布局建议（默认 advise）。默认 --pcb-routing-optimize advise 仅输出候选与建议（不删改走线）；显式 --pcb-routing-optimize auto 才生成 pcb.beautify_routing 动作（删旧段+建 45°/90° 新段、重建铺铜、DRC 增量门禁+失败回滚）；禁用用 off。`,
+        : `发现 ${routingAnalysis.unnecessaryBendCount} 个障碍约束绕行/不必要弯折、${routingAnalysis.microSegmentCount} 个微短段、${routingAnalysis.nonOctilinearSegmentCount} 段非 45°/90° 线段、${routingAnalysis.pseudoRightAngleCornerCount || 0} 处近似直角拐角（<2mil 45° 微短段倒角）；其中 ${routingIssueCount} 处可在官方 DRC 增量门禁（动作前实时 DRC 为基线、基线为 0 时等价 DRC=0）下安全处理（含微短段倒角加宽候选，常规精简净长度变化 ${routingBeautify.totalGainMil} mil；锐角修复 ${routingBeautify.acuteRepairCount || 0} 处，长度增量上限 40mil/处）；另有同侧铜层异网走线穿越 ${routingInterference.affectedComponentCount} 个器件本体（${routingInterference.crossingLineCount} 段），可参考 --pcb-layout-optimize 的路由感知布局建议（默认 advise）。默认 --pcb-routing-optimize advise 仅输出候选与建议（不删改走线）；显式 --pcb-routing-optimize auto 才生成 pcb.beautify_routing 动作（删旧段+建 45°/90° 新段、重建铺铜、DRC 增量门禁+失败回滚）；禁用用 off。`,
     metrics: {
       lineCount: routingAnalysis.lineCount,
       copperLineCount: routingAnalysis.lineCount,
@@ -2771,6 +2773,7 @@ function auditSnapshot(snapshot, options) {
       unnecessaryBendCount: routingAnalysis.unnecessaryBendCount,
       nonOctilinearSegmentCount: routingAnalysis.nonOctilinearSegmentCount,
       microSegmentCount: routingAnalysis.microSegmentCount,
+      pseudoRightAngleCornerCount: routingAnalysis.pseudoRightAngleCornerCount || 0,
       octilinearDetourRatio: routingAnalysis.lowerBound.octilinearDetourRatio,
       beautifyCandidateCount: routingBeautify.candidateCount,
       beautifyGainMil: routingBeautify.totalGainMil,

@@ -2476,6 +2476,48 @@ test('布线整洁度：微倒角绕行链被识别并可重写为更短、更�
   assert.ok(/--pcb-routing-optimize auto/.test(routedContinue.command), '真实顺延续做命令必须保留显式 routing auto 授权');
 });
 
+test('布线整洁度：<2mil 微短段倒角形成的“近似直角”可被识别并加宽为安全 45° 倒角候选', () => {
+  const routingOpt = require('../scripts/routing-opt.js');
+  // 水平段 → 0.707mil 的 45° 微倒角 → 垂直段，视觉上是直角；对角走廊被异网焊盘阻挡，只能局部加宽倒角。
+  const pcb = {
+    boardBounds: { minX: -50, minY: -50, maxX: 200, maxY: 150 },
+    components: [],
+    vias: [],
+    pads: [
+      { PrimitiveId: 'pad-a', Net: 'SIG', Layer: 1, X: 0, Y: 100, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-b', Net: 'SIG', Layer: 1, X: 100, Y: 0, Pad: ['RECT', 20, 20], Rotation: 0 },
+      { PrimitiveId: 'pad-block', Net: 'VCC', Layer: 1, X: 50, Y: 50, Pad: ['RECT', 30, 30], Rotation: 0 }
+    ],
+    lines: [
+      { PrimitiveId: 'l1', Net: 'SIG', Layer: 1, StartX: 0, StartY: 100, EndX: 99.5, EndY: 100, LineWidth: 10 },
+      { PrimitiveId: 'l2', Net: 'SIG', Layer: 1, StartX: 99.5, StartY: 100, EndX: 100, EndY: 99.5, LineWidth: 10 },
+      { PrimitiveId: 'l3', Net: 'SIG', Layer: 1, StartX: 100, StartY: 99.5, EndX: 100, EndY: 0, LineWidth: 10 }
+    ]
+  };
+  const analysis = routingOpt.analyzeRouting(pcb, { maxRewrites: 12 });
+  assert.strictEqual(analysis.microSegmentCount, 1, '应识别 1 条 <2mil 微短段');
+  assert.strictEqual(analysis.pseudoRightAngleCornerCount, 1, '应识别近似直角拐角: ' + JSON.stringify(analysis.pseudoRightAngleSamples));
+  const sample = analysis.pseudoRightAngleSamples[0];
+  assert.ok(sample && sample.net === 'SIG' && Math.abs(sample.turnAngleDeg - 90) <= 1 && sample.microLengthMil < 2, '近似直角样本应含网络/夹角/微短段长度: ' + JSON.stringify(sample));
+  const plan = routingOpt.planRoutingBeautify(pcb, { mode: 'auto', maxRewrites: 12 });
+  assert.ok(plan.candidates.length >= 1, '应生成微短段倒角加宽候选: ' + JSON.stringify(plan.skippedReasons));
+  const cand = plan.candidates[0];
+  assert.ok(cand.reasons.includes('removed-micro-segment') && cand.reasons.includes('shorter'), '候选应消除微短段且净长度不增加: ' + JSON.stringify(cand.reasons));
+  assert.strictEqual(cand.toPolyline.length, 4, '新折线应为水平+45°倒角+垂直（4 点）: ' + JSON.stringify(cand.toPolyline));
+  assert.ok(cand.toPolyline.every((p) => p.x >= 0 && p.x <= 100 && p.y >= 0 && p.y <= 100), '加宽倒角应留在原走廊内');
+  const segLens = cand.createLines.map((seg) => Math.hypot(seg.endX - seg.startX, seg.endY - seg.startY));
+  assert.ok(segLens.every((len) => len >= 2), '新折线不得产生 <2mil 微短段: ' + JSON.stringify(segLens));
+  assert.ok(cand.createLines.every((seg) => routingOpt.isOctilinearSegment(seg.startX, seg.startY, seg.endX, seg.endY, 0.05)), '新线段必须全部 45°/90°');
+  const diag = cand.createLines.find((seg) => Math.abs(Math.abs(seg.endX - seg.startX) - Math.abs(seg.endY - seg.startY)) < 0.05 && Math.abs(seg.endX - seg.startX) > 0.05);
+  assert.ok(diag && Math.hypot(diag.endX - diag.startX, diag.endY - diag.startY) >= 4, '应有明显加宽的 45° 倒角段而不是 1~2mil 微倒角');
+  const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
+  const auditSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'audit.js'), 'utf8');
+  const applySrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'apply-plan.js'), 'utf8');
+  assert.ok(routingSrc.includes('chamferWidenCandidates') && routingSrc.includes('detectMicroChamferCorners'), 'routing-opt.js 必须具备微短段倒角加宽候选与近似直角检测');
+  assert.ok(auditSrc.includes('pseudoRightAngleCornerCount') && auditSrc.includes('近似直角拐角'), 'audit.js 必须在 pcb_routing_clean 中如实输出近似直角拐角证据');
+  assert.ok(applySrc.includes('pseudoRightAngleCount') && applySrc.includes('baselinePseudoRightAngleCount') && applySrc.includes('cornerArtifactIncreased'), 'apply-plan.js 质量门禁必须记录微短段/近似直角相对基线变化');
+});
+
 test('布线精简：pcb.beautify_routing 合法动作通过 validatePlan，非法 45°/变长/改锚点/锁定线被拒绝', () => {
   const routingOpt = require('../scripts/routing-opt.js');
   const planLib = require('../scripts/plan.js');
