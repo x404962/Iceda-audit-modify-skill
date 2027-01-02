@@ -3246,11 +3246,27 @@ async function __rollbackSafeSchMove(descriptor) {
 }
 
 // 统一 DRC 失败判定：state=failed 或违规数超过动作允许上限（布局/移动/丝印降级同一口径）。
-function __layoutDrcFailed(drc, maxViolations) {
+function __drcGateFailed(drc, maxViolations) {
   if (!drc) return false;
   if (__text(drc.state) === 'failed') return true;
   const total = __finite(drc.totalCount);
   return total !== null && total > (__finite(maxViolations) || 0);
+}
+
+// 2027-01-02（第五轮 O7c）：旋转后位号朝向恢复结果校验统一入口；
+// 任一 failed 计数、errors 或未成功项都必须抛错进入 apply_layout_plan 的 catch 回滚（不得仅告警后置 readbackValid=true）。
+function __assertDesignatorRestoreClean(designatorNormalize) {
+  const failedItems = Array.isArray(designatorNormalize && designatorNormalize.items)
+    ? designatorNormalize.items.filter((item) => item && item.ok === false)
+    : [];
+  const failureDetail = [
+    ...(designatorNormalize && Array.isArray(designatorNormalize.errors) ? designatorNormalize.errors : []),
+    ...failedItems.map((item) => (__text(item.designator) || __text(item.componentId)) + ':' + (__text(item.reason) || 'failed'))
+  ].filter(Boolean).join('；');
+  if ((designatorNormalize && (designatorNormalize.failed || 0)) > 0 || failureDetail) {
+    throw new Error('旋转后位号朝向恢复失败' + ((designatorNormalize && (designatorNormalize.failed || 0)) > 0 ? ' ' + designatorNormalize.failed + ' 个' : '') + ': ' + (failureDetail || 'unknown'));
+  }
+  return designatorNormalize;
 }
 
 // 2026-12-30：提取官方 DRC 违规摘要（checkDetailed({includeGroups:true}) 的 violations）。
@@ -4292,7 +4308,7 @@ async function __executeAction(action, precheck) {
         }
         // 4. DRC 验证（局部重布后 DRC 不干净时自动回退整板清线重布再验一次）
         let drc = await eda.pcb_Drc.checkDetailed();
-        if (drc && __layoutDrcFailed(drc, 0) && rerouteScope === 'local') {
+        if (drc && __drcGateFailed(drc, 0) && rerouteScope === 'local') {
           rerouteScope = 'local-fallback-full';
           if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
           const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
@@ -4312,7 +4328,7 @@ async function __executeAction(action, precheck) {
           }
           drc = await eda.pcb_Drc.checkDetailed();
         }
-        if (drc && __layoutDrcFailed(drc, 0)) {
+        if (drc && __drcGateFailed(drc, 0)) {
           throw new Error('移动器件后 DRC 违规 ' + (__finite(drc.totalCount) || 0) + ' 个，回滚: ' + p.primitiveId);
         }
         result.mutated = true;
@@ -4440,7 +4456,7 @@ async function __executeAction(action, precheck) {
             throw new Error('降级 move_component 后重建铺铜失败: ' + pourRebuild.errors.join('；'));
           }
           let drc = await eda.pcb_Drc.checkDetailed();
-          if (drc && __layoutDrcFailed(drc, 0) && rerouteScope === 'local') {
+          if (drc && __drcGateFailed(drc, 0) && rerouteScope === 'local') {
             rerouteScope = 'local-fallback-full';
             if (localReroute) { localReroute.ok = false; localReroute.fallbackReason = 'drc-not-clean'; localReroute.stageDrc = { state: __text(drc.state), totalCount: __finite(drc.totalCount) }; }
             const fallback = await __fallbackFullReroute(copperBaseline, p.acuteAllowance, 3000);
@@ -4460,7 +4476,7 @@ async function __executeAction(action, precheck) {
             }
             drc = await eda.pcb_Drc.checkDetailed();
           }
-          if (drc && __layoutDrcFailed(drc, 0)) {
+          if (drc && __drcGateFailed(drc, 0)) {
             throw new Error('降级 move_component 后 DRC 违规 ' + (__finite(drc.totalCount) || 0) + ' 个，回滚: ' + compId);
           }
           result.mutated = true;
@@ -5502,7 +5518,7 @@ async function __executeAction(action, precheck) {
         }
         drc = await eda.pcb_Drc.checkDetailed();
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
-        if (p.drcGate !== false && __layoutDrcFailed(drc, p.maxDrcViolations)) {
+        if (p.drcGate !== false && __drcGateFailed(drc, p.maxDrcViolations)) {
           throw new Error('全局重布局后 DRC 违规 ' + drcTotal + ' 个（state=' + __text(drc && drc.state) + '），执行回滚');
         }
       } catch (gateError) {
@@ -5649,16 +5665,7 @@ async function __executeAction(action, precheck) {
         await __sleep(1000);
         if (designatorBaseline.size) {
           designatorNormalize = await __restoreRotatedDesignators(designatorBaseline);
-          const failedItems = Array.isArray(designatorNormalize.items)
-            ? designatorNormalize.items.filter((item) => item && item.ok === false)
-            : [];
-          const failureDetail = [
-            ...(Array.isArray(designatorNormalize.errors) ? designatorNormalize.errors : []),
-            ...failedItems.map((item) => (__text(item.designator) || __text(item.componentId)) + ':' + (__text(item.reason) || 'failed'))
-          ].filter(Boolean).join('；');
-          if ((designatorNormalize.failed || 0) > 0 || failureDetail) {
-            throw new Error('旋转后位号朝向恢复失败' + ((designatorNormalize.failed || 0) > 0 ? ' ' + designatorNormalize.failed + ' 个' : '') + ': ' + (failureDetail || 'unknown'));
-          }
+          __assertDesignatorRestoreClean(designatorNormalize);
         }
         if (p.reroute !== false) {
           // 2027-01-01 方案一：clearRouting('all') 会删除 GND 缝合/散热过孔，若等重布后再补回，
@@ -5700,7 +5707,7 @@ async function __executeAction(action, precheck) {
         }
         drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         const localDrcFailed = p.drcGate !== false && rerouteScope === 'local'
-          && __layoutDrcFailed(drc, p.maxDrcViolations);
+          && __drcGateFailed(drc, p.maxDrcViolations);
         if (localDrcFailed) {
           // 2027-01-02：局部重布后 DRC 不干净 → 自动回退整板清线重布再验一次。
           rerouteScope = 'local-fallback-full';
@@ -5723,7 +5730,7 @@ async function __executeAction(action, precheck) {
           drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
         }
         const drcTotal = drc && __finite(drc.totalCount) !== null ? __finite(drc.totalCount) : 0;
-        if (p.drcGate !== false && __layoutDrcFailed(drc, p.maxDrcViolations)) {
+        if (p.drcGate !== false && __drcGateFailed(drc, p.maxDrcViolations)) {
           const gateBrief = __drcViolationBrief(drc);
           const detail = gateBrief.slice(0, 4)
             .map((v) => (v.rule || 'DRC') + ' ' + (v.a || '') + '->' + (v.b || '') + (v.min !== null && v.need !== null ? ' min=' + v.min + '/need=' + v.need : ''))

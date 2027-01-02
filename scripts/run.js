@@ -2588,6 +2588,11 @@ const FLAG_ENUM_ACCEPTED = {
   'pcb-layout-optimize': ['advise', 'advice', 'dry-run', 'auto', 'apply', 'on', 'true', '1', 'yes', 'off', 'false', '0', 'no']
 };
 
+// 2027-01-02（第五轮 O3）：bom-quote-alt 布尔别名解析与 collectFlagAdjustments 接受表保持同一语义。
+function bomQuoteAlternativesEnabled(flags) {
+  return !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on');
+}
+
 function collectFlagAdjustments(state, flags) {
   const adjustments = [];
   const sources = flags || {};
@@ -2984,7 +2989,7 @@ async function prepareStage(state, parsed) {
   state.bomQuoteConcurrency = Number.isFinite(bomQuoteConcParsed) && bomQuoteConcParsed >= 1
     ? Math.min(8, bomQuoteConcParsed)
     : 3;
-  state.bomQuoteAlternatives = !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on');
+  state.bomQuoteAlternatives = bomQuoteAlternativesEnabled(flags);
   // 2027-01-02：显式传入但被保守归一/钳制的参数记录为证据，避免调用方误以为原始值已生效。
   state.flagAdjustments = collectFlagAdjustments(state, flags);
   // 全自动闭环：始终加载本目录、显式历史目录与自动发现的历史运行目录中的可信旧框创建记录，
@@ -3844,5 +3849,6 @@ module.exports = {
   runPipeline,
   publicSummary,
   collectFlagAdjustments,
+  bomQuoteAlternativesEnabled,
   inspectSnapshotHealth
 };

@@ -3804,20 +3804,36 @@ test('第四轮 F3：--bom-quote-alt 布尔别名（含环境变量）不误报 
     layoutOptimizeMode: 'advise', maxLayoutSuggestions: 12, maxLayoutMoves: 8, maxLayoutDisplacementMil: 200,
     routingAcuteAllowance: 0
   };
-  const offAliases = ['off', 'false', '0', 'no', 'OFF', 'False'];
+  const offAliases = ['off', 'false', '0', 'no', 'OFF', 'False', 'No'];
   for (const alias of offAliases) {
     const adjustments = runLib.collectFlagAdjustments(Object.assign({}, state, { bomQuoteAlternatives: false }), { 'bom-quote-alt': alias });
     assert.strictEqual(adjustments.length, 0, 'off 别名 --bom-quote-alt ' + alias + ' 不得产生调整告警: ' + JSON.stringify(adjustments));
   }
-  const onAliases = ['on', 'true', '1', 'yes', 'ON'];
+  const onAliases = ['on', 'true', '1', 'yes', 'ON', 'True', 'Yes'];
   for (const alias of onAliases) {
     const adjustments = runLib.collectFlagAdjustments(Object.assign({}, state, { bomQuoteAlternatives: true }), { 'bom-quote-alt': alias });
     assert.strictEqual(adjustments.length, 0, 'on 别名 --bom-quote-alt ' + alias + ' 不得产生调整告警: ' + JSON.stringify(adjustments));
   }
   const runSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'run.js'), 'utf8');
-  assert.ok(runSrc.includes("state.bomQuoteAlternatives = !/^(off|false|0|no)$/i.test(flagString(flags, 'bom-quote-alt') || process.env.JLC_BOM_QUOTE_ALT || 'on')"), 'flag/env 布尔解析必须与别名清单一致（false/0/no 实际关闭替代料）');
+  assert.ok(runSrc.includes('state.bomQuoteAlternatives = bomQuoteAlternativesEnabled(flags);'), 'bomQuoteAlternatives 必须复用统一布尔解析助手');
+  for (const off of ['off', 'OFF', 'false', 'False', '0', 'no', 'No']) {
+    assert.strictEqual(runLib.bomQuoteAlternativesEnabled({ 'bom-quote-alt': off }), false, 'flag ' + off + ' 必须使 bomQuoteAlternatives=false');
+  }
+  for (const on of ['on', 'ON', 'true', 'True', '1', 'yes', 'Yes']) {
+    assert.strictEqual(runLib.bomQuoteAlternativesEnabled({ 'bom-quote-alt': on }), true, 'flag ' + on + ' 必须使 bomQuoteAlternatives=true');
+  }
+  assert.strictEqual(runLib.bomQuoteAlternativesEnabled({}), true, '未传参默认开启替代料');
+  const envBefore = process.env.JLC_BOM_QUOTE_ALT;
+  process.env.JLC_BOM_QUOTE_ALT = 'false';
+  assert.strictEqual(runLib.bomQuoteAlternativesEnabled({}), false, 'env JLC_BOM_QUOTE_ALT=false 必须使 bomQuoteAlternatives=false');
+  process.env.JLC_BOM_QUOTE_ALT = 'No';
+  assert.strictEqual(runLib.bomQuoteAlternativesEnabled({}), false, 'env No 必须使 bomQuoteAlternatives=false');
+  if (envBefore === undefined) delete process.env.JLC_BOM_QUOTE_ALT;
+  else process.env.JLC_BOM_QUOTE_ALT = envBefore;
   const invalid = runLib.collectFlagAdjustments(state, { 'bom-quote-alt': 'maybe' });
   assert.strictEqual(invalid.length, 1);
+  const bogus = runLib.collectFlagAdjustments(state, { 'bom-quote-alt': 'bogus' });
+  assert.strictEqual(bogus.length, 1, 'bogus/maybe 必须继续记录 invalid-enum-fallback');
   assert.strictEqual(invalid[0].reason, 'invalid-enum-fallback', '未定义别名仍应保守记录调整告警');
   const oldEnv = process.env.JLC_BOM_QUOTE_ALT;
   try {
@@ -3866,6 +3882,10 @@ test('第四轮 F4：旋转建议共享 --layout-suggestions-max 预算，auto �
   const autoMoves1 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'auto', maxLayoutMoves: 1, maxLayoutSuggestions: 12 });
   assert.ok(autoMoves1.action && autoMoves1.action.params.moves.length === 1, 'auto maxMoves=1 应只选 1 个动作');
   assert.strictEqual(autoMoves1.action.params.moves[0].designator, 'U1', 'auto maxMoves=1 必须优先保留干扰平移 U1: ' + JSON.stringify(autoMoves1.action.params.moves));
+  const autoMoves2 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'auto', maxLayoutMoves: 2, maxLayoutSuggestions: 12 });
+  assert.ok(autoMoves2.action && autoMoves2.action.params.moves.length === 2, 'auto maxMoves=2 应选 2 个动作');
+  assert.ok(autoMoves2.action.params.moves.some((m) => m.designator === 'R1' && m.rotation === 180)
+    && autoMoves2.action.params.moves.some((m) => m.designator === 'U1'), '旋转数量≥moves 上限时 auto 仍必须含干扰平移 U1: ' + JSON.stringify(autoMoves2.action.params.moves));
   const onMoves1 = planLib.buildPcbLayoutOptimize({ pcb, layoutOptimizeMode: 'on', maxLayoutMoves: 1, maxLayoutSuggestions: 12 });
   assert.ok(onMoves1.action && onMoves1.action.params.moves.length === 1, 'on maxMoves=1 应只选 1 个动作');
   assert.strictEqual(onMoves1.action.params.moves[0].designator, 'U1', 'on 也必须为干扰平移保留名额: ' + JSON.stringify(onMoves1.action.params.moves));
@@ -3919,23 +3939,37 @@ test('第四轮 F7：DRC 判定统一、位号属性缺失显式失败、位号�
   const ends = [applySrc.indexOf('\n`;', start), applySrc.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
   assert.ok(start > 0 && ends.length > 0, 'LIVE_APPLIER 模板起止锚点必须存在');
   const liveBody = applySrc.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
-  const helperStart = liveBody.indexOf('function __layoutDrcFailed(drc, maxViolations) {');
+  const helperStart = liveBody.indexOf('function __drcGateFailed(drc, maxViolations) {');
   const helperEnd = liveBody.indexOf('\n}\n', helperStart);
-  assert.ok(helperStart > 0 && helperEnd > helperStart && liveBody.slice(helperStart, helperEnd).includes('function __layoutDrcFailed(drc, maxViolations)'), '必须存在统一的 __layoutDrcFailed 判定助手（锚点非空且函数名匹配）');
+  assert.ok(helperStart > 0 && helperEnd > helperStart && liveBody.slice(helperStart, helperEnd).includes('function __drcGateFailed(drc, maxViolations)'), '必须存在统一的 __drcGateFailed 判定助手（锚点非空且函数名匹配）');
   const drcFailedFn = new Function(
     'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
     + 'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
-    + liveBody.slice(helperStart, helperEnd + 2) + '\nreturn __layoutDrcFailed;'
+    + liveBody.slice(helperStart, helperEnd + 2) + '\nreturn __drcGateFailed;'
   )();
   assert.strictEqual(drcFailedFn({ state: 'failed', totalCount: 0 }, 0), true, 'state=failed 且计数 0 也必须判失败');
   assert.strictEqual(drcFailedFn({ state: 'passed', totalCount: 1 }, 0), true, '违规数超过上限必须判失败');
   assert.strictEqual(drcFailedFn({ state: 'passed', totalCount: 2 }, 2), false, '未超过显式上限时放行');
   assert.strictEqual(drcFailedFn(null, 0), false);
-  assert.strictEqual((liveBody.match(/__layoutDrcFailed\(drc, 0\)/g) || []).length, 4, 'move_component/modify_silk 降级的局部回退与终检必须统一使用 predicate');
-  assert.ok((liveBody.match(/__layoutDrcFailed\(drc, p\.maxDrcViolations\)/g) || []).length >= 3, 'auto_relayout 与 apply_layout_plan 必须统一使用 predicate');
+  assert.strictEqual((liveBody.match(/__drcGateFailed\(drc, 0\)/g) || []).length, 4, 'move_component/modify_silk 降级的局部回退与终检必须统一使用 predicate');
+  assert.ok((liveBody.match(/__drcGateFailed\(drc, p\.maxDrcViolations\)/g) || []).length >= 3, 'auto_relayout 与 apply_layout_plan 必须统一使用 predicate');
   assert.ok(!/drc\.state === 'failed' && drc\.totalCount > 0/.test(liveBody), '不得保留旧的内联 DRC 判定');
   assert.ok(applySrc.includes("throw new Error('旋转后位号朝向恢复失败'") && applySrc.includes('rollbackDesignatorClean'), '位号恢复失败必须抛错回滚并把回滚位号失败纳入 restoredClean');
   assert.ok(!applySrc.includes('可在下一轮 modify 由位号朝向规范化自动修复'), '不得再以成功告警放行位号恢复失败');
+  // 2027-01-02（第五轮 O7c）：故障注入——位号恢复失败/错误必须抛错，且上层 catch 走确定性坐标/铜箔回滚链
+  const restoreHelperStart = liveBody.indexOf('function __assertDesignatorRestoreClean(designatorNormalize) {');
+  const restoreHelperEnd = liveBody.indexOf('\n}\n', restoreHelperStart);
+  assert.ok(restoreHelperStart > 0 && restoreHelperEnd > restoreHelperStart && liveBody.slice(restoreHelperStart, restoreHelperEnd).includes('function __assertDesignatorRestoreClean('), '必须存在统一的位号恢复校验助手（锚点非空且函数名匹配）');
+  const assertRestore = new Function(
+    'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + liveBody.slice(restoreHelperStart, restoreHelperEnd + 2) + '\nreturn __assertDesignatorRestoreClean;'
+  )();
+  assert.throws(() => assertRestore({ failed: 1, errors: [], items: [] }), /旋转后位号朝向恢复失败 1 个/, 'failed>0 必须抛错触发回滚');
+  assert.throws(() => assertRestore({ failed: 0, errors: ['timeout'], items: [] }), /timeout/, 'errors 非空必须抛错触发回滚');
+  assert.throws(() => assertRestore({ failed: 0, errors: [], items: [{ ok: false, designator: 'R1', reason: 'readback-mismatch' }] }), /R1:readback-mismatch/, '单项失败必须抛错触发回滚');
+  assert.doesNotThrow(() => assertRestore({ failed: 0, errors: [], items: [{ ok: true, designator: 'R1' }] }), '全部成功不得抛错');
+  assert.ok(liveBody.includes('__assertDesignatorRestoreClean(designatorNormalize);'), 'apply_layout_plan 必须调用统一校验助手');
+  assert.ok(/catch \(gateError\)[\s\S]{0,700}?__pcbGateRollback\(baselinePositions, groupCommitted \? null : groupId, copperBaseline\)[\s\S]{0,400}?__restoreRotatedDesignators\(designatorBaseline\)/.test(liveBody), '位号恢复抛错后 catch 必须执行确定性坐标/铜箔回滚并恢复基线位号');
   assert.ok(!routingSrc.includes('Math.max(4, baselineHpwl') && !routingSrc.includes('BestinterferenceOk'), '常量恒等表达式与冗余判定应清理');
 
   // F7b：提取 readbackPcbRelayout 做行为测试（位号属性行缺失时不得静默跳过）
@@ -3987,6 +4021,61 @@ test('第四轮 F7：DRC 判定统一、位号属性缺失显式失败、位号�
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc),
     mkSnap([baseAttr], [{ PrimitiveId: 'C_R1', Designator: 'R1', X: 100, Y: 100, Rotation: 0 }], cleanDrc));
   assert.strictEqual(rollbackOk.ok, true, '位号属性齐全且恢复基线时隔离回滚应通过');
+});
+
+test('第五轮 O7c：位号朝向恢复失败抛错后进入确定性回滚，恢复基线坐标与铜箔', async () => {
+  const root = path.join(__dirname, '..');
+  const applySrc = fs.readFileSync(path.join(root, 'scripts', 'apply-plan.js'), 'utf8');
+  const marker = 'const LIVE_APPLIER = `';
+  const start = applySrc.indexOf(marker);
+  const ends = [applySrc.indexOf('\n`;', start), applySrc.indexOf('\r\n`;', start)].filter((idx) => idx > 0);
+  assert.ok(start > 0 && ends.length > 0, 'LIVE_APPLIER 模板起止锚点必须存在');
+  const liveBody = applySrc.slice(start + marker.length, Math.min.apply(null, ends)).replace(/\r\n/g, '\n');
+  const helperStart = liveBody.indexOf('function __assertDesignatorRestoreClean(designatorNormalize) {');
+  const helperEnd = liveBody.indexOf('\n}\n', helperStart);
+  assert.ok(helperStart > 0 && helperEnd > helperStart && liveBody.slice(helperStart, helperEnd).includes('function __assertDesignatorRestoreClean('), '位号恢复校验助手提取必须非空且函数名匹配');
+  const assertRestore = new Function(
+    'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + liveBody.slice(helperStart, helperEnd + 2) + '\nreturn __assertDesignatorRestoreClean;'
+  )();
+  assert.throws(() => assertRestore({ failed: 1, errors: [], items: [] }), /旋转后位号朝向恢复失败 1 个/, '位号恢复失败必须抛错进入回滚');
+  const rbStart = liveBody.indexOf('async function __pcbGateRollback(');
+  const rbEnd = liveBody.indexOf('\nasync function __executeAction(', rbStart);
+  assert.ok(rbStart > 0 && rbEnd > rbStart && liveBody.slice(rbStart, rbEnd).includes('async function __pcbGateRollback('), '__pcbGateRollback 提取必须非空且函数名匹配');
+  const calls = { modify: [], restoreCopper: [], commit: [], pours: 0 };
+  const edaStub = {
+    pcb_Document: {
+      beginCommandGroup: async () => ({ groupId: 'rb-group' }),
+      commitCommandGroup: async (id) => { calls.commit.push(id); return true; }
+    },
+    pcb_PrimitiveComponent: { modify: async (id, target) => { calls.modify.push({ id, target }); } },
+    pcb_Drc: { checkDetailed: async () => ({ state: 'passed', totalCount: 0, violations: [] }) }
+  };
+  const copperBaseline = { ok: true, vias: [{ net: 'GND' }], lines: [{ net: 'N1' }] };
+  const rb = new Function(
+    'eda', '__sleep', '__restoreBaselineCopper', '__restoreGndStitchingVias', '__rebuildPcbPours',
+    'function __text(v){ return v === null || v === undefined ? "" : String(v).trim(); }\n'
+    + 'function __finite(v){ const n = Number(v); return Number.isFinite(n) ? n : null; }\n'
+    + 'function __clean(v){ return v; }\n'
+    + 'function __drcViolationBrief(){ return []; }\n'
+    + liveBody.slice(rbStart, rbEnd) + '\nreturn __pcbGateRollback;'
+  )(
+    edaStub,
+    async () => {},
+    async (baseline) => { calls.restoreCopper.push(baseline); return { ok: true, restoredLines: 1, restoredVias: 1 }; },
+    async () => ({ ok: true, restoredCount: 1 }),
+    async () => { calls.pours += 1; return { ok: true, pourCount: 2 }; }
+  );
+  const result = await rb([{ id: 'C_U1', x: 660, y: 780, rotation: 0, layer: 1 }], null, copperBaseline);
+  assert.deepStrictEqual(calls.modify, [{ id: 'C_U1', target: { x: 660, y: 780, rotation: 0, layer: 1 } }], '回滚必须把器件坐标恢复为基线值');
+  assert.strictEqual(calls.restoreCopper.length, 1);
+  assert.strictEqual(calls.restoreCopper[0], copperBaseline, '回滚必须按基线精确恢复走线/过孔');
+  assert.strictEqual(result.copperRestore.ok, true);
+  assert.strictEqual(result.rollbackCommandGroup, 'committed');
+  assert.ok(calls.commit.includes('rb-group'), '回滚命令组必须提交关闭');
+  assert.strictEqual(result.postRestoreDrc.state, 'passed');
+  assert.strictEqual(result.postRestoreDrc.totalCount, 0);
+  assert.ok(calls.pours >= 1, '回滚后必须重建铺铜');
 });
 
 test('第五轮 O1/O2/O4：E2E3 快照离线回放（12=3+9、auto R1/R4/C10+R13、HPWL 基线重建与健康）', () => {
