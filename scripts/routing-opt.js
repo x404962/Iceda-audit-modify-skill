@@ -1740,6 +1740,42 @@ function optimizeLayout(pcb, options) {
     }
     return totalHpwl + delta;
   };
+  // 2027-01-02：把其他器件的封装内建丝印包围盒纳入平移避让障碍（先前仅避让焊盘本体，
+  // 实测 R13 平移 200mil 后会与 U5 内建丝印重叠并引发丝印/位号告警；丝印净距按 4mil 预检）。
+  const silkBoxesByComponent = new Map();
+  for (const rec of Array.isArray(pcb && pcb.builtinSilk) ? pcb.builtinSilk : []) {
+    const cid = text(rec && (rec.componentId || rec.ComponentId));
+    if (!cid) continue;
+    const box = normalizeBox(rec.BBox || rec.bbox || rec.localBBox);
+    if (!box) continue;
+    if (!silkBoxesByComponent.has(cid)) silkBoxesByComponent.set(cid, []);
+    silkBoxesByComponent.get(cid).push(box);
+  }
+  const protectedBoxesByComponent = new Map();
+  const addProtected = (cid, box) => {
+    if (!cid || !box) return;
+    if (!protectedBoxesByComponent.has(cid)) protectedBoxesByComponent.set(cid, []);
+    protectedBoxesByComponent.get(cid).push(box);
+  };
+  for (const [cid, boxes] of silkBoxesByComponent) for (const box of boxes) addProtected(cid, box);
+  const designatorRows = Array.isArray(pcb && pcb.designators)
+    ? pcb.designators
+    : (Array.isArray(pcb && pcb.attributes) ? pcb.attributes.filter((a) => text(a && a.Key) === 'Designator') : []);
+  for (const row of designatorRows) {
+    if (row && row.ValueVisible === false) continue;
+    const cid = text(row && row.ParentPrimitiveId);
+    const box = normalizeBox(row && (row.BBox || row.bbox));
+    addProtected(cid, box);
+  }
+  const overlapsOtherProtected = (target, ownId, gap) => {
+    for (const [cid, boxes] of protectedBoxesByComponent) {
+      if (cid === ownId) continue;
+      for (const box of boxes) {
+        if (boxesOverlap(target, box, gap)) return true;
+      }
+    }
+    return false;
+  };
   // 2027-01-02：先计算旋转精简候选并更新已旋转器件占用盒，后续平移候选自动避让且互斥。
   const rotationLayout = optimizeRotationLayout(pcb, entries, o);
   for (const suggestion of rotationLayout.suggestions) {
@@ -1789,6 +1825,13 @@ function optimizeLayout(pcb, options) {
         if (boxesOverlap(target, other.body, minGap)) { blocked = true; break; }
       }
       if (blocked) continue;
+      if (overlapsOtherProtected(target, entry.id, 4)) continue;
+      const ownSilk = silkBoxesByComponent.get(entry.id) || [];
+      if (ownSilk.some((box) => {
+        const movedSilk = translateBox(box, dx, dy);
+        return overlapsOtherProtected(movedSilk, entry.id, 4)
+          || entries.some((other) => other.id !== entry.id && boxesOverlap(movedSilk, other.body, 0));
+      })) continue;
       const hpwlAfter = computeHpwlAfter(entry, dx, dy);
       const hpwlDelta = hpwlAfter - totalHpwl; // 负值=连线变短
       // 干扰收益：假设重布线后本体不再被异网走线穿越（保守按当前穿越数计为潜在收益）
@@ -1823,8 +1866,8 @@ function optimizeLayout(pcb, options) {
       hpwlImprovementMil: round(hpwlImprovement, 1),
       interferenceBefore: currentInterference,
       reason: currentInterference > 0
-        ? `异网走线穿越器件本体 ${currentInterference} 段；平移后预估缩短连线 ${round(hpwlImprovement, 1)} mil`
-        : `平移后预估缩短相关网络连线 ${round(hpwlImprovement, 1)} mil`,
+        ? `异网走线穿越器件本体 ${currentInterference} 段；平移后预估缩短连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印）`
+        : `平移后预估缩短相关网络连线 ${round(hpwlImprovement, 1)} mil（已避让其他器件焊盘与内建丝印）`,
       confidence: hpwlImprovement >= 15 ? 'medium' : 'low'
     });
   }

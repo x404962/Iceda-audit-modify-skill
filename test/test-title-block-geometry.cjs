@@ -3070,6 +3070,7 @@ test('元器件旋转精简：2 引脚对称非铺铜器件 180° 换向进入�
   assert.ok(runSrc.includes('component-rotation') && runSrc.includes('designator-orientation') && runSrc.includes('rollback.componentPositions'), 'run.js 强制新会话回读必须核对器件坐标/旋转、位号朝向恢复与回滚坐标');
   const routingSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'routing-opt.js'), 'utf8');
   assert.ok(routingSrc.includes('optimizeRotationLayout') && routingSrc.includes('ROTATION_ALLOWED_DELTAS = [180]'), '旋转候选必须限定 180° 且封装包络不变');
+  assert.ok(routingSrc.includes('overlapsOtherProtected') && routingSrc.includes('silkBoxesByComponent'), '平移候选必须避让其他器件内建丝印与位号包围盒，且自身丝印随迁不得压其他器件');
   const reportSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'report.js'), 'utf8');
   assert.ok(reportSrc.includes('元器件旋转精简') && reportSrc.includes('旋转后位号朝向恢复'), '报告必须输出旋转精简与位号朝向恢复证据');
 });
