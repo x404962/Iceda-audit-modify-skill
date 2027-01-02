@@ -5547,7 +5547,7 @@ function buildPcbLayoutOptimize(context) {
   }
   if (mode === 'on' || mode === 'auto') {
     // auto：自动应用“消除异网走线穿越器件本体”的平移建议 + “元器件旋转精简布线”建议（几何可证、影响局部网络）；
-    // on：应用全部评分靠前的安全建议（含仅缩短 HPWL 的平移）。
+    // on：从全量安全建议池（含仅缩短 HPWL 的平移）中按同规则选满每轮名额。
     const pool = mode === 'on'
       ? advice.suggestions
       : advice.suggestions.filter((item) => item.kind === 'rotation' || item.interferenceBefore > 0);
